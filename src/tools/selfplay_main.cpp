@@ -1,0 +1,110 @@
+// Usage: selfplay --weights <file> --out <dir> [options]
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+#include "selfplay/selfplay.h"
+
+namespace {
+
+const char* const kUsage =
+    "usage: selfplay --weights FILE --out DIR [--size 9] [--games 1000] [--workers 8]\n"
+    "  [--batch 128] [--full-visits 400] [--cheap-visits 64] [--full-prob 0.25]\n"
+    "  [--temperature 0] [--opening-moves 5] [--max-moves-per-point 3] [--seed 1]\n"
+    "  [--positions-per-file 50000] [--exploration 2.5] [--sigma-min 0.5]\n"
+    "  [--fpu-reduction 0.5] [--variance-prior-weight 2]\n"
+    "  [--dirichlet-total-alpha 10.83] [--dirichlet-weight 0.25] [--stats FILE]\n";
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::map<std::string, std::string> args;
+  for (int i = 1; i < argc; i += 2) {
+    const std::string key = argv[i];
+    if (key.rfind("--", 0) != 0 || i + 1 >= argc) {
+      std::fputs(kUsage, stderr);
+      return 2;
+    }
+    args[key.substr(2)] = argv[i + 1];
+  }
+  if (!args.count("weights") || !args.count("out")) {
+    std::fputs(kUsage, stderr);
+    return 2;
+  }
+
+  selfplay::Config cfg;
+  const auto take = [&args](const char* name, auto& value) {
+    const auto it = args.find(name);
+    if (it == args.end()) return;
+    using T = std::decay_t<decltype(value)>;
+    if constexpr (std::is_floating_point_v<T>) {
+      value = static_cast<T>(std::stod(it->second));
+    } else {
+      value = static_cast<T>(std::stoll(it->second));
+    }
+    args.erase(it);
+  };
+
+  try {
+    const std::string weights_path = args["weights"];
+    cfg.out_dir = args["out"];
+    const std::string stats_path = args.count("stats") ? args["stats"] : "";
+    args.erase("weights");
+    args.erase("out");
+    args.erase("stats");
+    take("size", cfg.board_size);
+    take("games", cfg.games);
+    take("workers", cfg.workers);
+    take("batch", cfg.batch);
+    take("full-visits", cfg.full_visits);
+    take("cheap-visits", cfg.cheap_visits);
+    take("full-prob", cfg.full_prob);
+    take("temperature", cfg.temperature);
+    take("opening-moves", cfg.opening_moves);
+    take("max-moves-per-point", cfg.max_moves_per_point);
+    take("seed", cfg.seed);
+    take("positions-per-file", cfg.positions_per_file);
+    take("exploration", cfg.search.exploration);
+    take("sigma-min", cfg.search.sigma_min);
+    take("fpu-reduction", cfg.search.fpu_reduction);
+    take("variance-prior-weight", cfg.search.variance_prior_weight);
+    take("dirichlet-total-alpha", cfg.search.dirichlet_total_alpha);
+    take("dirichlet-weight", cfg.search.dirichlet_weight);
+    if (!args.empty()) {
+      std::fprintf(stderr, "unknown option --%s\n%s", args.begin()->first.c_str(), kUsage);
+      return 2;
+    }
+
+    const nn::Weights weights = nn::Weights::load(weights_path);
+    const selfplay::Summary s = selfplay::run(weights, cfg);
+    const double games = s.games ? static_cast<double>(s.games) : 1.0;
+    std::printf(
+        "done: games=%ld in %.1fs (%.1f/s), evals/s=%.0f, mean moves=%.1f, capped=%.1f%%\n"
+        "positions=%ld (with policy target: %ld), mean Black margin=%+.2f, mean |margin|=%.2f\n",
+        s.games, s.seconds, s.games / s.seconds, s.evals / s.seconds, s.moves / games,
+        100.0 * s.capped / games, s.positions, s.policy_positions, s.black_margin_sum / games,
+        s.abs_margin_sum / games);
+    if (!stats_path.empty()) {
+      std::FILE* f = std::fopen(stats_path.c_str(), "w");
+      if (!f) throw std::runtime_error("cannot write " + stats_path);
+      std::fprintf(f,
+                   "{\"games\": %ld, \"moves\": %ld, \"positions\": %ld, "
+                   "\"policy_positions\": %ld, \"capped\": %ld, \"evals\": %ld, "
+                   "\"seconds\": %.3f, \"black_margin_sum\": %ld, \"abs_margin_sum\": %ld, "
+                   "\"eye_fills\": %ld, \"atari_eye_fills\": %ld, \"final_neutral\": %ld, "
+                   "\"final_atari_stones\": %ld, \"final_boards_with_atari\": %ld}\n",
+                   s.games, s.moves, s.positions, s.policy_positions, s.capped, s.evals, s.seconds,
+                   s.black_margin_sum, s.abs_margin_sum, s.eye_fills, s.atari_eye_fills,
+                   s.final_neutral, s.final_atari_stones, s.final_boards_with_atari);
+      if (std::fclose(f) != 0) throw std::runtime_error("cannot write " + stats_path);
+    }
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "error: %s\n", e.what());
+    return 1;
+  }
+  return 0;
+}

@@ -1,0 +1,487 @@
+#!/usr/bin/env python
+"""The training ladder: self-play, train, gate, repeat. Resumable.
+
+Stop it cleanly with `touch <run>/STOP`; it finishes the current generation first.
+
+Run directory:
+  data/gen_NNNNN/   self-play files
+  nets/net_NNNNN.*  exported networks
+  latest.pt         full training state, replaced atomically after each generation
+  ladder.csv        one row per generation: endgame metrics and match results
+  metrics.jsonl     everything measured
+"""
+import argparse
+import copy
+import csv
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "python"))
+
+from gonet.data import read_file  # noqa: E402
+from gonet.model import Config, Net, expected_score, export_weights  # noqa: E402
+
+BATCH = 512
+LR = 0.05
+LR_START = 0.005
+LR_WARMUP_SAMPLES = 1_000_000
+MOMENTUM = 0.9
+WEIGHT_DECAY = 3e-5
+OWNERSHIP_WEIGHT = 1.5
+EMA_DECAY = 0.999
+TRAIN_SAMPLES_PER_ROW = 4
+MAX_ROWS_PER_GAME = 64
+BN_BATCHES = 200
+WINDOW_ALPHA = 0.65
+WINDOW_BETA = 0.4
+WINDOW_MAX = 4_000_000
+HOLDOUT_CAPACITY = 200_000
+LADDER_CHECK_EVERY = 5
+
+LADDER_FIELDS = [
+    "generation", "net", "games", "mean_moves", "capped_pct", "eye_fills_per_game",
+    "atari_eye_fills_per_game", "final_atari_stones", "final_boards_with_atari_pct",
+    "final_neutral_points", "policy_kl", "ownership_ce", "score_rmse", "gate_margin", "gate_se",
+    "promoted", "rating_points", "vs_5_back", "vs_5_back_se", "minutes",
+]
+
+
+def visits_for(net_version):
+    """(full, cheap) visits. A random network does not deserve deep searches."""
+    if net_version == 0:
+        return 32, 32
+    if net_version < 5:
+        return 200, 50
+    return 400, 80
+
+
+def window_size(rows_total, base):
+    x = max(rows_total, base) / base
+    size = base * (1 + WINDOW_BETA * (x ** WINDOW_ALPHA - 1) / WINDOW_ALPHA)
+    return int(min(max(size, base), WINDOW_MAX))
+
+
+class Replay:
+    """Ring buffer of training rows."""
+
+    def __init__(self, n, capacity):
+        self.n, self.capacity = n, capacity
+        self.raw = np.zeros((capacity, 4, n, n), np.int16)
+        self.visits = np.zeros((capacity, n * n + 1), np.uint16)
+        self.ownership = np.zeros((capacity, n, n), np.int8)
+        self.prev_pass = np.zeros(capacity, np.uint8)
+        self.head = self.size = 0
+
+    def add(self, rows):
+        count = len(rows)
+        if count > self.capacity:
+            rows, count = rows[-self.capacity:], self.capacity
+        first = min(count, self.capacity - self.head)
+        for start, length, at in ((0, first, self.head), (first, count - first, 0)):
+            if length == 0:
+                continue
+            part = rows[start:start + length]
+            self.raw[at:at + length] = part["raw"]
+            self.visits[at:at + length] = part["visits"]
+            self.ownership[at:at + length] = part["ownership"]
+            self.prev_pass[at:at + length] = part["prev_pass"]
+        self.head = (self.head + count) % self.capacity
+        self.size = min(self.size + count, self.capacity)
+
+    def sample(self, count, window, rng):
+        offsets = rng.integers(0, min(window, self.size), count)
+        index = (self.head - 1 - offsets) % self.capacity
+        return self.raw[index], self.visits[index], self.ownership[index], self.prev_pass[index]
+
+
+def load_generation(path, generation, rng):
+    """Returns (train rows, held-out rows): full searches of finished games only."""
+    chunks = [read_file(f)[1] for f in sorted(path.glob("*.gosp"))]
+    if not chunks:
+        raise RuntimeError(f"no data in {path}")
+    data = np.concatenate(chunks)
+    data = data[(data["has_policy"] == 1) & (data["capped"] == 0)]
+    if len(data) == 0:
+        return data, data
+
+    # Keep at most MAX_ROWS_PER_GAME random rows from each game.
+    _, game = np.unique(data["game_id"], return_inverse=True)
+    order = np.lexsort((rng.random(len(data)), game))
+    sorted_game = game[order]
+    starts = np.r_[0, np.flatnonzero(sorted_game[1:] != sorted_game[:-1]) + 1]
+    lengths = np.diff(np.r_[starts, len(data)])
+    rank = np.arange(len(data)) - np.repeat(starts, lengths)
+    data = data[np.sort(order[rank < MAX_ROWS_PER_GAME])]
+
+    # Hold out 5% of games. Positions of one game share an outcome, so split by game.
+    key = (np.uint64(generation) << np.uint64(32)) | data["game_id"].astype(np.uint64)
+    hashed = (key * np.uint64(11400714819323198485)) >> np.uint64(40)
+    held = hashed % np.uint64(20) == 0
+    return data[~held], data[held]
+
+
+def to_batch(raw, visits, ownership, prev_pass, device, augment):
+    raw = torch.from_numpy(raw).to(device, non_blocking=True)
+    visits = torch.from_numpy(visits.astype(np.float32)).to(device, non_blocking=True)
+    own = torch.from_numpy(ownership.astype(np.float32)).to(device, non_blocking=True)
+    glob = torch.from_numpy(prev_pass.astype(np.float32)).to(device, non_blocking=True)[:, None]
+    policy = visits / visits.sum(1, keepdim=True)
+
+    if augment:
+        n = raw.shape[-1]
+        board = policy[:, :-1].reshape(-1, n, n)
+        for s, idx in enumerate(torch.arange(len(raw), device=device).chunk(8)):
+            for tensor in (raw, board, own):
+                part = tensor[idx]
+                if s & 4:
+                    part = part.transpose(-1, -2)
+                if s & 1:
+                    part = part.flip(-1)
+                if s & 2:
+                    part = part.flip(-2)
+                tensor[idx] = part
+        policy = torch.cat([board.flatten(1), policy[:, -1:]], 1)
+    return raw, glob, policy, own.flatten(1)
+
+
+def losses(policy_logits, own_logits, policy, own):
+    policy_ce = -(policy * F.log_softmax(policy_logits, 1)).sum(1).mean()
+    # Optimum at tanh(logit) = E[owner], so the summed ownership is the expected score.
+    own_ce = F.binary_cross_entropy_with_logits(2 * own_logits, (1 + own) / 2)
+    return policy_ce, own_ce
+
+
+@torch.no_grad()
+def evaluate(model, rows, device, limit=20000):
+    if len(rows) == 0:
+        return None
+    rows = rows[:limit]
+    model.eval()
+    kl = ce = sq = bias = 0.0
+    for start in range(0, len(rows), 2048):
+        part = rows[start:start + 2048]
+        raw, glob, policy, own = to_batch(np.array(part["raw"]), part["visits"], part["ownership"],
+                                          part["prev_pass"], device, False)
+        p, o = model(raw, glob)
+        policy_ce, own_ce = losses(p, o, policy, own)
+        entropy = -(policy * policy.clamp_min(1e-12).log()).sum(1).mean()
+        error = expected_score(o) - own.sum(1)
+        count = len(part)
+        kl += (policy_ce - entropy).item() * count
+        ce += own_ce.item() * count
+        sq += (error ** 2).sum().item()
+        bias += error.sum().item()
+    total = len(rows)
+    return {"policy_kl": kl / total, "ownership_ce": ce / total,
+            "score_rmse": math.sqrt(sq / total), "score_bias": bias / total, "rows": total}
+
+
+def param_groups(model):
+    """Weight decay on weights only: not batch norm, biases, or the output layers."""
+    output_layers = {model.policy_out, model.ownership_out}
+    decay, no_decay = [], []
+    for module in model.modules():
+        for name, param in module.named_parameters(recurse=False):
+            if isinstance(module, nn.BatchNorm2d) or name == "bias" or module in output_layers:
+                no_decay.append(param)
+            else:
+                decay.append(param)
+    return [{"params": decay, "weight_decay": WEIGHT_DECAY},
+            {"params": no_decay, "weight_decay": 0.0}]
+
+
+@torch.no_grad()
+def update_ema(ema, model, step):
+    decay = min(EMA_DECAY, (1 + step) / (10 + step))
+    for e, p in zip(ema.parameters(), model.parameters()):
+        e.lerp_(p, 1 - decay)
+
+
+@torch.no_grad()
+def reestimate_batch_norm(model, replay, window, rng, device):
+    layers = [m for m in model.modules() if isinstance(m, nn.BatchNorm2d)]
+    momenta = [m.momentum for m in layers]
+    for m in layers:
+        m.reset_running_stats()
+        m.momentum = None  # Cumulative average.
+    model.train()
+    for _ in range(BN_BATCHES):
+        raw, glob, _, _ = to_batch(*replay.sample(BATCH, window, rng), device, True)
+        model(raw, glob)
+    for m, momentum in zip(layers, momenta):
+        m.momentum = momentum
+    model.eval()
+
+
+def train_steps(model, ema, optimizer, replay, window, steps, state, grad_norms, rng, device):
+    model.train()
+    totals = np.zeros(2)
+    clipped = 0
+    params = list(model.parameters())
+    for _ in range(steps):
+        samples = state["samples_trained"]
+        lr = LR_START + (LR - LR_START) * min(1.0, samples / LR_WARMUP_SAMPLES)
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+
+        raw, glob, policy, own = to_batch(*replay.sample(BATCH, window, rng), device, True)
+        policy_logits, own_logits = model(raw, glob)
+        policy_ce, own_ce = losses(policy_logits, own_logits, policy, own)
+        loss = policy_ce + OWNERSHIP_WEIGHT * own_ce
+        if not torch.isfinite(loss):
+            raise RuntimeError(f"non-finite loss at step {state['steps']}")
+
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        limit = 4 * float(np.median(grad_norms)) if len(grad_norms) >= 100 else float("inf")
+        norm = float(nn.utils.clip_grad_norm_(params, limit))
+        clipped += norm > limit
+        grad_norms.append(norm)
+        optimizer.step()
+        update_ema(ema, model, state["steps"])
+
+        state["steps"] += 1
+        state["samples_trained"] += BATCH
+        totals += (policy_ce.item(), own_ce.item())
+    return {"train_policy_ce": totals[0] / steps, "train_ownership_ce": totals[1] / steps,
+            "clip_rate": clipped / steps, "grad_norm": float(np.median(grad_norms))}
+
+
+def run_logged(command, log_path):
+    with open(log_path, "a") as log:
+        log.write("$ " + " ".join(map(str, command)) + "\n")
+        log.flush()
+        # A new session keeps Ctrl-C from killing the engine mid-write.
+        subprocess.run(list(map(str, command)), stdout=log, stderr=subprocess.STDOUT, check=True,
+                       start_new_session=True)
+
+
+def play_match(run, a, b, args, seed):
+    out = run / "match.json"
+    run_logged([ROOT / "build" / "match", "--a", a, "--b", b, "--size", args.size,
+                "--pairs", args.match_pairs, "--visits", args.match_visits, "--seed", seed,
+                "--json", out], run / "match.log")
+    return json.loads(out.read_text())
+
+
+def save_state(run, model, ema, optimizer, state, grad_norms=()):
+    tmp = run / "latest.pt.tmp"
+    torch.save({"model": model.state_dict(), "ema": ema.state_dict(),
+                "optimizer": optimizer.state_dict(), "state": state,
+                "grad_norms": list(grad_norms)}, tmp)
+    os.replace(tmp, run / "latest.pt")
+    (run / "state.json").write_text(json.dumps(state, indent=1) + "\n")
+
+
+def reload_replay(run, replay, holdout, state, base, rng):
+    """Rebuilds the replay buffers from the newest generations on disk."""
+    wanted = window_size(state["rows_total"], base)
+    parts, count = [], 0
+    for generation in range(state["generation"] - 1, -1, -1):
+        path = run / "data" / f"gen_{generation:05d}"
+        if not path.exists():
+            break
+        parts.append(load_generation(path, generation, rng))
+        count += len(parts[-1][0])
+        if count >= wanted:
+            break
+    for train_rows, held_rows in reversed(parts):
+        replay.add(train_rows)
+        holdout.add(held_rows)
+    return count
+
+
+def holdout_rows(holdout, rng, limit=20000):
+    """Rows from the hold-out buffer, in the record format evaluate() expects."""
+    if holdout.size == 0:
+        return []
+    n = holdout.n
+    dtype = np.dtype([("raw", "<i2", (4, n, n)), ("visits", "<u2", (n * n + 1,)),
+                      ("ownership", "i1", (n, n)), ("prev_pass", "u1")])
+    count = min(limit, holdout.size)
+    index = rng.choice(holdout.size, count, replace=False)
+    rows = np.zeros(count, dtype)
+    rows["raw"], rows["visits"] = holdout.raw[index], holdout.visits[index]
+    rows["ownership"], rows["prev_pass"] = holdout.ownership[index], holdout.prev_pass[index]
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--run", required=True, type=Path)
+    parser.add_argument("--size", type=int, default=9)
+    parser.add_argument("--games-per-gen", type=int, default=2000)
+    parser.add_argument("--max-gens", type=int, default=0, help="stop after this many; 0 = run on")
+    parser.add_argument("--min-rows", type=int, default=100_000)
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--batch", type=int, default=64)
+    parser.add_argument("--match-pairs", type=int, default=100)
+    parser.add_argument("--match-visits", type=int, default=100)
+    parser.add_argument("--seed", type=int, default=1)
+    args = parser.parse_args()
+
+    run = args.run
+    for sub in ("data", "nets"):
+        (run / sub).mkdir(parents=True, exist_ok=True)
+    device = "cuda"
+    torch.backends.cudnn.benchmark = True
+    torch.manual_seed(args.seed)
+
+    model = Net(Config()).to(device)
+    ema = copy.deepcopy(model)
+    optimizer = torch.optim.SGD(param_groups(model), lr=LR_START, momentum=MOMENTUM, nesterov=True)
+    grad_norms = deque(maxlen=1000)
+
+    if (run / "latest.pt").exists():
+        ckpt = torch.load(run / "latest.pt", map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model"])
+        ema.load_state_dict(ckpt["ema"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        state = ckpt["state"]
+        grad_norms.extend(ckpt.get("grad_norms", []))
+        # Stored paths may be relative to wherever the run was first launched.
+        state["best"] = str(run / "nets" / Path(state["best"]).name)
+        state["best_history"] = [str(run / "nets" / Path(p).name) for p in state["best_history"]]
+        print(f"resuming at generation {state['generation']}, net {state['net_version']}",
+              flush=True)
+    else:
+        ema.eval()
+        best = run / "nets" / "net_00000.bin"
+        export_weights(ema, best)
+        state = {"size": args.size, "generation": 0, "net_version": 0, "candidate": 0,
+                 "best": str(best), "best_history": [str(best)], "rows_total": 0, "bucket": 0,
+                 "steps": 0, "samples_trained": 0, "rating_points": 0.0}
+        save_state(run, model, ema, optimizer, state)
+    if state["size"] != args.size:
+        sys.exit(f"this run uses board size {state['size']}")
+
+    # Anything newer than the saved state came from an interrupted generation.
+    for path in (run / "data").iterdir():
+        name = path.name.removesuffix(".tmp")
+        if path.name.endswith(".tmp") or int(name.split("_")[1]) >= state["generation"]:
+            shutil.rmtree(path)
+
+    rng = np.random.default_rng(args.seed + 1000 * state["generation"])
+    replay = Replay(args.size, WINDOW_MAX)
+    holdout = Replay(args.size, HOLDOUT_CAPACITY)
+    if state["generation"] > 0:
+        print(f"reloaded {reload_replay(run, replay, holdout, state, args.min_rows, rng)} rows",
+              flush=True)
+
+    stop = {"flag": False}
+    def request_stop(*_):
+        stop["flag"] = True
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+
+    ladder = run / "ladder.csv"
+    if not ladder.exists():
+        with open(ladder, "w", newline="") as f:
+            csv.writer(f).writerow(LADDER_FIELDS)
+
+    done = 0
+    while not stop["flag"] and not (run / "STOP").exists():
+        if args.max_gens and done >= args.max_gens:
+            break
+        started = time.time()
+        generation = state["generation"]
+        full, cheap = visits_for(state["net_version"])
+
+        # Self-play with the current best network.
+        final = run / "data" / f"gen_{generation:05d}"
+        tmp = final.with_name(final.name + ".tmp")
+        stats_path = run / "selfplay_stats.json"
+        run_logged([ROOT / "build" / "selfplay", "--weights", state["best"], "--out", tmp,
+                    "--size", args.size, "--games", args.games_per_gen, "--workers", args.workers,
+                    "--batch", args.batch, "--full-visits", full, "--cheap-visits", cheap,
+                    "--seed", args.seed * 100000 + generation, "--stats", stats_path],
+                   run / "selfplay.log")
+        os.replace(tmp, final)
+        stats = json.loads(stats_path.read_text())
+
+        train_rows, held_rows = load_generation(final, generation, rng)
+        newest = evaluate(ema, train_rows, device) if state["net_version"] > 0 else None
+        replay.add(train_rows)
+        holdout.add(held_rows)
+        state["rows_total"] += len(train_rows)
+        state["bucket"] += TRAIN_SAMPLES_PER_ROW * len(train_rows)
+
+        record = {"generation": generation, "selfplay": stats, "visits": [full, cheap],
+                  "new_rows": len(train_rows), "newest": newest}
+        gate, check = None, None
+        promoted = ""
+        if state["rows_total"] >= args.min_rows and state["bucket"] >= BATCH:
+            window = window_size(state["rows_total"], args.min_rows)
+            steps = state["bucket"] // BATCH
+            state["bucket"] -= steps * BATCH
+            record["train"] = train_steps(model, ema, optimizer, replay, window, steps, state,
+                                          grad_norms, rng, device)
+            record["train"].update(window=window, steps=steps)
+            reestimate_batch_norm(ema, replay, window, rng, device)
+            record["holdout"] = evaluate(ema, holdout_rows(holdout, rng), device)
+
+            state["candidate"] += 1
+            candidate = run / "nets" / f"net_{state['candidate']:05d}.bin"
+            export_weights(ema, candidate)
+            gate = play_match(run, candidate, state["best"], args, args.seed * 7 + generation)
+            # Fail-safe gate: keep the candidate unless it is measurably worse.
+            accepted = gate["mean_margin_a"] >= -2 * gate["standard_error"]
+            promoted = int(accepted)
+            if accepted:
+                state["net_version"] += 1
+                state["best"] = str(candidate)
+                state["best_history"].append(str(candidate))
+                state["rating_points"] += gate["mean_margin_a"]
+                history = state["best_history"]
+                if state["net_version"] % LADDER_CHECK_EVERY == 0 and \
+                        len(history) > LADDER_CHECK_EVERY:
+                    check = play_match(run, candidate, history[-1 - LADDER_CHECK_EVERY], args,
+                                       args.seed * 11 + generation)
+        record["gate"], record["vs_5_back"] = gate, check
+        state["generation"] += 1
+        done += 1
+        save_state(run, model, ema, optimizer, state, grad_norms)
+
+        games = max(stats["games"], 1)
+        ended = max(stats["games"] - stats["capped"], 1)
+        minutes = (time.time() - started) / 60
+        record["minutes"] = minutes
+        with open(run / "metrics.jsonl", "a") as f:
+            f.write(json.dumps(record) + "\n")
+        fmt = lambda v, d=3: "" if v is None else f"{v:.{d}f}"
+        row = [generation, state["net_version"], stats["games"], fmt(stats["moves"] / games, 1),
+               fmt(100 * stats["capped"] / games, 2), fmt(stats["eye_fills"] / games),
+               fmt(stats["atari_eye_fills"] / games), fmt(stats["final_atari_stones"] / ended),
+               fmt(100 * stats["final_boards_with_atari"] / ended, 1),
+               fmt(stats["final_neutral"] / ended),
+               fmt(newest and newest["policy_kl"]), fmt(newest and newest["ownership_ce"], 4),
+               fmt(newest and newest["score_rmse"], 2),
+               fmt(gate and gate["mean_margin_a"], 2), fmt(gate and gate["standard_error"], 2),
+               promoted, fmt(state["rating_points"], 1),
+               fmt(check and check["mean_margin_a"], 2), fmt(check and check["standard_error"], 2),
+               fmt(minutes, 2)]
+        with open(ladder, "a", newline="") as f:
+            csv.writer(f).writerow(row)
+        print(f"gen {generation} net {state['net_version']}: moves {row[3]}, capped {row[4]}%, "
+              f"eye fills/game {row[5]} (to atari {row[6]}), final atari stones {row[7]}, "
+              f"neutral {row[9]}, gate {row[13]} +/- {row[14]}, {row[19]} min", flush=True)
+    print("stopped cleanly", flush=True)
+
+
+if __name__ == "__main__":
+    main()

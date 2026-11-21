@@ -1,0 +1,42 @@
+// Multithreaded self-play. Each worker thread owns a batch of games and its own
+// GPU stream, so games need no locks and a search has one descent in flight.
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+#include "nn/weights.h"
+#include "search/mcts.h"
+
+namespace selfplay {
+
+struct Config {
+  int board_size = 9;
+  int workers = 8;
+  int batch = 128;  // Games per worker.
+  long games = 1000;
+  int full_visits = 400;  // Full searches use root noise and produce policy targets.
+  int cheap_visits = 64;
+  double full_prob = 0.25;
+  double temperature = 0.0;  // 0 plays the most visited move; the opening supplies variety.
+  int opening_moves = 5;  // Uniformly random legal moves: 3 Black, 2 White.
+  int max_moves_per_point = 3;  // Games stop at this many moves per board point.
+  uint64_t seed = 1;
+  int positions_per_file = 50000;
+  std::string out_dir;
+  search::Params search;
+};
+
+struct Summary {
+  long games = 0, moves = 0, positions = 0, policy_positions = 0, capped = 0, evals = 0;
+  long black_margin_sum = 0, abs_margin_sum = 0;
+  // Measurements only: none of these influence play.
+  long eye_fills = 0, atari_eye_fills = 0;  // Moves into own true eye; those leaving one liberty.
+  long final_neutral = 0, final_atari_stones = 0, final_boards_with_atari = 0;  // Finished games.
+  double seconds = 0;
+};
+
+// Plays cfg.games games and writes training data to cfg.out_dir.
+Summary run(const nn::Weights& weights, const Config& cfg);
+
+}  // namespace selfplay

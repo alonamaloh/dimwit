@@ -1,0 +1,334 @@
+#include "search/mcts.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace search {
+namespace {
+
+// Exact final score for the player to move at a finished position.
+float terminal_value(const go::Game& game) {
+  const double black = game.final_score();
+  return static_cast<float>(game.to_move() == go::kBlack ? black : -black);
+}
+
+}  // namespace
+
+Search::Search(const Params& params, int board_size, uint64_t seed)
+    : params_(params),
+      n_(board_size),
+      root_sigma_prior_(board_size / 3.0),
+      root_game_(board_size, 0.0),
+      leaf_game_(board_size, 0.0),
+      rng_(seed) {
+  reset_tree();
+}
+
+void Search::reset_tree() {
+  nodes_.clear();
+  edges_.clear();
+  nodes_.emplace_back();
+}
+
+void Search::set_root(const go::Game& game) {
+  root_game_ = game;
+  reset_tree();
+}
+
+void Search::advance(go::Point move) {
+  const Node& root = nodes_[0];
+  uint32_t child = 0;
+  for (uint32_t i = 0; i < root.num_edges; ++i) {
+    const Edge& e = edges_[root.first_edge + i];
+    if (e.move == move) {
+      child = e.child;
+      break;
+    }
+  }
+  if (!root_game_.play(move)) throw std::logic_error("Search::advance: illegal move");
+  if (child == 0) {
+    reset_tree();
+  } else {
+    compact(child);
+  }
+}
+
+// Copies the subtree at new_root to the front of fresh storage, breadth first.
+void Search::compact(uint32_t new_root) {
+  spare_nodes_.clear();
+  spare_edges_.clear();
+  spare_nodes_.push_back(nodes_[new_root]);
+  for (size_t i = 0; i < spare_nodes_.size(); ++i) {
+    const uint32_t old_first = spare_nodes_[i].first_edge;
+    const uint32_t count = spare_nodes_[i].num_edges;
+    spare_nodes_[i].first_edge = static_cast<uint32_t>(spare_edges_.size());
+    for (uint32_t j = 0; j < count; ++j) {
+      Edge e = edges_[old_first + j];
+      if (e.child != 0) {
+        spare_nodes_.push_back(nodes_[e.child]);
+        e.child = static_cast<uint32_t>(spare_nodes_.size() - 1);
+      }
+      spare_edges_.push_back(e);
+    }
+  }
+  nodes_.swap(spare_nodes_);
+  edges_.swap(spare_edges_);
+}
+
+void Search::begin(int target_visits, bool add_noise) {
+  target_visits_ = target_visits;
+  noise_active_ = add_noise;
+  noise_pending_ = add_noise;
+  if (noise_pending_ && nodes_[0].num_edges > 0) apply_noise();
+}
+
+void Search::apply_noise() {
+  noise_pending_ = false;
+  const Node& root = nodes_[0];
+  if (root.num_edges < 2) return;
+  std::gamma_distribution<double> gamma(params_.dirichlet_total_alpha / root.num_edges, 1.0);
+  scratch_.resize(root.num_edges);
+  double sum = 0;
+  for (float& v : scratch_) {
+    v = static_cast<float>(gamma(rng_));
+    sum += v;
+  }
+  if (sum <= 0) return;
+  const double w = params_.dirichlet_weight;
+  for (uint32_t i = 0; i < root.num_edges; ++i) {
+    float& prior = edges_[root.first_edge + i].prior;
+    prior = static_cast<float>((1 - w) * prior + w * scratch_[i] / sum);
+  }
+}
+
+uint32_t Search::select_edge(const Node& node, double sigma_prior, bool is_root, double& sigma) {
+  const double w0 = params_.variance_prior_weight;
+  const double variance = (w0 * sigma_prior * sigma_prior + node.m2) / (w0 + node.visits);
+  sigma = std::sqrt(variance);
+  const double sigma_eff = std::sqrt(variance + params_.sigma_min * params_.sigma_min);
+
+  const Edge* edges = edges_.data() + node.first_edge;
+  double visited_prior = 0;
+  for (uint32_t i = 0; i < node.num_edges; ++i) {
+    if (edges[i].child != 0) visited_prior += edges[i].prior;
+  }
+  const double parent_weight = std::min(1.0, visited_prior * visited_prior);
+  const double reduction = (is_root && noise_active_) ? 0.0 : params_.fpu_reduction;
+  const double fpu = parent_weight * node.q + (1 - parent_weight) * node.net_value -
+                     reduction * sigma_eff * std::sqrt(visited_prior);
+  const double explore =
+      params_.exploration * sigma_eff * std::sqrt(static_cast<double>(node.visits - 1) + 0.01);
+
+  uint32_t best = 0, ties = 0;
+  double best_score = -std::numeric_limits<double>::infinity();
+  for (uint32_t i = 0; i < node.num_edges; ++i) {
+    const Edge& e = edges[i];
+    double q = fpu, child_visits = 0;
+    if (e.child != 0) {
+      const Node& child = nodes_[e.child];
+      q = -child.q;
+      child_visits = child.visits;
+    }
+    const double score = q + explore * e.prior / (1 + child_visits);
+    if (score > best_score) {
+      best_score = score;
+      best = i;
+      ties = 1;
+    } else if (score == best_score) {
+      ++ties;
+      if (rng_() % ties == 0) best = i;
+    }
+  }
+  return node.first_edge + best;
+}
+
+bool Search::next_leaf() {
+  while (nodes_[0].visits < static_cast<uint32_t>(target_visits_)) {
+    leaf_game_ = root_game_;
+    path_.clear();
+    uint32_t id = 0;
+    double sigma_prior = root_sigma_prior_;
+    bool reached_terminal = false;
+
+    while (true) {
+      path_.push_back(id);
+      Node& node = nodes_[id];
+      if (node.terminal) {
+        reached_terminal = true;
+        break;
+      }
+      if (node.num_edges == 0) {
+        if (leaf_game_.is_over()) {
+          node.terminal = true;
+          node.net_value = terminal_value(leaf_game_);
+          reached_terminal = true;
+          break;
+        }
+        leaf_game_.classify_moves(legal_, superko_);
+        return true;
+      }
+      double sigma = 0;
+      const uint32_t edge = select_edge(node, sigma_prior, id == 0, sigma);
+      sigma_prior = sigma;
+      if (edges_[edge].child == 0) {
+        edges_[edge].child = static_cast<uint32_t>(nodes_.size());
+        nodes_.emplace_back();  // Invalidates node.
+      }
+      if (!leaf_game_.play(edges_[edge].move)) {
+        throw std::logic_error("Search: illegal move in tree");
+      }
+      id = edges_[edge].child;
+    }
+    if (reached_terminal) backup(nodes_[path_.back()].net_value);
+  }
+  return false;
+}
+
+void Search::apply_evaluation(const float* policy, const uint16_t* symmetry, float score) {
+  const uint32_t id = path_.back();
+  const int count = static_cast<int>(legal_.size()) + 1;  // Pass is always legal.
+
+  scratch_.resize(count);
+  float max_logit = -std::numeric_limits<float>::infinity();
+  for (int i = 0; i < count; ++i) {
+    const go::Point move = i + 1 < count ? legal_[i] : go::kPass;
+    const int index = go::point_index(move, n_);
+    const int net_index = (symmetry && move != go::kPass) ? symmetry[index] : index;
+    scratch_[i] = policy[net_index];
+    max_logit = std::max(max_logit, scratch_[i]);
+  }
+  double sum = 0;
+  for (float& v : scratch_) {
+    v = std::exp(v - max_logit);
+    sum += v;
+  }
+
+  Node& node = nodes_[id];
+  node.first_edge = static_cast<uint32_t>(edges_.size());
+  node.num_edges = static_cast<uint16_t>(count);
+  node.net_value = score;
+  for (int i = 0; i < count; ++i) {
+    Edge e;
+    e.move = i + 1 < count ? legal_[i] : go::kPass;
+    e.prior = static_cast<float>(scratch_[i] / sum);
+    edges_.push_back(e);
+  }
+  if (id == 0 && noise_pending_) apply_noise();
+  backup(score);
+}
+
+void Search::backup(double value) {
+  for (auto it = path_.rbegin(); it != path_.rend(); ++it) {
+    Node& node = nodes_[*it];
+    ++node.visits;
+    const double delta = value - node.q;
+    node.q += delta / node.visits;
+    node.m2 += delta * (value - node.q);
+    value = -value;
+  }
+}
+
+void Search::root_visit_counts(uint16_t* out) const {
+  std::fill_n(out, n_ * n_ + 1, uint16_t{0});
+  const Node& root = nodes_[0];
+  for (uint32_t i = 0; i < root.num_edges; ++i) {
+    const Edge& e = edges_[root.first_edge + i];
+    if (e.child != 0) {
+      out[go::point_index(e.move, n_)] =
+          static_cast<uint16_t>(std::min<uint32_t>(nodes_[e.child].visits, 65535));
+    }
+  }
+}
+
+go::Point Search::choose_move(double temperature) {
+  const Node& root = nodes_[0];
+  if (root.num_edges == 0) throw std::logic_error("Search::choose_move: root not expanded");
+  const Edge* edges = edges_.data() + root.first_edge;
+
+  uint32_t most = 0;
+  for (uint32_t i = 0; i < root.num_edges; ++i) {
+    if (edges[i].child != 0) most = std::max(most, nodes_[edges[i].child].visits);
+  }
+  if (most == 0) {
+    const Edge* best = std::max_element(
+        edges, edges + root.num_edges,
+        [](const Edge& a, const Edge& b) { return a.prior < b.prior; });
+    return best->move;
+  }
+
+  scratch_.resize(root.num_edges);
+  double total = 0;
+  for (uint32_t i = 0; i < root.num_edges; ++i) {
+    const uint32_t v = edges[i].child != 0 ? nodes_[edges[i].child].visits : 0;
+    double weight;
+    if (temperature <= 0) {
+      weight = v == most ? 1.0 : 0.0;
+    } else {
+      weight = v == 0 ? 0.0 : std::pow(static_cast<double>(v) / most, 1.0 / temperature);
+    }
+    scratch_[i] = static_cast<float>(weight);
+    total += scratch_[i];
+  }
+  double r = std::uniform_real_distribution<double>(0.0, total)(rng_);
+  uint32_t last = 0;
+  for (uint32_t i = 0; i < root.num_edges; ++i) {
+    if (scratch_[i] <= 0) continue;
+    last = i;
+    r -= scratch_[i];
+    if (r < 0) return edges[i].move;
+  }
+  return edges[last].move;  // Rounding left a sliver of r.
+}
+
+bool Search::validate() const {
+  double sum_squares = 0;
+  return validate_node(0, root_game_, sum_squares);
+}
+
+bool Search::validate_node(uint32_t id, const go::Game& game, double& sum_squares) const {
+  const Node& node = nodes_[id];
+  if (node.visits == 0) return false;
+  double total = 0;
+  if (node.terminal) {
+    if (!game.is_over() || node.net_value != terminal_value(game)) return false;
+    total = static_cast<double>(node.visits) * node.net_value;
+    sum_squares = static_cast<double>(node.visits) * node.net_value * node.net_value;
+  } else {
+    if (game.is_over() || node.num_edges == 0) return false;
+    std::vector<go::Point> legal;
+    go::PointMask superko;
+    game.classify_moves(legal, superko);
+    if (node.num_edges != legal.size() + 1) return false;
+
+    std::vector<uint8_t> seen(go::kNumPoints, 0);
+    total = node.net_value;
+    sum_squares = static_cast<double>(node.net_value) * node.net_value;
+    uint32_t child_visits = 0;
+    double prior_sum = 0;
+    for (uint32_t i = 0; i < node.num_edges; ++i) {
+      const Edge& e = edges_[node.first_edge + i];
+      if (seen[e.move] || !game.is_legal(e.move) || e.prior < 0) return false;
+      seen[e.move] = 1;
+      prior_sum += e.prior;
+      if (e.child == 0) continue;
+      go::Game next = game;
+      next.play(e.move);
+      double child_squares = 0;
+      if (!validate_node(e.child, next, child_squares)) return false;
+      const Node& child = nodes_[e.child];
+      total -= child.q * child.visits;
+      sum_squares += child_squares;
+      child_visits += child.visits;
+    }
+    if (node.visits != child_visits + 1) return false;
+    if (std::fabs(prior_sum - 1.0) > 1e-3) return false;
+  }
+  const double visits = node.visits;
+  if (std::fabs(node.q * visits - total) > 1e-6 * (1 + std::fabs(total))) return false;
+  const double expected_m2 = sum_squares - visits * node.q * node.q;
+  return node.m2 >= -1e-6 && std::fabs(node.m2 - expected_m2) <= 1e-6 * (1 + sum_squares);
+}
+
+}  // namespace search

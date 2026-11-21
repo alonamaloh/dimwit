@@ -1,0 +1,63 @@
+cmake_minimum_required(VERSION 3.25)
+
+if(NOT DEFINED CMAKE_CUDA_COMPILER AND EXISTS /usr/local/cuda/bin/nvcc)
+  set(CMAKE_CUDA_COMPILER /usr/local/cuda/bin/nvcc)
+endif()
+set(CMAKE_CUDA_ARCHITECTURES native)
+
+project(go_engine LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
+                    $<$<COMPILE_LANGUAGE:CXX>:-Wpedantic>)
+set(CMAKE_CXX_FLAGS_RELEASE "-O3 -march=native -DNDEBUG")
+set(CMAKE_CUDA_FLAGS_RELEASE "-O3 -DNDEBUG")
+
+find_package(CUDAToolkit REQUIRED)
+
+add_library(go_core src/go/board.cpp)
+target_include_directories(go_core PUBLIC src)
+
+add_library(go_nn src/nn/weights.cpp src/nn/cuda_net.cu)
+target_link_libraries(go_nn PUBLIC go_core CUDA::cublas CUDA::cudart)
+
+add_library(go_search src/search/mcts.cpp)
+target_link_libraries(go_search PUBLIC go_core)
+
+find_library(ZSTD_LIBRARY zstd REQUIRED)
+add_library(go_selfplay src/selfplay/selfplay.cpp src/selfplay/match.cpp)
+target_link_libraries(go_selfplay PUBLIC go_search go_nn ${ZSTD_LIBRARY})
+
+add_executable(selfplay src/tools/selfplay_main.cpp)
+target_link_libraries(selfplay PRIVATE go_selfplay)
+
+add_executable(match src/tools/match_main.cpp)
+target_link_libraries(match PRIVATE go_selfplay)
+
+enable_testing()
+
+add_executable(test_search tests/test_search.cpp)
+target_link_libraries(test_search PRIVATE go_search)
+add_test(NAME search COMMAND test_search)
+
+add_executable(test_board tests/test_board.cpp)
+target_link_libraries(test_board PRIVATE go_core)
+# The tests use their own CHECK macro, so they stay active in Release builds.
+add_test(NAME board COMMAND test_board)
+
+add_executable(bench_board tests/bench_board.cpp)
+target_link_libraries(bench_board PRIVATE go_core)
+
+add_executable(nn_parity tests/nn_parity.cpp)
+target_link_libraries(nn_parity PRIVATE go_nn)
