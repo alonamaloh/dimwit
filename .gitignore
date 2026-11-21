@@ -16,3 +16,6 @@ runs/
 
 # Local tool state
 .claude/
+
+# Third-party checkouts
+external/

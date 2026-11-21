@@ -32,8 +32,9 @@ target_include_directories(go_core PUBLIC src)
 add_library(go_nn src/nn/weights.cpp src/nn/cuda_net.cu)
 target_link_libraries(go_nn PUBLIC go_core CUDA::cublas CUDA::cudart)
 
-add_library(go_search src/search/mcts.cpp)
-target_link_libraries(go_search PUBLIC go_core)
+find_package(Threads REQUIRED)
+add_library(go_search src/search/mcts.cpp src/search/parallel.cpp)
+target_link_libraries(go_search PUBLIC go_core Threads::Threads)
 
 find_library(ZSTD_LIBRARY zstd REQUIRED)
 add_library(go_selfplay src/selfplay/selfplay.cpp src/selfplay/match.cpp)
@@ -51,11 +52,18 @@ target_link_libraries(go_gtp PUBLIC go_search)
 add_executable(gtp src/tools/gtp_main.cpp)
 target_link_libraries(gtp PRIVATE go_gtp go_nn)
 
+add_executable(search_bench src/tools/search_bench.cpp)
+target_link_libraries(search_bench PRIVATE go_search go_nn)
+
 enable_testing()
 
 add_executable(test_search tests/test_search.cpp)
 target_link_libraries(test_search PRIVATE go_search)
 add_test(NAME search COMMAND test_search)
+
+add_executable(test_parallel tests/test_parallel.cpp)
+target_link_libraries(test_parallel PRIVATE go_search)
+add_test(NAME parallel COMMAND test_parallel)
 
 add_executable(test_gtp tests/test_gtp.cpp)
 target_link_libraries(test_gtp PRIVATE go_gtp)

@@ -1,0 +1,530 @@
+// Tests the concurrent search against the sequential reference with a fake network.
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "go/board.h"
+#include "nn/features.h"
+#include "search/mcts.h"
+#include "search/parallel.h"
+
+using namespace go;
+using search::InferenceBackend;
+using search::InferenceLane;
+using search::ParallelConfig;
+using search::ParallelSearch;
+using search::Params;
+using search::Search;
+using search::SearchLimits;
+
+#define CHECK(cond)                                                   \
+  do {                                                                \
+    if (!(cond)) {                                                    \
+      std::fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::exit(1);                                                   \
+    }                                                                 \
+  } while (0)
+
+#ifndef TIME_SLACK
+#define TIME_SLACK 0.05  // Sanitizer builds override this.
+#endif
+
+namespace {
+
+// A deterministic function of the encoded position, with no exact ties.
+void fake_eval(const int16_t* raw, const float* global, int n, float* policy, float& score) {
+  const int area = n * n;
+  uint64_t h = 0xcbf29ce484222325ULL ^ static_cast<uint64_t>(global[0]);
+  int material = 0;
+  for (int i = 0; i < nn::kRawPlanes * area; ++i) {
+    h = (h ^ static_cast<uint16_t>(raw[i])) * 0x100000001b3ULL;
+    if (i < area) material += raw[i] == 1 ? 1 : raw[i] == 2 ? -1 : 0;
+  }
+  std::mt19937_64 gen(h);
+  // The index term keeps priors distinct, because the two searches break exact ties differently.
+  for (int i = 0; i <= area; ++i) {
+    policy[i] = static_cast<float>(gen() % 1000) / 250.0f + static_cast<float>(i) / 1024.0f;
+  }
+  score = static_cast<float>(material) + static_cast<float>(gen() % 100000) / 25000.0f - 2.0f;
+}
+
+class FakeBackend;
+
+class FakeLane final : public InferenceLane {
+ public:
+  FakeLane(FakeBackend& owner, int n, int batch);
+  int16_t* spatial(int i) override { return raw_.data() + i * nn::kRawPlanes * n_ * n_; }
+  float* global(int i) override { return global_.data() + i * nn::kNumGlobal; }
+  void forward(int batch) override;
+  const float* policy(int i) const override { return policy_.data() + i * (n_ * n_ + 1); }
+  float score(int i) const override { return score_[i]; }
+
+ private:
+  FakeBackend& owner_;
+  int n_;
+  std::vector<int16_t> raw_;
+  std::vector<float> global_, policy_, score_;
+  std::mt19937 rng_{std::random_device{}()};
+};
+
+class FakeBackend final : public InferenceBackend {
+ public:
+  std::unique_ptr<InferenceLane> create_lane(int n, int batch) override {
+    return std::make_unique<FakeLane>(*this, n, batch);
+  }
+  std::atomic<long> evaluations{0}, batches{0};
+  std::atomic<int> max_batch_seen{0};
+  int max_delay_us = 0;
+  int fixed_delay_us = 0;
+  long fail_after = -1;
+};
+
+FakeLane::FakeLane(FakeBackend& owner, int n, int batch)
+    : owner_(owner),
+      n_(n),
+      raw_(static_cast<size_t>(batch) * nn::kRawPlanes * n * n),
+      global_(static_cast<size_t>(batch) * nn::kNumGlobal),
+      policy_(static_cast<size_t>(batch) * (n * n + 1)),
+      score_(batch) {}
+
+void FakeLane::forward(int batch) {
+  const long done = owner_.evaluations.fetch_add(batch);
+  owner_.batches.fetch_add(1);
+  int seen = owner_.max_batch_seen.load();
+  while (batch > seen && !owner_.max_batch_seen.compare_exchange_weak(seen, batch)) {}
+  if (owner_.fail_after >= 0 && done >= owner_.fail_after) throw std::runtime_error("fake GPU failure");
+  if (owner_.fixed_delay_us > 0) {
+    std::this_thread::sleep_for(std::chrono::microseconds(owner_.fixed_delay_us));
+  }
+  if (owner_.max_delay_us > 0) {
+    std::this_thread::sleep_for(std::chrono::microseconds(rng_() % (owner_.max_delay_us + 1)));
+  }
+  for (int i = 0; i < batch; ++i) {
+    fake_eval(spatial(i), global(i), n_, policy_.data() + i * (n_ * n_ + 1), score_[i]);
+  }
+}
+
+ParallelConfig sequential_config() {
+  ParallelConfig c;
+  c.threads = 1;
+  c.inflight = 1;
+  c.batch = 1;
+  c.lanes = 1;
+  c.batch_wait_ms = 0;
+  c.random_symmetry = false;
+  c.early_stop = false;
+  return c;
+}
+
+void run_reference(Search& s, int n, int visits) {
+  std::vector<int16_t> raw(nn::kRawPlanes * n * n);
+  std::vector<float> policy(n * n + 1);
+  float global[nn::kNumGlobal];
+  s.begin(visits, false);
+  while (s.next_leaf()) {
+    float score = 0;
+    nn::encode_raw(s.leaf_game(), s.leaf_superko(), nullptr, raw.data(), global);
+    fake_eval(raw.data(), global, n, policy.data(), score);
+    s.apply_evaluation(policy.data(), nullptr, score);
+  }
+}
+
+void test_matches_sequential_reference() {
+  long compared = 0;
+  std::mt19937_64 rng(17);
+  for (int n : {2, 3, 5, 7, 9}) {
+    for (int game = 0; game < (n <= 5 ? 12 : 4); ++game) {
+      FakeBackend backend;
+      ParallelSearch parallel(Params{}, sequential_config(), n, backend);
+      Search reference(Params{}, n, 3);
+      const Game start(n, 0.0);
+      parallel.set_root(start);
+      reference.set_root(start);
+      for (int ply = 0; ply < 3 * n * n && !reference.root_game().is_over(); ++ply) {
+        const int visits = 2 + static_cast<int>(rng() % 150);
+        run_reference(reference, n, visits);
+        parallel.run(SearchLimits{visits});
+        CHECK(parallel.validate());
+        CHECK(parallel.root_visits() == reference.root_visits());
+        CHECK(std::abs(parallel.root_value() - reference.root_value()) < 1e-6);
+
+        std::vector<uint16_t> ref_counts(n * n + 1);
+        std::vector<uint32_t> par_counts(n * n + 1);
+        reference.root_visit_counts(ref_counts.data());
+        parallel.root_visit_counts(par_counts.data());
+        for (int i = 0; i <= n * n; ++i) CHECK(par_counts[i] == ref_counts[i]);
+        ++compared;
+
+        const Point move = reference.choose_move(0.0);
+        reference.advance(move);
+        parallel.advance(move);
+      }
+    }
+  }
+  std::printf("sequential reference: identical visit counts over %ld searches\n", compared);
+}
+
+void test_concurrency_invariants() {
+  struct Case {
+    int threads, inflight, batch, lanes, delay;
+  };
+  const Case cases[] = {{2, 2, 1, 1, 0},    {4, 8, 4, 2, 50},    {8, 32, 16, 2, 100},
+                        {8, 128, 64, 2, 0}, {12, 256, 32, 3, 200}, {16, 16, 8, 2, 20},
+                        {3, 64, 64, 1, 300}};
+  std::mt19937_64 rng(23);
+  long searches = 0;
+  for (const Case& c : cases) {
+    for (int n : {2, 3, 5, 9}) {
+      FakeBackend backend;
+      backend.max_delay_us = c.delay;
+      ParallelConfig cfg;
+      cfg.threads = c.threads;
+      cfg.inflight = c.inflight;
+      cfg.batch = c.batch;
+      cfg.lanes = c.lanes;
+      cfg.early_stop = false;
+      cfg.seed = rng();
+      ParallelSearch s(Params{}, cfg, n, backend);
+      s.set_root(Game(n, 0.0));
+      for (int ply = 0; ply < 2 * n * n && !s.root_game().is_over(); ++ply) {
+        const int target = 2 + static_cast<int>(rng() % 400);
+        const int before = s.root_visits();
+        s.run(SearchLimits{target});
+        CHECK(s.root_visits() == std::max({target, before, 2}));
+        CHECK(s.validate());
+        std::vector<uint32_t> counts(n * n + 1);
+        s.root_visit_counts(counts.data());
+        long sum = 0;
+        for (uint32_t v : counts) sum += v;
+        CHECK(sum == s.root_visits() - 1);
+        const Point move = s.choose_move();
+        const int reused = static_cast<int>(counts[point_index(move, n)]);
+        CHECK(reused > 0);
+        s.advance(move);
+        CHECK(s.root_visits() == reused);
+        if (!s.root_game().is_over()) CHECK(s.validate());
+        ++searches;
+      }
+    }
+  }
+  std::printf("concurrency invariants: ok over %ld searches\n", searches);
+}
+
+void test_batches_form() {
+  FakeBackend backend;
+  backend.fixed_delay_us = 300;
+  ParallelConfig cfg;
+  cfg.threads = 8;
+  cfg.inflight = 128;
+  cfg.batch = 64;
+  cfg.lanes = 2;
+  cfg.early_stop = false;
+  ParallelSearch s(Params{}, cfg, 9, backend);
+  s.set_root(Game(9, 0.0));
+  s.run(SearchLimits{4000});
+  CHECK(s.root_visits() == 4000);
+  CHECK(s.validate());
+  const double mean = static_cast<double>(s.last_stats().evaluations) / s.last_stats().batches;
+  std::printf("batching: %ld evaluations in %ld batches, mean batch %.1f, largest %d\n",
+              s.last_stats().evaluations, s.last_stats().batches, mean, backend.max_batch_seen.load());
+  CHECK(mean > 8);
+}
+
+void test_time_limit() {
+  FakeBackend backend;
+  backend.fixed_delay_us = 500;
+  ParallelConfig cfg;
+  cfg.threads = 4;
+  cfg.inflight = 16;
+  cfg.batch = 8;
+  cfg.early_stop = false;
+  ParallelSearch s(Params{}, cfg, 9, backend);
+  s.set_root(Game(9, 0.0));
+  auto started = std::chrono::steady_clock::now();
+  s.run(SearchLimits{100000000, 0.25});
+  double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  std::printf("time limit: asked for 0.25s, used %.3fs, %d visits\n", seconds, s.root_visits());
+  CHECK(seconds >= 0.25 && seconds < 0.25 + TIME_SLACK);
+  CHECK(s.root_visits() > 100);
+  CHECK(s.validate());
+
+  // An expired clock still produces a searched move.
+  s.set_root(Game(9, 0.0));
+  s.run(SearchLimits{100000000, 0.0});
+  CHECK(s.root_visits() >= 2);
+  CHECK(s.validate());
+  CHECK(s.choose_move() != kPass || s.root_visits() >= 2);
+}
+
+void test_no_new_work_when_target_met() {
+  FakeBackend backend;
+  ParallelSearch s(Params{}, sequential_config(), 5, backend);
+  s.set_root(Game(5, 0.0));
+  s.run(SearchLimits{50});
+  const long evaluations = backend.evaluations.load();
+  s.run(SearchLimits{50});
+  s.run(SearchLimits{10});
+  CHECK(backend.evaluations.load() == evaluations);
+  CHECK(s.root_visits() == 50);
+}
+
+void test_failure_is_reported_and_recoverable() {
+  FakeBackend backend;
+  backend.fail_after = 100;
+  ParallelConfig cfg;
+  cfg.threads = 4;
+  cfg.inflight = 32;
+  cfg.batch = 8;
+  cfg.early_stop = false;
+  ParallelSearch s(Params{}, cfg, 9, backend);
+  s.set_root(Game(9, 0.0));
+  bool caught = false;
+  try {
+    s.run(SearchLimits{5000});
+  } catch (const std::runtime_error&) {
+    caught = true;
+  }
+  CHECK(caught);
+  backend.fail_after = -1;
+  s.run(SearchLimits{500});
+  CHECK(s.root_visits() == 500);
+  CHECK(s.validate());
+}
+
+void test_early_stop_keeps_the_move() {
+  std::mt19937_64 rng(31);
+  long full = 0, stopped = 0, searches = 0, early = 0;
+  for (int n : {5, 7, 9}) {
+    for (int game = 0; game < 6; ++game) {
+      Game position(n, 0.0);
+      std::vector<Point> legal;
+      PointMask ko;
+      const int plies = 2 + static_cast<int>(rng() % (n * n / 2));
+      for (int i = 0; i < plies; ++i) {
+        position.classify_moves(legal, ko);
+        if (legal.empty()) break;
+        position.play(legal[rng() % legal.size()]);
+      }
+      const int visits = 200 + static_cast<int>(rng() % 3000);
+      FakeBackend a, b;
+      ParallelConfig stop_cfg = sequential_config();
+      stop_cfg.early_stop = true;
+      ParallelSearch with_stop(Params{}, stop_cfg, n, a), without(Params{}, sequential_config(), n, b);
+      with_stop.set_root(position);
+      without.set_root(position);
+      with_stop.run(SearchLimits{visits});
+      without.run(SearchLimits{visits});
+      CHECK(with_stop.validate());
+      CHECK(with_stop.choose_move() == without.choose_move());
+      CHECK(with_stop.root_visits() <= without.root_visits());
+      full += without.root_visits();
+      stopped += with_stop.root_visits();
+      early += with_stop.last_stats().early_stopped;
+      ++searches;
+    }
+  }
+  std::printf("early stop: same move in %ld searches, %ld stopped early, visits %ld -> %ld\n",
+              searches, early, full, stopped);
+  CHECK(early > 0);
+
+  // A parallel search also stops, and its tree stays valid.
+  FakeBackend backend;
+  ParallelConfig cfg;
+  cfg.threads = 4;
+  cfg.inflight = 16;
+  cfg.batch = 8;
+  ParallelSearch s(Params{}, cfg, 9, backend);
+  s.set_root(Game(9, 0.0));
+  s.run(SearchLimits{20000});
+  CHECK(s.validate());
+}
+
+void test_ramp_limits_inflight() {
+  class CountingLane final : public InferenceLane {
+   public:
+    CountingLane(int n, int batch, std::atomic<int>& largest)
+        : n_(n), largest_(largest), raw_(static_cast<size_t>(batch) * 4 * n * n), global_(batch),
+          policy_(static_cast<size_t>(batch) * (n * n + 1)), score_(batch) {}
+    int16_t* spatial(int i) override { return raw_.data() + i * 4 * n_ * n_; }
+    float* global(int i) override { return global_.data() + i; }
+    void forward(int batch) override {
+      int seen = largest_.load();
+      while (batch > seen && !largest_.compare_exchange_weak(seen, batch)) {}
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+      for (int i = 0; i < batch; ++i) fake_eval(spatial(i), global(i), n_, policy_.data() + i * (n_ * n_ + 1), score_[i]);
+    }
+    const float* policy(int i) const override { return policy_.data() + i * (n_ * n_ + 1); }
+    float score(int i) const override { return score_[i]; }
+
+   private:
+    int n_;
+    std::atomic<int>& largest_;
+    std::vector<int16_t> raw_;
+    std::vector<float> global_, policy_, score_;
+  };
+  class CountingBackend final : public InferenceBackend {
+   public:
+    std::unique_ptr<InferenceLane> create_lane(int n, int batch) override {
+      return std::make_unique<CountingLane>(n, batch, largest);
+    }
+    std::atomic<int> largest{0};
+  };
+  CountingBackend backend;
+  ParallelConfig cfg;
+  cfg.threads = 8;
+  cfg.inflight = 128;
+  cfg.batch = 128;
+  cfg.lanes = 1;
+  cfg.inflight_scale = 1.0;
+  cfg.early_stop = false;
+  ParallelSearch s(Params{}, cfg, 9, backend);
+  s.set_root(Game(9, 0.0));
+  s.run(SearchLimits{400});  // The cap reaches only sqrt(401), about 20.
+  CHECK(s.root_visits() == 400);
+  CHECK(s.validate());
+  std::printf("in-flight ramp: largest batch %d at 400 visits\n", backend.largest.load());
+  CHECK(backend.largest.load() <= 28);
+}
+
+void test_non_finite_network_output() {
+  class BadLane final : public InferenceLane {
+   public:
+    BadLane(int n, int batch, int mode)
+        : n_(n), mode_(mode), raw_(static_cast<size_t>(batch) * 4 * n * n), global_(batch),
+          policy_(static_cast<size_t>(batch) * (n * n + 1)), score_(batch) {}
+    int16_t* spatial(int i) override { return raw_.data() + i * 4 * n_ * n_; }
+    float* global(int i) override { return global_.data() + i; }
+    void forward(int batch) override {
+      for (int i = 0; i < batch; ++i) {
+        fake_eval(spatial(i), global(i), n_, policy_.data() + i * (n_ * n_ + 1), score_[i]);
+        if (mode_ == 0) score_[i] = std::numeric_limits<float>::quiet_NaN();
+        if (mode_ == 1) policy_[i * (n_ * n_ + 1) + n_ * n_] = std::numeric_limits<float>::quiet_NaN();
+        if (mode_ == 2) policy_[i * (n_ * n_ + 1) + n_ * n_] = std::numeric_limits<float>::infinity();
+      }
+    }
+    const float* policy(int i) const override { return policy_.data() + i * (n_ * n_ + 1); }
+    float score(int i) const override { return score_[i]; }
+
+   private:
+    int n_, mode_;
+    std::vector<int16_t> raw_;
+    std::vector<float> global_, policy_, score_;
+  };
+  class BadBackend final : public InferenceBackend {
+   public:
+    explicit BadBackend(int mode) : mode_(mode) {}
+    std::unique_ptr<InferenceLane> create_lane(int n, int batch) override {
+      return std::make_unique<BadLane>(n, batch, mode_);
+    }
+
+   private:
+    int mode_;
+  };
+  for (int mode = 0; mode < 3; ++mode) {
+    BadBackend backend(mode);
+    ParallelConfig cfg;
+    cfg.threads = 2;
+    cfg.inflight = 4;
+    cfg.batch = 2;
+    cfg.lanes = 1;
+    ParallelSearch s(Params{}, cfg, 5, backend);
+    s.set_root(Game(5, 0.0));
+    bool caught = false;
+    try {
+      s.run(SearchLimits{100});
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    CHECK(caught);
+  }
+}
+
+void test_symmetry_mapping() {
+  // A spike on one canonical move must survive a random symmetry on every evaluation.
+  class SpikeLane final : public InferenceLane {
+   public:
+    SpikeLane(int n, int batch)
+        : n_(n), raw_(static_cast<size_t>(batch) * 4 * n * n), global_(batch),
+          policy_(static_cast<size_t>(batch) * (n * n + 1)), score_(batch) {}
+    int16_t* spatial(int i) override { return raw_.data() + i * 4 * n_ * n_; }
+    float* global(int i) override { return global_.data() + i; }
+    void forward(int batch) override {
+      const nn::Symmetries symmetries(n_);
+      const Game marker = [&] {
+        Game g(n_, 0.0);
+        g.play(make_point(1, 0));
+        return g;
+      }();
+      for (int b = 0; b < batch; ++b) {
+        // Recover the applied symmetry from where the marker stone landed.
+        int spot = -1;
+        for (int i = 0; i < n_ * n_; ++i) {
+          if (spatial(b)[i] != 0) spot = i;
+        }
+        float* out = policy_.data() + b * (n_ * n_ + 1);
+        std::fill(out, out + n_ * n_ + 1, -20.0f);
+        for (int s = 0; s < nn::kNumSymmetries; ++s) {
+          const uint16_t* map = symmetries.get(s);
+          if (map[point_index(make_point(1, 0), n_)] == spot) {
+            out[map[point_index(make_point(3, 5), n_)]] = 10.0f;
+            break;
+          }
+        }
+        score_[b] = 0;
+      }
+    }
+    const float* policy(int i) const override { return policy_.data() + i * (n_ * n_ + 1); }
+    float score(int i) const override { return score_[i]; }
+
+   private:
+    int n_;
+    std::vector<int16_t> raw_;
+    std::vector<float> global_, policy_, score_;
+  };
+  class SpikeBackend final : public InferenceBackend {
+   public:
+    std::unique_ptr<InferenceLane> create_lane(int n, int batch) override {
+      return std::make_unique<SpikeLane>(n, batch);
+    }
+  };
+
+  SpikeBackend backend;
+  ParallelConfig cfg;
+  cfg.threads = 2;
+  cfg.inflight = 1;
+  cfg.batch = 1;
+  cfg.lanes = 1;
+  for (uint64_t seed = 1; seed <= 16; ++seed) {
+    cfg.seed = seed;
+    ParallelSearch s(Params{}, cfg, 7, backend);
+    Game g(7, 0.0);
+    g.play(make_point(1, 0));
+    s.set_root(g);
+    s.run(SearchLimits{2});
+    CHECK(s.choose_move() == make_point(3, 5));
+  }
+}
+
+}  // namespace
+
+int main() {
+  test_matches_sequential_reference();
+  test_concurrency_invariants();
+  test_batches_form();
+  test_time_limit();
+  test_no_new_work_when_target_met();
+  test_failure_is_reported_and_recoverable();
+  test_early_stop_keeps_the_move();
+  test_ramp_limits_inflight();
+  test_non_finite_network_output();
+  test_symmetry_mapping();
+  std::puts("all parallel search tests passed");
+  return 0;
+}

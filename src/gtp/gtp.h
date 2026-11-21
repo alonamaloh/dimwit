@@ -4,6 +4,7 @@
 // finished games must be scored on the same scale. Komi only affects final_score.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -13,19 +14,9 @@
 #include <vector>
 
 #include "go/board.h"
-#include "search/mcts.h"
+#include "search/parallel.h"
 
 namespace gtp {
-
-class Evaluator {
- public:
-  virtual ~Evaluator() = default;
-  virtual void set_board_size(int n) = 0;
-  // policy: receives [n*n+1] logits in canonical order, pass last.
-  // score: receives the expected score margin for the player to move.
-  virtual void evaluate(const go::Game& game, const go::PointMask& superko,
-                        std::vector<float>& policy, float& score) = 0;
-};
 
 struct Options {
   int board_size = 9;
@@ -33,7 +24,9 @@ struct Options {
   double komi = 7.5;
   uint64_t seed = 1;
   bool verbose = false;  // Logs each generated move to stderr.
+  double move_seconds = 0;  // If positive, a fixed time per move that overrides the clock.
   search::Params search;
+  search::ParallelConfig parallel;
 };
 
 // GTP vertices: columns A-T without I, row 1 at the bottom, or "pass".
@@ -42,7 +35,7 @@ std::string format_vertex(go::Point p, int n);
 
 class Engine {
  public:
-  Engine(Evaluator& evaluator, const Options& options);
+  Engine(search::InferenceBackend& backend, const Options& options);
 
   // Handles one input line and returns the complete response, including the
   // terminating blank line. Returns an empty string for blank and comment lines.
@@ -60,6 +53,8 @@ class Engine {
   Reply cmd_komi(const std::vector<std::string>& args);
   Reply cmd_play(const std::vector<std::string>& args);
   Reply cmd_genmove(const std::vector<std::string>& args, bool commit);
+  Reply cmd_time_settings(const std::vector<std::string>& args);
+  Reply cmd_time_left(const std::vector<std::string>& args);
   Reply cmd_undo();
   Reply cmd_final_score() const;
   Reply cmd_final_status_list(const std::vector<std::string>& args) const;
@@ -68,15 +63,30 @@ class Engine {
   void reset(int n);
   void rebuild();
   bool apply(go::Color color, go::Point move);
+  // Seconds to spend on this move; infinite when there is no clock.
+  double time_budget(go::Color color) const;
 
-  Evaluator& evaluator_;
+  struct Clock {
+    double seconds = -1;  // Negative means no time limit.
+    int stones = 0;       // Moves to play within seconds; 0 means sudden death or main time.
+  };
+  // Measures how much more the clock loses per move than the search itself uses.
+  struct LagMeter {
+    double first_left = -1;
+    double spent = 0;
+    int moves = 0;
+  };
+
+  search::InferenceBackend& backend_;
   Options options_;
   int n_;
   double komi_;
   go::Game game_;
-  std::unique_ptr<search::Search> search_;
+  std::unique_ptr<search::ParallelSearch> search_;
   std::vector<std::pair<go::Color, go::Point>> history_;
-  std::vector<float> policy_;
+  Clock initial_clock_;
+  std::array<Clock, 3> clocks_{};  // Indexed by go::Color.
+  std::array<LagMeter, 3> lag_{};  // Indexed by go::Color.
   bool finished_ = false;
 };
 

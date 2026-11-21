@@ -7,10 +7,21 @@
 #include <cstdio>
 #include <exception>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 
 namespace gtp {
 namespace {
+
+// Clock management. The reserve covers process and network latency, and planning
+// for at least this many more moves means the clock can never be spent in one go.
+constexpr double kClockReserveSeconds = 3.0;
+constexpr double kExpectedPliesPerPoint = 1.25;
+constexpr double kMinMovesToPlan = 12.0;
+// Measured lag is reserved for this many of our moves, so that even a very long
+// game cannot run the clock out through per-move overhead.
+constexpr double kLagHorizonMoves = 120.0;
+constexpr int kMinLagSamples = 10;
 
 constexpr const char* kCommands[] = {
     "protocol_version", "name",          "version",   "known_command", "list_commands",
@@ -63,6 +74,35 @@ std::string format_number(double value) {
   return buffer;
 }
 
+std::optional<double> parse_seconds(const std::string& text) {
+  try {
+    size_t used = 0;
+    const double value = std::stod(text, &used);
+    if (used != text.size() || !std::isfinite(value) || value < 0) return std::nullopt;
+    return value;
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
+// CGOS can report a negative clock after a reconnect. Negative means "no limit"
+// internally, so it is clamped to zero: out of time, play the minimum search.
+std::optional<double> parse_time_left(const std::string& text) {
+  try {
+    size_t used = 0;
+    const double value = std::stod(text, &used);
+    if (used != text.size() || !std::isfinite(value)) return std::nullopt;
+    return std::max(0.0, value);
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
+std::optional<int> parse_stones(const std::string& text) {
+  if (!all_digits(text) || text.size() > 6) return std::nullopt;
+  return std::stoi(text);
+}
+
 }  // namespace
 
 std::optional<go::Point> parse_vertex(std::string_view text, int n) {
@@ -88,8 +128,8 @@ std::string format_vertex(go::Point p, int n) {
   return out;
 }
 
-Engine::Engine(Evaluator& evaluator, const Options& options)
-    : evaluator_(evaluator),
+Engine::Engine(search::InferenceBackend& backend, const Options& options)
+    : backend_(backend),
       options_(options),
       n_(options.board_size),
       komi_(options.komi),
@@ -100,12 +140,16 @@ Engine::Engine(Evaluator& evaluator, const Options& options)
 
 void Engine::reset(int n) {
   if (!search_ || n != n_) {
-    evaluator_.set_board_size(n);
-    search_ = std::make_unique<search::Search>(options_.search, n, options_.seed);
+    search::ParallelConfig config = options_.parallel;
+    config.seed = options_.seed;
+    // Built before the old search is released, so a failure leaves the engine usable.
+    search_ = std::make_unique<search::ParallelSearch>(options_.search, config, n, backend_);
   }
   n_ = n;
   game_ = go::Game(n, 0.0);
   history_.clear();
+  clocks_.fill(initial_clock_);
+  lag_.fill(LagMeter{});
   search_->set_root(game_);
 }
 
@@ -191,8 +235,8 @@ Engine::Reply Engine::dispatch(const std::string& command, const std::vector<std
   if (command == "showboard") return {true, board_text()};
   if (command == "final_score") return cmd_final_score();
   if (command == "final_status_list") return cmd_final_status_list(args);
-  // The engine searches a fixed number of visits, so clock commands are accepted and ignored.
-  if (command == "time_settings" || command == "time_left") return {true, ""};
+  if (command == "time_settings") return cmd_time_settings(args);
+  if (command == "time_left") return cmd_time_left(args);
   return {false, "unknown command"};
 }
 
@@ -241,19 +285,31 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
   }
 
   const auto started = std::chrono::steady_clock::now();
-  search_->begin(options_.visits, false);
-  while (search_->next_leaf()) {
-    float score = 0;
-    evaluator_.evaluate(search_->leaf_game(), search_->leaf_superko(), policy_, score);
-    search_->apply_evaluation(policy_.data(), nullptr, score);
+  try {
+    search_->run(search::SearchLimits{options_.visits, time_budget(*color)});
+  } catch (...) {
+    if (*color != previous) {
+      game_.set_to_move(previous);
+      search_->set_root(game_);
+    }
+    throw;
   }
-  const go::Point move = search_->choose_move(0.0);
+  const go::Point move = search_->choose_move();
+  const double seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  if (lag_[*color].first_left >= 0) {
+    lag_[*color].spent += seconds;
+    ++lag_[*color].moves;
+  }
   if (options_.verbose) {
-    const double seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    std::fprintf(stderr, "%s %s: %d visits, expected margin for mover %+.1f, %.2fs\n",
+    const search::SearchStats& stats = search_->last_stats();
+    std::fprintf(stderr, "%s %s: %d visits (%ld new), expected margin for mover %+.1f, %.2fs, "
+                 "%.0f evals/s, mean batch %.1f%s\n",
                  *color == go::kBlack ? "B" : "W", format_vertex(move, n_).c_str(),
-                 search_->root_visits(), search_->root_value(), seconds);
+                 search_->root_visits(), stats.evaluations + stats.terminal_visits,
+                 search_->root_value(), seconds, stats.evaluations / std::max(seconds, 1e-9),
+                 stats.batches ? static_cast<double>(stats.evaluations) / stats.batches : 0.0,
+                 stats.early_stopped ? ", stopped early" : "");
   }
 
   if (commit) {
@@ -263,6 +319,53 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
     search_->set_root(game_);
   }
   return {true, format_vertex(move, n_)};
+}
+
+Engine::Reply Engine::cmd_time_settings(const std::vector<std::string>& args) {
+  if (args.size() != 3) return {false, "syntax error"};
+  const auto main_time = parse_seconds(args[0]);
+  const auto byo_time = parse_seconds(args[1]);
+  const auto byo_stones = parse_stones(args[2]);
+  if (!main_time || !byo_time || !byo_stones) return {false, "syntax error"};
+  if (*byo_time > 0 && *byo_stones == 0) {
+    initial_clock_ = Clock{};  // GTP's way of saying there is no time limit.
+  } else if (*main_time > 0 || *byo_stones == 0) {
+    initial_clock_ = Clock{*main_time, 0};
+  } else {
+    initial_clock_ = Clock{*byo_time, *byo_stones};
+  }
+  clocks_.fill(initial_clock_);
+  lag_.fill(LagMeter{});
+  return {true, ""};
+}
+
+Engine::Reply Engine::cmd_time_left(const std::vector<std::string>& args) {
+  if (args.size() != 3) return {false, "syntax error"};
+  const auto color = parse_color(args[0]);
+  const auto seconds = parse_time_left(args[1]);
+  const auto stones = parse_stones(args[2]);
+  if (!color || !seconds || !stones) return {false, "syntax error"};
+  clocks_[*color] = Clock{*seconds, *stones};
+  if (*stones == 0 && lag_[*color].first_left < 0) lag_[*color].first_left = *seconds;
+  return {true, ""};
+}
+
+double Engine::time_budget(go::Color color) const {
+  if (options_.move_seconds > 0) return options_.move_seconds;
+  const Clock& clock = clocks_[color];
+  if (clock.seconds < 0) return std::numeric_limits<double>::infinity();
+  const LagMeter& meter = lag_[color];
+  double lag = 0;
+  if (meter.moves >= kMinLagSamples) {
+    lag = std::max(0.0, (meter.first_left - clock.seconds - meter.spent) / meter.moves);
+  }
+  const double own_moves = game_.move_count() / 2.0;
+  const double usable =
+      clock.seconds - kClockReserveSeconds - lag * std::max(0.0, kLagHorizonMoves - own_moves);
+  if (usable <= 0) return 0;
+  if (clock.stones > 0) return usable / clock.stones;
+  const double plies_left = kExpectedPliesPerPoint * n_ * n_ - game_.move_count();
+  return usable / std::max(kMinMovesToPlan, plies_left / 2);
 }
 
 Engine::Reply Engine::cmd_undo() {

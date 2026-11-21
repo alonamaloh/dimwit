@@ -1,11 +1,16 @@
 // Protocol and rules tests for the GTP front end, using a fake network.
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "go/board.h"
 #include "gtp/gtp.h"
+#include "nn/features.h"
 
 using namespace go;
 using gtp::Engine;
@@ -23,25 +28,95 @@ using gtp::parse_vertex;
 
 namespace {
 
-class FakeEvaluator final : public gtp::Evaluator {
- public:
-  void set_board_size(int n) override { n_ = n; }
-  void evaluate(const Game& game, const PointMask&, std::vector<float>& policy,
-                float& score) override {
-    policy.assign(n_ * n_ + 1, 0.0f);
-    const int black = game.board().area_score();
-    score = static_cast<float>(game.to_move() == kBlack ? black : -black);
+// The mover's Tromp-Taylor margin, from the encoded stone plane (1 own, 2 opponent).
+int mover_margin(const int16_t* stones, int n) {
+  int margin = 0;
+  std::vector<char> seen(n * n, 0);
+  std::vector<int> stack;
+  for (int start = 0; start < n * n; ++start) {
+    if (stones[start] != 0) {
+      margin += stones[start] == 1 ? 1 : -1;
+      continue;
+    }
+    if (seen[start]) continue;
+    int region = 0;
+    bool own = false, opponent = false;
+    stack.assign(1, start);
+    seen[start] = 1;
+    while (!stack.empty()) {
+      const int s = stack.back();
+      stack.pop_back();
+      ++region;
+      const int x = s % n, y = s / n;
+      const int nx[4] = {x - 1, x + 1, x, x}, ny[4] = {y, y, y - 1, y + 1};
+      for (int k = 0; k < 4; ++k) {
+        if (nx[k] < 0 || ny[k] < 0 || nx[k] >= n || ny[k] >= n) continue;
+        const int q = nx[k] + ny[k] * n;
+        own |= stones[q] == 1;
+        opponent |= stones[q] == 2;
+        if (stones[q] == 0 && !seen[q]) {
+          seen[q] = 1;
+          stack.push_back(q);
+        }
+      }
+    }
+    if (own != opponent) margin += own ? region : -region;
   }
+  return margin;
+}
+
+class FakeEvaluator final : public search::InferenceBackend {
+ public:
+  std::unique_ptr<search::InferenceLane> create_lane(int n, int batch) override;
+
+  std::atomic<int> calls{0};
+  int sleep_ms = 0;
+};
+
+class FakeLane final : public search::InferenceLane {
+ public:
+  FakeLane(FakeEvaluator& owner, int n, int batch)
+      : owner_(owner),
+        n_(n),
+        raw_(static_cast<size_t>(batch) * nn::kRawPlanes * n * n),
+        global_(static_cast<size_t>(batch) * nn::kNumGlobal),
+        policy_(static_cast<size_t>(batch) * (n * n + 1), 0.0f),
+        score_(batch) {}
+
+  int16_t* spatial(int i) override { return raw_.data() + i * nn::kRawPlanes * n_ * n_; }
+  float* global(int i) override { return global_.data() + i * nn::kNumGlobal; }
+  void forward(int batch) override {
+    owner_.calls += batch;
+    if (owner_.sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(owner_.sleep_ms));
+    for (int i = 0; i < batch; ++i) score_[i] = static_cast<float>(mover_margin(spatial(i), n_));
+  }
+  const float* policy(int i) const override { return policy_.data() + i * (n_ * n_ + 1); }
+  float score(int i) const override { return score_[i]; }
 
  private:
-  int n_ = 0;
+  FakeEvaluator& owner_;
+  int n_;
+  std::vector<int16_t> raw_;
+  std::vector<float> global_, policy_, score_;
 };
+
+std::unique_ptr<search::InferenceLane> FakeEvaluator::create_lane(int n, int batch) {
+  return std::make_unique<FakeLane>(*this, n, batch);
+}
 
 Options small(int n, double komi = 7.5) {
   Options options;
   options.board_size = n;
   options.visits = 32;
   options.komi = komi;
+  // One leaf at a time keeps these protocol tests deterministic.
+  options.parallel.threads = 1;
+  options.parallel.inflight = 1;
+  options.parallel.batch = 1;
+  options.parallel.lanes = 1;
+  options.parallel.batch_wait_ms = 0;
+  options.parallel.random_symmetry = false;
+  options.parallel.early_stop = false;  // These tests count evaluations exactly.
   return options;
 }
 
@@ -213,6 +288,77 @@ void test_komi_does_not_change_play() {
   }
 }
 
+void test_time_management() {
+  FakeEvaluator net;
+  Engine e(net, small(5));
+  fails(e, "time_settings 300 0", "syntax error");
+  fails(e, "time_settings -1 0 0", "syntax error");
+  fails(e, "time_left B x 0", "syntax error");
+  fails(e, "time_left Q 10 0", "syntax error");
+
+  // Plenty of time: the visit limit decides.
+  ok(e, "time_settings 300 0 0");
+  net.calls = 0;
+  ok(e, "genmove B");
+  CHECK(net.calls > 20);
+
+  // Inside the reserve: only the minimum search.
+  ok(e, "time_left W 2 0");
+  net.calls = 0;
+  ok(e, "genmove W");
+  CHECK(net.calls <= 2);
+
+  // A new game restores the full clock.
+  ok(e, "clear_board");
+  net.calls = 0;
+  ok(e, "genmove B");
+  CHECK(net.calls > 20);
+
+  // GTP's "no time limit" form.
+  ok(e, "time_settings 0 1 0");
+  ok(e, "clear_board");
+  net.calls = 0;
+  ok(e, "genmove B");
+  CHECK(net.calls > 20);
+
+  // A negative clock from a reconnect means out of time, not unlimited.
+  ok(e, "clear_board");
+  ok(e, "time_settings 300 0 0");
+  ok(e, "time_left B -5 0");
+  net.calls = 0;
+  ok(e, "genmove B");
+  CHECK(net.calls <= 2);
+
+  // Heavy per-move lag is reserved for, so the search drops to the minimum.
+  FakeEvaluator laggy;
+  Engine lagged(laggy, small(9));
+  ok(lagged, "time_settings 300 0 0");
+  for (int i = 0; i < 12; ++i) {
+    ok(lagged, "time_left B " + std::to_string(300 - 5 * i) + " 0");
+    ok(lagged, "genmove B");
+    ok(lagged, "play W pass");
+  }
+  ok(lagged, "time_left B 240 0");
+  laggy.calls = 0;
+  ok(lagged, "genmove B");
+  CHECK(laggy.calls <= 2);
+
+  // A real clock stops a search that would otherwise run for minutes.
+  FakeEvaluator slow;
+  slow.sleep_ms = 2;
+  Options options = small(9);
+  options.visits = 100000;
+  Engine timed(slow, options);
+  ok(timed, "time_settings 300 0 0");
+  ok(timed, "time_left B 28 0");  // 25 usable seconds over about 50 moves: 0.5s.
+  const auto started = std::chrono::steady_clock::now();
+  ok(timed, "genmove B");
+  const double seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  std::printf("clock test: planned 0.49s, used %.2fs\n", seconds);
+  CHECK(seconds > 0.40 && seconds < 0.70);
+}
+
 void test_full_games() {
   int finished = 0;
   for (int n : {3, 5, 7}) {
@@ -244,6 +390,7 @@ int main() {
   test_undo_and_turns();
   test_game_end();
   test_komi_does_not_change_play();
+  test_time_management();
   test_full_games();
   std::puts("all GTP tests passed");
   return 0;

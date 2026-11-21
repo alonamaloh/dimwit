@@ -1,56 +1,21 @@
-// GTP engine. Usage: gtp --weights FILE [--visits 800] [--size 9] [--komi 7.5] [--seed 1] [--quiet 1]
-#include <cstdint>
+// GTP engine. Run with no arguments for usage.
 #include <cstdio>
 #include <exception>
 #include <iostream>
 #include <map>
-#include <memory>
-#include <random>
 #include <string>
-#include <vector>
 
 #include "gtp/gtp.h"
-#include "nn/cuda_net.h"
-#include "nn/features.h"
+#include "nn/cuda_backend.h"
 #include "nn/weights.h"
 
 namespace {
 
 const char* const kUsage =
-    "usage: gtp --weights FILE [--visits 800] [--size 9] [--komi 7.5] [--seed 1] [--quiet 1]\n";
-
-class NetEvaluator final : public gtp::Evaluator {
- public:
-  NetEvaluator(const nn::Weights& weights, uint64_t seed) : weights_(weights), rng_(seed) {}
-
-  void set_board_size(int n) override {
-    if (n == n_) return;
-    net_.reset();  // Release the old GPU buffers first.
-    net_ = std::make_unique<nn::CudaNet>(weights_, n, 1);
-    symmetries_ = std::make_unique<nn::Symmetries>(n);
-    n_ = n;
-  }
-
-  void evaluate(const go::Game& game, const go::PointMask& superko, std::vector<float>& policy,
-                float& score) override {
-    const uint16_t* map = symmetries_->get(static_cast<int>(rng_() % nn::kNumSymmetries));
-    nn::encode_raw(game, superko, map, net_->spatial(0), net_->global(0));
-    net_->forward(1);
-    const int area = n_ * n_;
-    const float* out = net_->policy(0);
-    policy.resize(area + 1);
-    for (int i = 0; i < area; ++i) policy[i] = out[map[i]];
-    policy[area] = out[area];
-    score = net_->score(0);
-  }
-
- private:
-  const nn::Weights& weights_;
-  std::mt19937_64 rng_;
-  int n_ = 0;
-  std::unique_ptr<nn::CudaNet> net_;
-  std::unique_ptr<nn::Symmetries> symmetries_;
-};
+    "usage: gtp --weights FILE [--visits 800] [--size 9] [--komi 7.5] [--seed 1] [--quiet 1]\n"
+    "  [--threads 8] [--inflight 128] [--inflight-scale S] [--batch 64] [--lanes 2]\n"
+    "  [--collisions 32] [--batch-wait-ms 0.3] [--early-stop 1]\n"
+    "  [--move-seconds S]  fixed time per move, overriding the game clock\n";
 
 }  // namespace
 
@@ -85,6 +50,15 @@ int main(int argc, char** argv) {
     take("komi", [&](const std::string& v) { options.komi = std::stod(v); });
     take("seed", [&](const std::string& v) { options.seed = std::stoull(v); });
     take("quiet", [&](const std::string& v) { options.verbose = v == "0"; });
+    take("move-seconds", [&](const std::string& v) { options.move_seconds = std::stod(v); });
+    take("threads", [&](const std::string& v) { options.parallel.threads = std::stoi(v); });
+    take("inflight", [&](const std::string& v) { options.parallel.inflight = std::stoi(v); });
+    take("inflight-scale", [&](const std::string& v) { options.parallel.inflight_scale = std::stod(v); });
+    take("collisions", [&](const std::string& v) { options.parallel.collision_limit = std::stoi(v); });
+    take("early-stop", [&](const std::string& v) { options.parallel.early_stop = v != "0"; });
+    take("batch", [&](const std::string& v) { options.parallel.batch = std::stoi(v); });
+    take("lanes", [&](const std::string& v) { options.parallel.lanes = std::stoi(v); });
+    take("batch-wait-ms", [&](const std::string& v) { options.parallel.batch_wait_ms = std::stod(v); });
     if (!args.empty()) {
       std::fprintf(stderr, "unknown option --%s\n%s", args.begin()->first.c_str(), kUsage);
       return 2;
@@ -95,8 +69,8 @@ int main(int argc, char** argv) {
     }
 
     const nn::Weights weights = nn::Weights::load(weights_path);
-    NetEvaluator evaluator(weights, options.seed);
-    gtp::Engine engine(evaluator, options);
+    nn::CudaBackend backend(weights);
+    gtp::Engine engine(backend, options);
 
     std::string line;
     while (!engine.finished() && std::getline(std::cin, line)) {

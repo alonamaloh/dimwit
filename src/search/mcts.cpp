@@ -309,7 +309,7 @@ bool Search::validate_node(uint32_t id, const go::Game& game, double& sum_square
     double prior_sum = 0;
     for (uint32_t i = 0; i < node.num_edges; ++i) {
       const Edge& e = edges_[node.first_edge + i];
-      if (seen[e.move] || !game.is_legal(e.move) || e.prior < 0) return false;
+      if (seen[e.move] || !game.is_legal(e.move) || !(e.prior >= 0)) return false;
       seen[e.move] = 1;
       prior_sum += e.prior;
       if (e.child == 0) continue;
@@ -323,7 +323,7 @@ bool Search::validate_node(uint32_t id, const go::Game& game, double& sum_square
       child_visits += child.visits;
     }
     if (node.visits != child_visits + 1) return false;
-    if (std::fabs(prior_sum - 1.0) > 1e-3) return false;
+    if (!(std::fabs(prior_sum - 1.0) <= 1e-3)) return false;
   }
   const double visits = node.visits;
   if (std::fabs(node.q * visits - total) > 1e-6 * (1 + std::fabs(total))) return false;
