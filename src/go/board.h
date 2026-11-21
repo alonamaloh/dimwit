@@ -86,6 +86,8 @@ class Game {
 
   const Board& board() const { return board_; }
   Color to_move() const { return to_move_; }
+  // Overrides whose turn it is, for protocols that allow out-of-turn moves.
+  void set_to_move(Color c) { to_move_ = c; }
   double komi() const { return komi_; }
   int move_count() const { return move_count_; }
   bool is_over() const { return consecutive_passes_ >= 2; }

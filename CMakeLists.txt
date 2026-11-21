@@ -45,11 +45,21 @@ target_link_libraries(selfplay PRIVATE go_selfplay)
 add_executable(match src/tools/match_main.cpp)
 target_link_libraries(match PRIVATE go_selfplay)
 
+add_library(go_gtp src/gtp/gtp.cpp)
+target_link_libraries(go_gtp PUBLIC go_search)
+
+add_executable(gtp src/tools/gtp_main.cpp)
+target_link_libraries(gtp PRIVATE go_gtp go_nn)
+
 enable_testing()
 
 add_executable(test_search tests/test_search.cpp)
 target_link_libraries(test_search PRIVATE go_search)
 add_test(NAME search COMMAND test_search)
+
+add_executable(test_gtp tests/test_gtp.cpp)
+target_link_libraries(test_gtp PRIVATE go_gtp)
+add_test(NAME gtp COMMAND test_gtp)
 
 add_executable(test_board tests/test_board.cpp)
 target_link_libraries(test_board PRIVATE go_core)
