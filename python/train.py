@@ -32,6 +32,7 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 
+from gonet.arch import VARIANTS, ArchNet, RMSNorm, export_gated  # noqa: E402
 from gonet.data import read_file  # noqa: E402
 from gonet.model import Config, Net, expected_score, export_weights  # noqa: E402
 
@@ -190,13 +191,22 @@ def evaluate(model, rows, device, limit=20000):
             "score_rmse": math.sqrt(sq / total), "score_bias": bias / total, "rows": total}
 
 
+def build_model(variant):
+    """The ladder's network: a named variant, or the original batch-norm network."""
+    return ArchNet(VARIANTS[variant]) if variant else Net(Config())
+
+
+def export_net(model, path):
+    (export_gated if isinstance(model, ArchNet) else export_weights)(model, path)
+
+
 def param_groups(model):
-    """Weight decay on weights only: not batch norm, biases, or the output layers."""
+    """Weight decay on weights only: not norms, biases, or the output layers."""
     output_layers = {model.policy_out, model.ownership_out}
     decay, no_decay = [], []
     for module in model.modules():
         for name, param in module.named_parameters(recurse=False):
-            if isinstance(module, nn.BatchNorm2d) or name == "bias" or module in output_layers:
+            if isinstance(module, (nn.BatchNorm2d, RMSNorm)) or name == "bias" or module in output_layers:
                 no_decay.append(param)
             else:
                 decay.append(param)
@@ -214,6 +224,9 @@ def update_ema(ema, model, step):
 @torch.no_grad()
 def reestimate_batch_norm(model, replay, window, rng, device):
     layers = [m for m in model.modules() if isinstance(m, nn.BatchNorm2d)]
+    if not layers:
+        model.eval()
+        return
     momenta = [m.momentum for m in layers]
     for m in layers:
         m.reset_running_stats()
@@ -344,13 +357,14 @@ def main():
     torch.backends.cudnn.benchmark = True
     torch.manual_seed(args.seed)
 
-    model = Net(Config()).to(device)
+    latest = run / "latest.pt"
+    ckpt = torch.load(latest, map_location=device, weights_only=False) if latest.exists() else None
+    model = build_model(ckpt["state"].get("variant") if ckpt else None).to(device)
     ema = copy.deepcopy(model)
     optimizer = torch.optim.SGD(param_groups(model), lr=LR_START, momentum=MOMENTUM, nesterov=True)
     grad_norms = deque(maxlen=1000)
 
-    if (run / "latest.pt").exists():
-        ckpt = torch.load(run / "latest.pt", map_location=device, weights_only=False)
+    if ckpt:
         model.load_state_dict(ckpt["model"])
         ema.load_state_dict(ckpt["ema"])
         optimizer.load_state_dict(ckpt["optimizer"])
@@ -364,7 +378,7 @@ def main():
     else:
         ema.eval()
         best = run / "nets" / "net_00000.bin"
-        export_weights(ema, best)
+        export_net(ema, best)
         state = {"size": args.size, "generation": 0, "net_version": 0, "candidate": 0,
                  "best": str(best), "best_history": [str(best)], "rows_total": 0, "bucket": 0,
                  "steps": 0, "samples_trained": 0, "rating_points": 0.0}
@@ -439,7 +453,7 @@ def main():
 
             state["candidate"] += 1
             candidate = run / "nets" / f"net_{state['candidate']:05d}.bin"
-            export_weights(ema, candidate)
+            export_net(ema, candidate)
             gate = play_match(run, candidate, state["best"], args, args.seed * 7 + generation)
             # Fail-safe gate: keep the candidate unless it is measurably worse.
             accepted = gate["mean_margin_a"] >= -2 * gate["standard_error"]
