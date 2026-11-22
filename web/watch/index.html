@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dimwit Watch</title>
+  <link rel="stylesheet" href="/watch.css">
+  <script src="/watch.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <h1>Dimwit</h1>
+    <label class="game-picker">
+      <span>Game</span>
+      <select id="game"></select>
+    </label>
+    <p id="status" class="status" role="status"></p>
+    <button id="theme" class="quiet" type="button">Dark theme</button>
+  </header>
+
+  <main class="layout">
+    <section class="board-column" aria-label="Board">
+      <div id="players" class="players"></div>
+      <div class="board-frame">
+        <svg id="board" role="img" aria-label="Go board"></svg>
+      </div>
+      <div class="transport" role="group" aria-label="Move through the game">
+        <button id="first" type="button" aria-label="First position">&#x23EE;</button>
+        <button id="previous" type="button" aria-label="Previous move">&#x25C0;</button>
+        <span id="position" class="position"></span>
+        <button id="next" type="button" aria-label="Next move">&#x25B6;</button>
+        <button id="last" type="button" aria-label="Last position">&#x23ED;</button>
+        <button id="live" type="button" aria-pressed="true">Live</button>
+      </div>
+      <div class="options">
+        <label><input id="show-ownership" type="checkbox" checked> Ownership</label>
+        <label><input id="show-candidates" type="checkbox" checked> Candidates</label>
+        <span class="key" aria-hidden="true"><i class="swatch black"></i>Black's</span>
+        <span class="key" aria-hidden="true"><i class="swatch white"></i>White's</span>
+        <span class="hint">A larger square means more certain</span>
+      </div>
+    </section>
+
+    <section class="info-column" aria-label="Analysis">
+      <div class="tiles">
+        <div class="tile"><span id="label-score" class="label">Expected result</span><strong id="tile-score">&ndash;</strong></div>
+        <div class="tile"><span id="label-win" class="label">Black win rate</span><strong id="tile-win">&ndash;</strong></div>
+        <div class="tile"><span id="label-visits" class="label">Visits</span><strong id="tile-visits">&ndash;</strong></div>
+        <div class="tile"><span class="label">Last move lost</span><strong id="tile-loss">&ndash;</strong></div>
+      </div>
+
+      <figure class="card">
+        <figcaption>
+          <h2>Black's lead by move</h2>
+          <span class="legend">
+            <span><i class="line-key"></i>Lead in points, after komi</span>
+            <span><i class="dot-key"></i>Move that lost 3 or more</span>
+          </span>
+        </figcaption>
+        <svg id="score-chart" class="chart" tabindex="0" role="img" aria-label="Black's lead by move. The table of moves below has the same values."></svg>
+      </figure>
+
+      <figure class="card">
+        <figcaption><h2>Black's win rate by move</h2></figcaption>
+        <svg id="win-chart" class="chart short" tabindex="0" role="img" aria-label="Black's win rate by move. The table of moves below has the same values."></svg>
+      </figure>
+
+      <section class="card">
+        <h2>Candidate moves</h2>
+        <div class="table-wrap">
+          <table id="candidates">
+            <thead><tr><th>Move</th><th class="num">Visits</th><th class="num">Share</th><th class="num">Result</th><th class="num">B win</th><th class="num">Prior</th><th>Expected line</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p id="no-candidates" class="empty" hidden>No search of this position yet.</p>
+      </section>
+
+      <section class="card">
+        <h2>Moves</h2>
+        <div id="moves-wrap" class="table-wrap tall">
+          <table id="moves">
+            <thead><tr><th class="num">#</th><th>Player</th><th>Point</th><th class="num">Result</th><th class="num">B win</th><th class="num">Lost</th><th class="num">Visits</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <div id="tooltip" class="tooltip" role="presentation" hidden></div>
+</body>
+</html>

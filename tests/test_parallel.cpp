@@ -651,6 +651,204 @@ void test_ponder_search() {
   }
 }
 
+// Owns its stones firmly and the empty points by a position-dependent amount. The score is
+// the sum of tanh(ownership), as in the real network.
+class OwnerLane final : public InferenceLane {
+ public:
+  OwnerLane(int n, int batch, double black_win)
+      : n_(n), black_win_(black_win), raw_(static_cast<size_t>(batch) * nn::kRawPlanes * n * n),
+        global_(static_cast<size_t>(batch) * nn::kNumGlobal),
+        policy_(static_cast<size_t>(batch) * (n * n + 1)), owner_(static_cast<size_t>(batch) * n * n),
+        score_(batch), win_(batch) {}
+  int16_t* spatial(int i) override { return raw_.data() + i * nn::kRawPlanes * n_ * n_; }
+  float* global(int i) override { return global_.data() + i * nn::kNumGlobal; }
+  void set_komi(int, float) override {}
+  void forward(int batch) override {
+    const int area = n_ * n_;
+    for (int i = 0; i < batch; ++i) {
+      const int16_t* stones = spatial(i);
+      float* policy = policy_.data() + i * (area + 1);
+      float* owner = owner_.data() + i * area;
+      uint64_t h = 0xcbf29ce484222325ULL;
+      for (int p = 0; p < area; ++p) h = (h ^ static_cast<uint16_t>(stones[p])) * 0x100000001b3ULL;
+      std::mt19937_64 gen(h);
+      float score = 0;
+      int own = 0, other = 0;
+      for (int p = 0; p < area; ++p) {
+        own += stones[p] == 1;
+        other += stones[p] == 2;
+        owner[p] = stones[p] == 1 ? 6.0f : stones[p] == 2 ? -6.0f : static_cast<float>(gen() % 100) / 100.0f - 0.5f;
+        score += std::tanh(owner[p]);
+        policy[p] = static_cast<float>(gen() % 1000) / 500.0f;
+      }
+      policy[area] = -4.0f;
+      score_[i] = score;
+      // Black moves first, so the mover is Black when both sides have as many stones.
+      const bool mover_is_black = own == other;
+      win_[i] = static_cast<float>(mover_is_black ? black_win_ : -black_win_);
+    }
+  }
+  const float* policy(int i) const override { return policy_.data() + i * (n_ * n_ + 1); }
+  const float* ownership(int i) const override { return owner_.data() + i * n_ * n_; }
+  float score(int i) const override { return score_[i]; }
+  float win(int i) const override { return win_[i]; }
+
+ private:
+  int n_;
+  double black_win_;
+  std::vector<int16_t> raw_;
+  std::vector<float> global_, policy_, owner_, score_, win_;
+};
+
+class OwnerBackend final : public InferenceBackend {
+ public:
+  explicit OwnerBackend(double black_win = 0) : black_win_(black_win) {}
+  std::unique_ptr<InferenceLane> create_lane(int n, int batch) override {
+    return std::make_unique<OwnerLane>(n, batch, black_win_);
+  }
+
+ private:
+  double black_win_;
+};
+
+void test_analysis() {
+  ParallelConfig cfg;
+  cfg.threads = 4;
+  cfg.inflight = 16;
+  cfg.batch = 8;
+  cfg.early_stop = false;
+  cfg.track_analysis = true;
+
+  {
+    // With K = 0 the mean utility is the mean margin, and ownership sums to it.
+    OwnerBackend backend;
+    ParallelSearch s(Params{}, cfg, 9, backend);
+    s.set_root(Game(9, 0.0));
+    s.run(SearchLimits{3000});
+    CHECK(s.validate());
+    search::SearchAnalysis a = s.analyze(5);
+    CHECK(a.visits == s.root_visits());
+    CHECK(!a.has_win);
+    CHECK(std::fabs(a.margin_black - s.root_value()) < 1e-6);  // Black is to move.
+    CHECK(a.moves.size() == 5);
+    for (size_t i = 1; i < a.moves.size(); ++i) CHECK(a.moves[i - 1].visits >= a.moves[i].visits);
+    CHECK(a.moves[0].move == s.choose_move());
+    CHECK(!a.moves[0].pv.empty());
+    double total = 0;
+    for (float owner : a.ownership) {
+      CHECK(owner >= -1.0f && owner <= 1.0f);
+      total += owner;
+    }
+    std::printf("analysis: margin %.3f, ownership sum %.3f\n", a.margin_black, total);
+    CHECK(std::fabs(total - a.margin_black) < 0.05);
+
+    // The kept subtree keeps its analysis, and the search continues from it.
+    uint32_t child_visits = a.moves[0].visits;
+    const double child_margin = a.moves[0].margin_black;
+    s.advance(a.moves[0].move);
+    CHECK(s.validate());
+    search::SearchAnalysis kept = s.analyze(5);
+    CHECK(static_cast<uint32_t>(kept.visits) == child_visits);
+    CHECK(std::fabs(kept.margin_black - child_margin) < 1e-9);
+    s.run(SearchLimits{kept.visits + 1000});
+    CHECK(s.validate());
+    CHECK(std::fabs(s.analyze(1).margin_black + s.root_value()) < 1e-6);  // White is to move.
+  }
+
+  {
+    // The win rate of the utility is recovered at the root and for each move.
+    OwnerBackend backend(0.3);
+    ParallelSearch s(Params{}, cfg, 9, backend);
+    s.set_utility(search::Utility{20, 4.0, 7.0});
+    s.set_root(Game(9, 0.0));
+    s.run(SearchLimits{2000});
+    CHECK(s.validate());
+    const search::SearchAnalysis a = s.analyze(82);
+    CHECK(a.has_win);
+    std::printf("analysis: win %.5f, expected 0.3\n", a.win_black);
+    CHECK(std::fabs(a.win_black - 0.3) < 1e-3);
+    for (const auto& move : a.moves) CHECK(std::fabs(move.win_black - 0.3) < 1e-3);
+  }
+
+  {
+    // Ownership comes back to the real board through the random symmetries.
+    OwnerBackend backend;
+    ParallelConfig symmetric = cfg;
+    symmetric.random_symmetry = true;
+    ParallelSearch s(Params{}, symmetric, 9, backend);
+    Game g(9, 0.0);
+    const int bx = 1, by = 2, wx = 6, wy = 3;
+    CHECK(g.play(make_point(bx, by)));
+    CHECK(g.play(make_point(wx, wy)));
+    s.set_root(g);
+    s.run(SearchLimits{800});
+    CHECK(s.validate());
+    const search::SearchAnalysis a = s.analyze(1);
+    CHECK(a.ownership[by * 9 + bx] > 0.99f);
+    CHECK(a.ownership[wy * 9 + wx] < -0.99f);
+    for (auto [x, y] : {std::pair{7, 2}, {1, 6}, {7, 6}, {2, 1}, {6, 1}, {2, 7}, {6, 7}}) {
+      CHECK(a.ownership[y * 9 + x] < 0.95f);  // The stone's images on the board.
+    }
+  }
+
+  {
+    // A finished game reports its exact result.
+    OwnerBackend backend;
+    ParallelSearch s(Params{}, cfg, 3, backend);
+    Game g(3, 0.0);
+    CHECK(g.play(make_point(1, 1)));
+    CHECK(g.play(kPass));
+    CHECK(g.play(kPass));
+    s.set_root(g);
+    s.run(SearchLimits{5});
+    CHECK(s.validate());
+    const search::SearchAnalysis a = s.analyze(5);
+    CHECK(a.margin_black == 9.0);
+    for (float owner : a.ownership) CHECK(owner == 1.0f);
+    CHECK(a.moves.empty());
+  }
+
+  {
+    // It can be read during a search, and its memory counts toward the tree limit.
+    OwnerBackend backend;
+    ParallelConfig small_tree = cfg;
+    small_tree.max_tree_bytes = uint64_t{8} << 20;
+    ParallelSearch s(Params{}, small_tree, 9, backend);
+    s.set_root(Game(9, 0.0));
+    std::atomic<bool> done{false};
+    std::thread reader([&] {
+      int last = 0;
+      while (!done.load()) {
+        const search::SearchAnalysis a = s.analyze(10);
+        CHECK(a.visits >= last);
+        last = a.visits;
+        if (a.visits > 0) {
+          CHECK(std::isfinite(a.margin_black));
+          for (float owner : a.ownership) CHECK(std::isfinite(owner) && owner >= -1.0f && owner <= 1.0f);
+        }
+      }
+    });
+    s.run(SearchLimits{SearchLimits::kNoVisitLimit});
+    done = true;
+    reader.join();
+    CHECK(s.last_stats().tree_full);
+    CHECK(s.tree_bytes() <= small_tree.max_tree_bytes);
+    CHECK(s.validate());
+  }
+
+  {
+    FakeBackend backend;
+    ParallelSearch s(Params{}, sequential_config(), 5, backend);
+    bool threw = false;
+    try {
+      s.analyze(1);
+    } catch (const std::logic_error&) {
+      threw = true;
+    }
+    CHECK(threw);  // Off by default.
+  }
+}
+
 void test_no_new_work_when_target_met() {
   FakeBackend backend;
   ParallelSearch s(Params{}, sequential_config(), 5, backend);
@@ -1081,6 +1279,7 @@ int main() {
   test_unsettled_extension();
   test_waking_gpu_does_not_end_the_search();
   test_ponder_search();
+  test_analysis();
   test_no_new_work_when_target_met();
   test_failure_is_reported_and_recoverable();
   test_early_stop_keeps_the_move();

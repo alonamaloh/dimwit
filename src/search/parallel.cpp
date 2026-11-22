@@ -1,6 +1,7 @@
 #include "search/parallel.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -28,6 +29,7 @@ constexpr int kMinVisitsForRate = 128;  // Before this, a clocked search cannot 
 // measured over a shorter time is too low.
 constexpr double kMinSecondsForRate = 0.1;
 constexpr int kStopCheckEvery = 8;  // Finished visits between checks of the stopping conditions.
+constexpr size_t kMaxPvMoves = 16;  // Longest expected line that analyze() reports.
 
 // Grow-only storage whose elements never move, so readers need no lock.
 template <class T>
@@ -112,6 +114,84 @@ class Pool {
   std::atomic<uint32_t> next_{0};
 };
 
+// Analysis for each node, numbered as in the node pool: the sum of the Black margins backed
+// up through the node, then the network's ownership of its own position. Its bytes are
+// 127 times the owner's sign and confidence, with Black positive.
+class AnalysisPool {
+  static constexpr uint32_t kChunkBits = 16;
+  static constexpr uint32_t kChunkSize = 1u << kChunkBits;
+  static constexpr uint32_t kMask = kChunkSize - 1;
+  static constexpr uint32_t kMaxChunks = 1u << 14;
+
+ public:
+  explicit AnalysisPool(int area)
+      : words_(1 + (static_cast<uint32_t>(area) + 7) / 8), table_(new std::atomic<double*>[kMaxChunks]()) {}
+  ~AnalysisPool() {
+    for (uint32_t i = 0; i < kMaxChunks; ++i) delete[] table_[i].load(std::memory_order_relaxed);
+    for (double* chunk : free_) delete[] chunk;
+  }
+  AnalysisPool(const AnalysisPool&) = delete;
+  AnalysisPool& operator=(const AnalysisPool&) = delete;
+
+  uint64_t bytes_per_node() const { return uint64_t{words_} * sizeof(double); }
+  double& margin(uint32_t id) { return *slot(id); }
+  double margin(uint32_t id) const { return *existing(id); }
+  int8_t* owner(uint32_t id) { return reinterpret_cast<int8_t*>(slot(id) + 1); }
+  const int8_t* owner(uint32_t id) const { return reinterpret_cast<const int8_t*>(existing(id) + 1); }
+
+  uint64_t reserved_bytes() const {
+    uint64_t chunks = free_.size();
+    for (uint32_t i = 0; i < kMaxChunks; ++i) chunks += table_[i].load(std::memory_order_relaxed) != nullptr;
+    return chunks * kChunkSize * bytes_per_node();
+  }
+
+  // The rest are only safe while no other thread is using the pool.
+  void clear() {
+    for (uint32_t i = 0; i < kMaxChunks; ++i) {
+      double* chunk = table_[i].load(std::memory_order_relaxed);
+      if (chunk == nullptr) continue;  // Unlike the node pool, chunks are created on first write.
+      free_.push_back(chunk);
+      table_[i].store(nullptr, std::memory_order_relaxed);
+    }
+  }
+  void take_free_chunks(AnalysisPool& other) {
+    free_.insert(free_.end(), other.free_.begin(), other.free_.end());
+    other.free_.clear();
+  }
+  void swap(AnalysisPool& other) {
+    table_.swap(other.table_);
+    free_.swap(other.free_);
+  }
+
+ private:
+  double* existing(uint32_t id) const {
+    return table_[id >> kChunkBits].load(std::memory_order_acquire) + (id & kMask) * words_;
+  }
+  double* slot(uint32_t id) {
+    const uint32_t index = id >> kChunkBits;
+    double* chunk = table_[index].load(std::memory_order_acquire);
+    if (chunk == nullptr) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      chunk = table_[index].load(std::memory_order_relaxed);
+      if (chunk == nullptr) {
+        if (free_.empty()) {
+          chunk = new double[static_cast<size_t>(kChunkSize) * words_]();
+        } else {
+          chunk = free_.back();  // Stale contents: callers write before reading.
+          free_.pop_back();
+        }
+        table_[index].store(chunk, std::memory_order_release);
+      }
+    }
+    return chunk + (id & kMask) * words_;
+  }
+
+  uint32_t words_;
+  std::unique_ptr<std::atomic<double*>[]> table_;
+  std::vector<double*> free_;
+  std::mutex mutex_;
+};
+
 // A node's first_edge, num_edges, terminal and net_value are written once, by the
 // thread that owns its first evaluation, before the release store that makes
 // visits nonzero. Readers acquire visits first.
@@ -158,9 +238,11 @@ struct Request {
   std::vector<int16_t> raw;
   float global[nn::kNumGlobal] = {};
   std::vector<float> policy;
+  std::vector<float> ownership;  // Filled only when the search keeps analysis.
   float score = 0;
   float win = 0;
   float komi_for_mover = 0;
+  go::Color mover = go::kBlack;
   std::vector<go::Point> legal;
   std::vector<uint32_t> path;
   const uint16_t* symmetry = nullptr;
@@ -191,7 +273,9 @@ struct ParallelSearch::Impl {
         area(board_size * board_size),
         root_sigma_prior(board_size / 3.0),
         symmetries(board_size),
-        root_game(board_size, 0.0) {
+        root_game(board_size, 0.0),
+        analysis(board_size * board_size),
+        spare_analysis(board_size * board_size) {
     if (cfg.threads < 1 || cfg.inflight < 1 || cfg.batch < 1 || cfg.lanes < 1 ||
         cfg.batch_wait_ms < 0 || cfg.max_tree_bytes == 0) {
       throw std::invalid_argument("invalid parallel search configuration");
@@ -201,6 +285,7 @@ struct ParallelSearch::Impl {
     for (Request& r : requests) {
       r.raw.resize(nn::kRawPlanes * area);
       r.policy.resize(area + 1);
+      if (cfg.track_analysis) r.ownership.resize(area);
       r.legal.reserve(area);
     }
     reset_tree();
@@ -235,10 +320,20 @@ struct ParallelSearch::Impl {
     nodes.clear();
     edges.clear();
     nodes[nodes.allocate(1)].reset();
+    if (cfg.track_analysis) {
+      analysis.clear();
+      analysis.margin(0) = 0;
+      root_owner_sum.assign(area, 0);
+      root_owner_weight = 0;
+    }
   }
 
   uint64_t tree_bytes() const {
-    return uint64_t{nodes.size()} * sizeof(Node) + uint64_t{edges.size()} * sizeof(Edge);
+    return uint64_t{nodes.size()} * node_bytes() + uint64_t{edges.size()} * sizeof(Edge);
+  }
+
+  uint64_t node_bytes() const {
+    return sizeof(Node) + (cfg.track_analysis ? analysis.bytes_per_node() : 0);
   }
 
   // Leaves room for everything already under way: each open descent can still add a
@@ -248,7 +343,7 @@ struct ParallelSearch::Impl {
     const uint64_t node_count = uint64_t{nodes.size()} + open;
     const uint64_t edge_count = uint64_t{edges.size()} + open * (area + 1);
     return node_count >= Pool<Node>::kCapacity || edge_count >= Pool<Edge>::kCapacity ||
-           node_count * sizeof(Node) + edge_count * sizeof(Edge) >= tree_limit;
+           node_count * node_bytes() + edge_count * sizeof(Edge) >= tree_limit;
   }
 
   void compact(uint32_t new_root) {
@@ -258,6 +353,13 @@ struct ParallelSearch::Impl {
     spare_nodes.take_free_chunks(nodes);
     spare_edges.take_free_chunks(edges);
     spare_nodes[spare_nodes.allocate(1)].copy_from(nodes[new_root]);
+    if (cfg.track_analysis) {
+      spare_analysis.clear();
+      spare_analysis.take_free_chunks(analysis);
+      root_owner_sum.assign(area, 0);
+      root_owner_weight = 0;
+      copy_analysis(new_root, 0);
+    }
     for (uint32_t i = 0; i < spare_nodes.size(); ++i) {
       const uint32_t old_first = spare_nodes[i].first_edge;
       const uint32_t count = spare_nodes[i].num_edges;
@@ -273,6 +375,7 @@ struct ParallelSearch::Impl {
         if (child != 0) {
           const uint32_t copy = spare_nodes.allocate(1);
           spare_nodes[copy].copy_from(nodes[child]);
+          if (cfg.track_analysis) copy_analysis(child, copy);
           child = copy;
         }
         to.child.store(child, std::memory_order_relaxed);
@@ -284,6 +387,26 @@ struct ParallelSearch::Impl {
     spare_edges.clear();
     nodes.take_free_chunks(spare_nodes);
     edges.take_free_chunks(spare_edges);
+    if (cfg.track_analysis) {
+      analysis.swap(spare_analysis);
+      spare_analysis.clear();
+      analysis.take_free_chunks(spare_analysis);
+    }
+  }
+
+  // Copies a kept node's analysis and adds it to the new root's ownership average. Each
+  // evaluated position counts once, and a finished game once per visit.
+  void copy_analysis(uint32_t from, uint32_t to) {
+    const Node& node = nodes[from];
+    const uint32_t visits = node.visits.load(std::memory_order_relaxed);
+    spare_analysis.margin(to) = visits > 0 ? analysis.margin(from) : 0.0;
+    if (visits == 0) return;
+    const int8_t* owner = analysis.owner(from);
+    std::memcpy(spare_analysis.owner(to), owner, area);
+    const int64_t weight = node.terminal ? visits : 1;
+    int64_t* sum = root_owner_sum.data();
+    for (int i = 0; i < area; ++i) sum[i] += weight * owner[i];
+    root_owner_weight += weight;
   }
 
   // Chooses the edge with the best PUCT score, counting reservations as visits.
@@ -372,6 +495,7 @@ struct ParallelSearch::Impl {
         if (w.spare_node == 0) {
           w.spare_node = nodes.allocate(1);
           nodes[w.spare_node].reset();
+          if (cfg.track_analysis) analysis.margin(w.spare_node) = 0;
         }
         uint32_t expected = 0;
         if (!edge.child.compare_exchange_strong(expected, w.spare_node, std::memory_order_acq_rel)) {
@@ -420,10 +544,18 @@ struct ParallelSearch::Impl {
   }
 
   // Backups are serialized. Selection reads the statistics without a lock.
-  void backup(const std::vector<uint32_t>& path, double value) {
+  // With analysis, owner is the leaf's ownership and margin_black its margin for Black.
+  void backup(const std::vector<uint32_t>& path, double value, double margin_black = 0,
+              const int8_t* owner = nullptr) {
     std::lock_guard<std::mutex> lock(backup_mutex);
+    if (owner != nullptr) {
+      int64_t* sum = root_owner_sum.data();
+      for (int i = 0; i < area; ++i) sum[i] += owner[i];
+      ++root_owner_weight;
+    }
     for (auto it = path.rbegin(); it != path.rend(); ++it) {
       Node& node = nodes[*it];
+      if (owner != nullptr) analysis.margin(*it) += margin_black;
       const uint32_t visits = node.visits.load(std::memory_order_relaxed) + 1;
       double q = node.q.load(std::memory_order_relaxed);
       const double delta = value - q;
@@ -474,7 +606,158 @@ struct ParallelSearch::Impl {
     node.num_edges = static_cast<uint16_t>(count);
     const float value = utility_value(r.score, r.win);
     node.net_value = value;
-    backup(r.path, value);
+    if (!cfg.track_analysis) {
+      backup(r.path, value);
+      return;
+    }
+    int8_t* owner = analysis.owner(r.path.back());
+    const float sign = r.mover == go::kBlack ? 1.0f : -1.0f;
+    for (int i = 0; i < area; ++i) {
+      const float logit = r.ownership[r.symmetry ? r.symmetry[i] : i];
+      owner[i] = static_cast<int8_t>(std::lrintf(127.0f * sign * std::tanh(logit)));
+    }
+    backup(r.path, value, sign * r.score, owner);
+  }
+
+  // A further visit to a finished game.
+  void backup_terminal(const std::vector<uint32_t>& path) {
+    const uint32_t id = path.back();
+    const double value = nodes[id].net_value;
+    if (!cfg.track_analysis) {
+      backup(path, value);
+      return;
+    }
+    const int8_t* owner = analysis.owner(id);
+    int total = 0;
+    for (int i = 0; i < area; ++i) total += owner[i];
+    backup(path, value, total / 127.0, owner);
+  }
+
+  // The first visit to a finished game.
+  void finish_leaf(const std::vector<uint32_t>& path, const go::Game& game) {
+    const uint32_t id = path.back();
+    Node& leaf = nodes[id];
+    leaf.terminal = true;
+    leaf.net_value = terminal_value(game);
+    if (!cfg.track_analysis) {
+      backup(path, leaf.net_value);
+      return;
+    }
+    std::array<int8_t, go::kNumPoints> final_owner;
+    const int margin = game.board().area_score(&final_owner);
+    int8_t* owner = analysis.owner(id);
+    for (int y = 0; y < n; ++y) {
+      for (int x = 0; x < n; ++x) {
+        owner[y * n + x] = static_cast<int8_t>(127 * final_owner[go::make_point(x, y)]);
+      }
+    }
+    backup(path, leaf.net_value, margin, owner);
+  }
+
+  // The win prediction averaged over a node's subtree, recovered from its mean utility
+  // (margin + K * win) * C / (K + C) and its mean margin.
+  double win_black(uint32_t id, go::Color mover) const {
+    const Node& node = nodes[id];
+    const double visits = node.visits.load(std::memory_order_acquire);
+    const double sign = mover == go::kBlack ? 1.0 : -1.0;
+    const double k = utility.win_weight, c = utility.scale;
+    const double margin = sign * analysis.margin(id) / visits;
+    const double win = (node.q.load(std::memory_order_relaxed) * (k + c) / c - margin) / k;
+    return sign * std::clamp(win, -1.0, 1.0);
+  }
+
+  SearchAnalysis analyze(int max_moves) const {
+    if (!cfg.track_analysis) throw std::logic_error("ParallelSearch::analyze needs track_analysis");
+    std::lock_guard<std::mutex> lock(backup_mutex);  // Holds the statistics still for a moment.
+    SearchAnalysis out;
+    const Node& root = nodes[0];
+    out.visits = static_cast<int>(root.visits.load(std::memory_order_acquire));
+    if (out.visits == 0) return out;
+    const go::Color mover = root_game.to_move();
+    const go::Color next = go::opposite(mover);
+    out.margin_black = analysis.margin(0) / out.visits;
+    out.has_win = values_wins();
+    if (out.has_win) out.win_black = win_black(0, mover);
+    out.ownership.resize(area);
+    for (int i = 0; i < area; ++i) {
+      out.ownership[i] = static_cast<float>(static_cast<double>(root_owner_sum[i]) /
+                                            (127.0 * static_cast<double>(root_owner_weight)));
+    }
+
+    struct Candidate {
+      uint32_t edge, child, visits;
+      double q;
+    };
+    std::vector<Candidate> candidates;
+    for (uint32_t i = 0; i < root.num_edges; ++i) {
+      const uint32_t c = edges[root.first_edge + i].child.load(std::memory_order_acquire);
+      const uint32_t v = c != 0 ? nodes[c].visits.load(std::memory_order_acquire) : 0;
+      if (v > 0) candidates.push_back({root.first_edge + i, c, v, -nodes[c].q.load(std::memory_order_relaxed)});
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+      return a.visits != b.visits ? a.visits > b.visits : a.q > b.q;
+    });
+    if (static_cast<int>(candidates.size()) > max_moves) candidates.resize(std::max(max_moves, 0));
+    for (const Candidate& candidate : candidates) {
+      MoveAnalysis move;
+      const Edge& edge = edges[candidate.edge];
+      move.move = edge.move;
+      move.visits = candidate.visits;
+      move.prior = edge.prior;
+      move.margin_black = analysis.margin(candidate.child) / candidate.visits;
+      if (out.has_win) move.win_black = win_black(candidate.child, next);
+      uint32_t id = candidate.child;
+      while (move.pv.size() < kMaxPvMoves) {
+        const Node& node = nodes[id];
+        if (node.terminal) break;
+        uint32_t best = 0, best_visits = 0;
+        go::Point best_move = go::kPass;
+        for (uint32_t i = 0; i < node.num_edges; ++i) {
+          const Edge& e = edges[node.first_edge + i];
+          const uint32_t c = e.child.load(std::memory_order_acquire);
+          const uint32_t v = c != 0 ? nodes[c].visits.load(std::memory_order_acquire) : 0;
+          if (v > best_visits) {
+            best = c;
+            best_visits = v;
+            best_move = e.move;
+          }
+        }
+        if (best == 0) break;
+        move.pv.push_back(best_move);
+        id = best;
+      }
+      out.moves.push_back(std::move(move));
+    }
+    return out;
+  }
+
+  // Checks the analysis of a subtree against its statistics.
+  bool validate_analysis(uint32_t id, std::vector<int64_t>& sum, int64_t& weight) const {
+    const Node& node = nodes[id];
+    const uint32_t visits = node.visits.load();
+    const int8_t* owner = analysis.owner(id);
+    int total = 0;
+    for (int i = 0; i < area; ++i) total += owner[i];
+    if (node.terminal) {
+      for (int i = 0; i < area; ++i) {
+        if (owner[i] != 0 && owner[i] != 127 && owner[i] != -127) return false;
+        sum[i] += int64_t{visits} * owner[i];
+      }
+      weight += visits;
+      return std::fabs(analysis.margin(id) - visits * (total / 127.0)) <= 1e-6 * (1.0 + visits);
+    }
+    for (int i = 0; i < area; ++i) sum[i] += owner[i];
+    ++weight;
+    double children = 0;
+    for (uint32_t i = 0; i < node.num_edges; ++i) {
+      const uint32_t c = edges[node.first_edge + i].child.load();
+      if (c == 0) continue;
+      if (!validate_analysis(c, sum, weight)) return false;
+      children += analysis.margin(c);
+    }
+    // What remains is this position's own margin, which its rounded ownership must match.
+    const double own = analysis.margin(id) - children;
+    return std::fabs(own - total / 127.0) <= 0.5 * area / 127.0 + 1e-6;
   }
 
   // ---- Work scheduling ----
@@ -632,7 +915,7 @@ struct ParallelSearch::Impl {
       return true;
     }
     if (result == Descent::kTerminal) {
-      backup(w.path, nodes[w.path.back()].net_value);
+      backup_terminal(w.path);
       terminal_visits.fetch_add(1, std::memory_order_relaxed);
       return_request(r);
       stop_producing();
@@ -645,10 +928,7 @@ struct ParallelSearch::Impl {
       if (!w.game.play(move)) throw std::logic_error("ParallelSearch: illegal move in tree");
     }
     if (w.game.is_over()) {
-      Node& leaf = nodes[w.path.back()];
-      leaf.terminal = true;
-      leaf.net_value = terminal_value(w.game);
-      backup(w.path, leaf.net_value);
+      finish_leaf(w.path, w.game);
       terminal_visits.fetch_add(1, std::memory_order_relaxed);
       return_request(r);
       stop_producing();
@@ -661,6 +941,7 @@ struct ParallelSearch::Impl {
         cfg.random_symmetry ? symmetries.get(static_cast<int>(w.rng() % nn::kNumSymmetries)) : nullptr;
     nn::encode_raw(w.game, w.superko, r->symmetry, r->raw.data(), r->global);
     r->komi_for_mover = static_cast<float>(komi_for(w.game.to_move()));
+    r->mover = w.game.to_move();
     r->path.swap(w.path);
     {
       std::lock_guard<std::mutex> lock(queue_mutex);
@@ -758,6 +1039,11 @@ struct ParallelSearch::Impl {
           std::memcpy(batch[i]->policy.data(), lane.policy(static_cast<int>(i)), policy_bytes);
           batch[i]->score = lane.score(static_cast<int>(i));
           batch[i]->win = values_wins() ? lane.win(static_cast<int>(i)) : 0.0f;
+          if (cfg.track_analysis) {
+            const float* owner = lane.ownership(static_cast<int>(i));
+            if (owner == nullptr) throw std::runtime_error("the network gave no ownership");
+            std::memcpy(batch[i]->ownership.data(), owner, static_cast<size_t>(area) * sizeof(float));
+          }
         }
         batches.fetch_add(1, std::memory_order_relaxed);
         {
@@ -834,6 +1120,7 @@ struct ParallelSearch::Impl {
     for (auto& t : lane_threads) t.join();
 
     if (error) {
+      std::lock_guard<std::mutex> lock(backup_mutex);  // analyze() may be reading.
       reset_tree();  // Reservations from the failed search cannot be recovered.
       std::rethrow_exception(error);
     }
@@ -918,7 +1205,10 @@ struct ParallelSearch::Impl {
 
   Pool<Node> nodes, spare_nodes;
   Pool<Edge> edges, spare_edges;
-  std::mutex backup_mutex;
+  AnalysisPool analysis, spare_analysis;
+  std::vector<int64_t> root_owner_sum;  // Rounded ownership over the root's subtree.
+  int64_t root_owner_weight = 0;
+  mutable std::mutex backup_mutex;
 
   std::mutex queue_mutex;
   std::condition_variable lane_cv, worker_cv;
@@ -1035,17 +1325,24 @@ go::Point ParallelSearch::choose_move() const {
 
 const SearchStats& ParallelSearch::last_stats() const { return impl_->stats; }
 
+SearchAnalysis ParallelSearch::analyze(int max_moves) const { return impl_->analyze(max_moves); }
+
 uint64_t ParallelSearch::tree_bytes() const { return impl_->tree_bytes(); }
 
 uint64_t ParallelSearch::reserved_bytes() const {
   const Impl& s = *impl_;
   return s.nodes.reserved_bytes() + s.edges.reserved_bytes() + s.spare_nodes.reserved_bytes() +
-         s.spare_edges.reserved_bytes();
+         s.spare_edges.reserved_bytes() + s.analysis.reserved_bytes() + s.spare_analysis.reserved_bytes();
 }
 
 bool ParallelSearch::validate() const {
   double sum_squares = 0;
-  return impl_->validate_node(0, impl_->root_game, sum_squares);
+  if (!impl_->validate_node(0, impl_->root_game, sum_squares)) return false;
+  if (!impl_->cfg.track_analysis) return true;
+  std::vector<int64_t> sum(impl_->area, 0);
+  int64_t weight = 0;
+  return impl_->validate_analysis(0, sum, weight) && sum == impl_->root_owner_sum &&
+         weight == impl_->root_owner_weight;
 }
 
 }  // namespace search

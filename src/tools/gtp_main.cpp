@@ -25,7 +25,9 @@ const char* const kUsage =
     "  [--unsettled-extension 1]  budget multiplier while a visited move has a higher\n"
     "  mean than the most-visited one\n"
     "  [--win-weight 0]  K: maximize (margin + K * win) * C / (K + C). K > 0 needs a win head\n"
-    "  [--ponder 0]  keep searching while the opponent thinks. Needs a clock and no --visits\n";
+    "  [--ponder 0]  keep searching while the opponent thinks. Needs a clock and no --visits\n"
+    "  [--analysis-dir DIR]  record each game's analysis for python/tools/watch.py\n"
+    "  [--send-analysis 0]  offer cgos-genmove_analyze, which publishes the analysis on CGOS\n";
 
 }  // namespace
 
@@ -84,6 +86,8 @@ int main(int argc, char** argv) {
       }
     });
     take("ponder", [&](const std::string& v) { options.ponder = v != "0"; });
+    take("analysis-dir", [&](const std::string& v) { options.analysis_dir = v; });
+    take("send-analysis", [&](const std::string& v) { options.send_analysis = v != "0"; });
     take("threads", [&](const std::string& v) { options.parallel.threads = std::stoi(v); });
     take("inflight", [&](const std::string& v) { options.parallel.inflight = std::stoi(v); });
     take("inflight-scale", [&](const std::string& v) { options.parallel.inflight_scale = std::stod(v); });

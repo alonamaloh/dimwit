@@ -46,7 +46,7 @@ target_link_libraries(selfplay PRIVATE go_selfplay)
 add_executable(match src/tools/match_main.cpp)
 target_link_libraries(match PRIVATE go_selfplay)
 
-add_library(go_gtp src/gtp/gtp.cpp)
+add_library(go_gtp src/gtp/gtp.cpp src/gtp/analysis.cpp)
 target_link_libraries(go_gtp PUBLIC go_search)
 
 add_executable(gtp src/tools/gtp_main.cpp)

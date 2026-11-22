@@ -1,8 +1,13 @@
 // Protocol and rules tests for the GTP front end, using a fake network.
+#include <unistd.h>
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <stdexcept>
@@ -89,6 +94,7 @@ class FakeLane final : public search::InferenceLane {
         raw_(static_cast<size_t>(batch) * nn::kRawPlanes * n * n),
         global_(static_cast<size_t>(batch) * nn::kNumGlobal),
         policy_(static_cast<size_t>(batch) * (n * n + 1), 0.0f),
+        ownership_(static_cast<size_t>(batch) * n * n),
         score_(batch) {}
 
   int16_t* spatial(int i) override { return raw_.data() + i * nn::kRawPlanes * n_ * n_; }
@@ -96,16 +102,23 @@ class FakeLane final : public search::InferenceLane {
   void forward(int batch) override {
     owner_.calls += batch;
     if (owner_.sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(owner_.sleep_ms));
-    for (int i = 0; i < batch; ++i) score_[i] = static_cast<float>(mover_margin(spatial(i), n_));
+    for (int i = 0; i < batch; ++i) {
+      score_[i] = static_cast<float>(mover_margin(spatial(i), n_));
+      const int16_t* stones = spatial(i);
+      for (int p = 0; p < n_ * n_; ++p) {
+        ownership_[i * n_ * n_ + p] = stones[p] == 1 ? 4.0f : stones[p] == 2 ? -4.0f : 0.0f;
+      }
+    }
   }
   const float* policy(int i) const override { return policy_.data() + i * (n_ * n_ + 1); }
+  const float* ownership(int i) const override { return ownership_.data() + i * n_ * n_; }
   float score(int i) const override { return score_[i]; }
 
  private:
   FakeEvaluator& owner_;
   int n_;
   std::vector<int16_t> raw_;
-  std::vector<float> global_, policy_, score_;
+  std::vector<float> global_, policy_, ownership_, score_;
 };
 
 std::unique_ptr<search::InferenceLane> FakeEvaluator::create_lane(int n, int batch) {
@@ -651,6 +664,147 @@ void test_pondering() {
   CHECK(!ok(a, "final_score").empty());
 }
 
+void test_analysis_commands() {
+  // Publishing the analysis is opt-in.
+  {
+    FakeEvaluator net;
+    Engine e(net, small(5));
+    CHECK(ok(e, "known_command cgos-genmove_analyze") == "false");
+    CHECK(ok(e, "list_commands").find("genmove_analyze") == std::string::npos);
+    fails(e, "cgos-genmove_analyze B", "unknown command");
+    CHECK(ok(e, "known_command cgos-opponent_name") == "true");
+    ok(e, "cgos-opponent_name someone");
+    ok(e, "cgos-opponent_rating 1800?");
+  }
+
+  FakeEvaluator net;
+  Options options = small(5, 0.5);
+  options.send_analysis = true;
+  Engine e(net, options);
+  CHECK(ok(e, "known_command cgos-genmove_analyze") == "true");
+  CHECK(ok(e, "list_commands").find("cgos-genmove_analyze") != std::string::npos);
+
+  // The answer is one line of JSON, then the move, in the form the CGOS client reads.
+  const std::string reply = e.handle_line("cgos-genmove_analyze B");
+  CHECK(reply.rfind("= \n{", 0) == 0);
+  CHECK(reply.substr(reply.size() - 2) == "\n\n");
+  const size_t json_start = 3, json_end = reply.find('\n', json_start);
+  const std::string json = reply.substr(json_start, json_end - json_start);
+  CHECK(json.back() == '}');
+  CHECK(json.find("\"winrate\"") == std::string::npos);  // No win head here.
+  CHECK(json.find("\"score\":") != std::string::npos);
+  CHECK(json.find("\"visits\":") != std::string::npos);
+  CHECK(json.find("\"moves\":[{\"move\":") != std::string::npos);
+  const size_t owner = json.find("\"ownership\":\"");
+  CHECK(owner != std::string::npos);
+  const size_t owner_start = owner + 13, owner_end = json.find('"', owner_start);
+  CHECK(owner_end - owner_start == 25);
+  const size_t play = json_end + 1;
+  CHECK(reply.compare(play, 5, "play ") == 0);
+  const std::string move = reply.substr(play + 5, reply.size() - play - 7);
+  CHECK(parse_vertex(move, 5).has_value());
+
+  // It plays the move, as genmove does.
+  CHECK(ok(e, "showboard").find("1 moves") != std::string::npos);
+  ok(e, "play W pass");
+  ok(e, "play B pass");
+  ok(e, "play W pass");
+  CHECK(e.handle_line("cgos-genmove_analyze B") == "= \n{}\nplay pass\n\n");
+}
+
+void test_analysis_log() {
+  namespace fs = std::filesystem;
+  const fs::path directory = fs::temp_directory_path() / ("dimwit_log_test_" + std::to_string(::getpid()));
+  fs::remove_all(directory);
+  {
+    FakeEvaluator net;
+    net.sleep_ms = 1;
+    Options options = small(5, 0.5);
+    options.visits = 0;
+    options.ponder = true;
+    options.analysis_dir = directory.string();
+    Engine e(net, options);
+    ok(e, "cgos-opponent_name rival");
+    ok(e, "cgos-opponent_rating 1800?");
+    ok(e, "time_settings 300 0 0");
+    ok(e, "clear_board");
+    ok(e, "time_left B 5 0");
+    ok(e, "genmove B");
+    // Long enough for the monitor to record the search in progress.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    ok(e, "play W pass");
+    ok(e, "undo");
+    ok(e, "play W pass");
+    ok(e, "cgos-gameover B+Resign");
+
+    // A game with no moves leaves no file.
+    ok(e, "clear_board");
+    ok(e, "clear_board");
+    ok(e, "time_left B 5 0");
+    ok(e, "genmove B");
+    CHECK(e.handle_line("quit") == "= \n\n");
+  }
+
+  std::vector<fs::path> files;
+  for (const auto& entry : fs::directory_iterator(directory)) files.push_back(entry.path());
+  std::sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) {
+    const auto number = [](const fs::path& p) {
+      const std::string stem = p.stem().string();
+      return std::stoi(stem.substr(stem.rfind('-') + 1));
+    };
+    return number(a) < number(b);
+  });
+  CHECK(files.size() == 2);
+  const auto read_lines = [](const fs::path& path) {
+    std::ifstream in(path);
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(in, line);) lines.push_back(line);
+    return lines;
+  };
+  const std::vector<std::string> first = read_lines(files[0]);
+  const auto count = [&first](const std::string& text) {
+    return std::count_if(first.begin(), first.end(),
+                         [&text](const std::string& line) { return line.find(text) != std::string::npos; });
+  };
+  CHECK(first[0].rfind("{\"type\":\"game\"", 0) == 0);
+  CHECK(first[0].find("\"opponent\":\"rival\",\"opponent_rating\":\"1800?\"") != std::string::npos);
+  for (const std::string& line : first) CHECK(line.front() == '{' && line.back() == '}');
+  CHECK(count("\"type\":\"game\"") == 1);
+  CHECK(count("\"kind\":\"search\",\"final\":true") == 1);
+  CHECK(count("\"kind\":\"ponder\",\"final\":false") >= 1);
+  CHECK(count("\"kind\":\"ponder\",\"final\":true") == 1);
+  CHECK(count("\"type\":\"move\"") == 3);
+  CHECK(count("\"type\":\"undo\",\"ply\":1") == 1);
+  CHECK(first.back() == "{\"type\":\"result\",\"result\":\"B+Resign\"}");
+  const std::vector<std::string> second = read_lines(files[1]);
+  CHECK(second[0].rfind("{\"type\":\"game\"", 0) == 0);
+  fs::remove_all(directory);
+
+  // When pondering ends by itself and no command comes, nothing more is recorded.
+  {
+    FakeEvaluator net;
+    Options options = small(5, 0.5);
+    options.visits = 0;
+    options.ponder = true;
+    options.analysis_dir = directory.string();
+    options.parallel.max_tree_bytes = uint64_t{1} << 20;  // Fills within moments.
+    Engine e(net, options);
+    ok(e, "time_settings 300 0 0");
+    ok(e, "time_left B 5 0");
+    ok(e, "genmove B");
+    std::this_thread::sleep_for(std::chrono::milliseconds(3200));
+    int updates = 0;
+    for (const auto& entry : fs::directory_iterator(directory)) {
+      for (const std::string& line : read_lines(entry.path())) {
+        updates += line.find("\"kind\":\"ponder\",\"final\":false") != std::string::npos;
+      }
+    }
+    std::printf("updates after pondering ended by itself: %d\n", updates);
+    CHECK(updates <= 1);
+  }
+  fs::remove_all(directory);
+}
+
 void test_full_games() {
   int finished = 0;
   for (int n : {3, 5, 7}) {
@@ -685,6 +839,8 @@ int main() {
   test_win_weight();
   test_time_management();
   test_pondering();
+  test_analysis_commands();
+  test_analysis_log();
   test_full_games();
   std::puts("all GTP tests passed");
   return 0;

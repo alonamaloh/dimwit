@@ -20,6 +20,7 @@ class CudaLane final : public search::InferenceLane {
   void forward(int batch) override { net_.forward(batch); }
   const float* policy(int i) const override { return net_.policy(i); }
   float score(int i) const override { return net_.score(i); }
+  const float* ownership(int i) const override { return net_.ownership(i); }
   void set_komi(int i, float komi_for_mover) override { net_.set_komi(i, komi_for_mover); }
   float win(int i) const override { return net_.win(i); }
 

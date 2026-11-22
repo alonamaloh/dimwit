@@ -6,8 +6,11 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -19,6 +22,8 @@
 #include "search/parallel.h"
 
 namespace gtp {
+
+class AnalysisLog;
 
 struct Options {
   int board_size = 9;
@@ -40,6 +45,10 @@ struct Options {
   // Keeps searching after each generated move until the next command. Needs a clock and
   // no visit limit.
   bool ponder = false;
+  // Records every game's analysis in this directory for python/tools/watch.py. Empty is off.
+  std::string analysis_dir;
+  // Offers cgos-genmove_analyze, so that the CGOS client publishes the analysis with each move.
+  bool send_analysis = false;
   search::Params search;
   search::ParallelConfig parallel;
 };
@@ -69,7 +78,7 @@ class Engine {
   Reply cmd_boardsize(const std::vector<std::string>& args);
   Reply cmd_komi(const std::vector<std::string>& args);
   Reply cmd_play(const std::vector<std::string>& args);
-  Reply cmd_genmove(const std::vector<std::string>& args, bool commit);
+  Reply cmd_genmove(const std::vector<std::string>& args, bool commit, bool with_analysis = false);
   Reply cmd_time_settings(const std::vector<std::string>& args);
   Reply cmd_time_left(const std::vector<std::string>& args);
   Reply cmd_undo();
@@ -89,6 +98,13 @@ class Engine {
   TimeBudget time_budget(go::Color color) const;
   void start_pondering();
   void stop_pondering();
+  bool knows_command(const std::string& name) const;
+  void write_log_header();
+  void log_analysis(const search::SearchAnalysis& analysis, const char* kind, bool final, double seconds,
+                    double clock, int ply, go::Color to_move);
+  // While a search runs, records its analysis about once a second.
+  void start_monitor(const char* kind);
+  void stop_monitor();
 
   struct Clock {
     double seconds = -1;  // Negative means no time limit.
@@ -113,7 +129,15 @@ class Engine {
   std::array<LagMeter, 3> lag_{};  // Indexed by go::Color.
   bool finished_ = false;
   std::atomic<bool> ponder_stop_{false};
-  std::thread ponder_thread_;  // While joinable, it alone may use search_.
+  std::thread ponder_thread_;  // While joinable, it alone may change search_.
+  std::chrono::steady_clock::time_point ponder_started_{};
+  std::unique_ptr<AnalysisLog> log_;
+  bool log_header_written_ = false;
+  std::string opponent_name_, opponent_rating_;
+  std::mutex monitor_mutex_;
+  std::condition_variable monitor_wake_;
+  bool monitor_stop_ = false;
+  std::thread monitor_thread_;
 };
 
 }  // namespace gtp

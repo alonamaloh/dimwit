@@ -1,5 +1,7 @@
 #include "gtp/gtp.h"
 
+#include "gtp/analysis.h"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -25,13 +27,27 @@ constexpr double kLagHorizonMoves = 120.0;
 constexpr int kMinLagSamples = 10;
 // Frees the GPU if the next command never comes, as when the connection is lost.
 constexpr double kMaxPonderSeconds = 600.0;
+constexpr int kAnalysisMoves = 10;  // Candidate moves reported to the log and to CGOS.
 
 constexpr const char* kCommands[] = {
     "protocol_version", "name",          "version",   "known_command", "list_commands",
     "quit",             "boardsize",     "clear_board", "komi",        "play",
     "genmove",          "reg_genmove",   "undo",      "showboard",     "final_score",
-    "final_status_list", "time_settings", "time_left", "cgos-gameover",
+    "final_status_list", "time_settings", "time_left", "cgos-gameover", "cgos-opponent_name",
+    "cgos-opponent_rating",
 };
+
+// Analysis is a diagnostic: a failure in it must never cost a move.
+template <class Work>
+void best_effort(Work&& work) noexcept {
+  try {
+    work();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "analysis failed: %s\n", e.what());
+  } catch (...) {
+    std::fputs("analysis failed\n", stderr);
+  }
+}
 
 std::string lower(std::string_view text) {
   std::string out(text);
@@ -151,15 +167,82 @@ Engine::Engine(search::InferenceBackend& backend, const Options& options)
                                 std::to_string(backend_.win_board_size()) + " and komi " +
                                 format_number(backend_.win_komi()));
   }
+  options_.parallel.track_analysis = !options_.analysis_dir.empty() || options_.send_analysis;
+  if (!options_.analysis_dir.empty()) log_ = std::make_unique<AnalysisLog>(options_.analysis_dir);
   reset(n_);
 }
 
-Engine::~Engine() { stop_pondering(); }
+Engine::~Engine() {
+  stop_pondering();
+  stop_monitor();
+}
+
+bool Engine::knows_command(const std::string& name) const {
+  if (name == "cgos-genmove_analyze") return options_.send_analysis;
+  return std::find(std::begin(kCommands), std::end(kCommands), name) != std::end(kCommands);
+}
+
+void Engine::write_log_header() {
+  if (!log_ || log_header_written_) return;
+  log_->add(log_header_json(n_, komi_, options_.win_weight, opponent_name_, opponent_rating_));
+  log_header_written_ = true;
+}
+
+void Engine::log_analysis(const search::SearchAnalysis& analysis, const char* kind, bool final,
+                          double seconds, double clock, int ply, go::Color to_move) {
+  if (!log_ || analysis.visits == 0) return;
+  AnalysisContext context;
+  context.ply = ply;
+  context.to_move = to_move;
+  context.kind = kind;
+  context.final = final;
+  context.seconds = seconds;
+  context.clock = clock;
+  log_->add(log_analysis_json(analysis, context, komi_, n_));
+}
+
+void Engine::start_monitor(const char* kind) {
+  if (!log_) return;
+  best_effort([&] { write_log_header(); });
+  {
+    std::lock_guard<std::mutex> lock(monitor_mutex_);
+    monitor_stop_ = false;
+  }
+  const int ply = game_.move_count();
+  const go::Color to_move = game_.to_move();
+  const auto started = std::chrono::steady_clock::now();
+  best_effort([&] {
+    monitor_thread_ = std::thread([this, kind, ply, to_move, started] {
+      std::unique_lock<std::mutex> lock(monitor_mutex_);
+      while (!monitor_wake_.wait_for(lock, std::chrono::seconds(1), [this] { return monitor_stop_; })) {
+        lock.unlock();
+        best_effort([&] {
+          const double seconds =
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+          log_analysis(search_->analyze(kAnalysisMoves), kind, false, seconds, -1, ply, to_move);
+        });
+        lock.lock();
+      }
+    });
+  });
+}
+
+void Engine::stop_monitor() {
+  if (!monitor_thread_.joinable()) return;
+  {
+    std::lock_guard<std::mutex> lock(monitor_mutex_);
+    monitor_stop_ = true;
+  }
+  monitor_wake_.notify_all();
+  monitor_thread_.join();
+}
 
 void Engine::start_pondering() {
   if (!options_.ponder || options_.visits != 0 || game_.is_over()) return;
   if (initial_clock_.seconds <= 0 && options_.move_seconds <= 0) return;
   ponder_stop_.store(false);
+  ponder_started_ = std::chrono::steady_clock::now();
+  start_monitor("ponder");
   try {
     ponder_thread_ = std::thread([this] {
       try {
@@ -170,8 +253,15 @@ void Engine::start_pondering() {
         // The search has reset its tree. A lasting failure will surface on the next move.
         std::fprintf(stderr, "pondering failed: %s\n", e.what());
       }
+      // The search may end on its own, with no command coming: there is nothing more to record.
+      {
+        std::lock_guard<std::mutex> lock(monitor_mutex_);
+        monitor_stop_ = true;
+      }
+      monitor_wake_.notify_all();
     });
   } catch (const std::system_error& e) {
+    stop_monitor();
     std::fprintf(stderr, "could not start pondering: %s\n", e.what());
   }
 }
@@ -179,7 +269,16 @@ void Engine::start_pondering() {
 void Engine::stop_pondering() {
   if (!ponder_thread_.joinable()) return;
   ponder_stop_.store(true);
+  stop_monitor();
   ponder_thread_.join();
+  if (log_) {
+    best_effort([&] {
+      const double seconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - ponder_started_).count();
+      log_analysis(search_->analyze(kAnalysisMoves), "ponder", true, seconds, -1, game_.move_count(),
+                   game_.to_move());
+    });
+  }
   const search::SearchStats& stats = search_->last_stats();
   if (options_.verbose && stats.seconds > 0) {
     std::fprintf(stderr, "ponder: %d visits (%ld new), %.2fs, %.0f evals/s, tree %.0f MB%s\n",
@@ -209,6 +308,10 @@ void Engine::reset(int n) {
   clocks_.fill(initial_clock_);
   lag_.fill(LagMeter{});
   search_->set_root(game_);
+  if (log_) {
+    best_effort([&] { log_->new_game(); });
+    log_header_written_ = false;
+  }
 }
 
 void Engine::rebuild() {
@@ -228,6 +331,16 @@ bool Engine::apply(go::Color color, go::Point move, go::Color clock_owner) {
   if (!next.play(move)) return false;
   game_ = std::move(next);
   history_.emplace_back(color, move);
+  if (log_) {
+    best_effort([&] {
+      write_log_header();
+      log_->add(log_move_json(game_, color, move, n_));
+      if (game_.is_over()) {
+        const std::string result = cmd_final_score().text;
+        log_->add(log_result_json(result == "0" ? "Draw" : result));
+      }
+    });
+  }
   if (in_turn) {
     // Copying a large kept subtree is search work, so it must not be mistaken for lag.
     const auto started = std::chrono::steady_clock::now();
@@ -262,7 +375,9 @@ std::string Engine::handle_line(std::string_view line) {
   } catch (const std::exception& e) {
     reply = {false, std::string("internal error: ") + e.what()};
   }
-  if (reply.ok && tokens[start] == "genmove") start_pondering();
+  if (reply.ok && (tokens[start] == "genmove" || tokens[start] == "cgos-genmove_analyze")) {
+    start_pondering();
+  }
   return (reply.ok ? "=" : "?") + id + " " + reply.text + "\n\n";
 }
 
@@ -272,9 +387,7 @@ Engine::Reply Engine::dispatch(const std::string& command, const std::vector<std
   if (command == "version") return {true, "0.1"};
   if (command == "known_command") {
     if (args.size() != 1) return {false, "syntax error"};
-    const bool known = std::find(std::begin(kCommands), std::end(kCommands), args[0]) !=
-                       std::end(kCommands);
-    return {true, known ? "true" : "false"};
+    return {true, knows_command(args[0]) ? "true" : "false"};
   }
   if (command == "list_commands") {
     std::string out;
@@ -282,6 +395,7 @@ Engine::Reply Engine::dispatch(const std::string& command, const std::vector<std
       if (!out.empty()) out += '\n';
       out += name;
     }
+    if (options_.send_analysis) out += "\ncgos-genmove_analyze";
     return {true, out};
   }
   if (command == "quit") {
@@ -297,13 +411,27 @@ Engine::Reply Engine::dispatch(const std::string& command, const std::vector<std
   if (command == "play") return cmd_play(args);
   if (command == "genmove") return cmd_genmove(args, true);
   if (command == "reg_genmove") return cmd_genmove(args, false);
+  if (command == "cgos-genmove_analyze" && options_.send_analysis) return cmd_genmove(args, true, true);
   if (command == "undo") return cmd_undo();
   if (command == "showboard") return {true, board_text()};
   if (command == "final_score") return cmd_final_score();
   if (command == "final_status_list") return cmd_final_status_list(args);
   if (command == "time_settings") return cmd_time_settings(args);
   if (command == "time_left") return cmd_time_left(args);
-  if (command == "cgos-gameover") return {true, ""};  // Being a command, it ends pondering.
+  if (command == "cgos-gameover") {  // Being a command, it also ends pondering.
+    if (log_ && log_header_written_ && !args.empty()) {
+      best_effort([&] { log_->add(log_result_json(args[0])); });
+    }
+    return {true, ""};
+  }
+  if (command == "cgos-opponent_name") {
+    opponent_name_ = args.empty() ? "" : args[0];
+    return {true, ""};
+  }
+  if (command == "cgos-opponent_rating") {
+    opponent_rating_ = args.empty() ? "" : args[0];
+    return {true, ""};
+  }
   return {false, "unknown command"};
 }
 
@@ -343,11 +471,11 @@ Engine::Reply Engine::cmd_play(const std::vector<std::string>& args) {
   return {true, ""};
 }
 
-Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool commit) {
+Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool commit, bool with_analysis) {
   if (args.size() != 1) return {false, "syntax error"};
   const auto color = parse_color(args[0]);
   if (!color) return {false, "syntax error"};
-  if (game_.is_over()) return {true, "pass"};
+  if (game_.is_over()) return {true, with_analysis ? "\n{}\nplay pass" : "pass"};
 
   const go::Color previous = game_.to_move();
   if (*color != previous) {
@@ -362,8 +490,11 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
     if (visits == 0) {
       visits = std::isfinite(budget.seconds) ? search::SearchLimits::kNoVisitLimit : kVisitsWithoutClock;
     }
+    if (commit) start_monitor("search");
     search_->run(search::SearchLimits{visits, budget.seconds, budget.extended_seconds});
+    stop_monitor();
   } catch (...) {
+    stop_monitor();
     if (*color != previous) {
       game_.set_to_move(previous);
       search_->set_root(game_);
@@ -371,6 +502,8 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
     throw;
   }
   const go::Point move = search_->choose_move();
+  search::SearchAnalysis analysis;
+  if (options_.parallel.track_analysis) best_effort([&] { analysis = search_->analyze(kAnalysisMoves); });
   const double seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
   if (lag_[*color].first_left >= 0) {
@@ -390,13 +523,25 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
                  stats.tree_full ? ", tree full" : "", stats.extended ? ", extended" : "");
   }
 
+  std::string text = format_vertex(move, n_);
+  if (with_analysis) {
+    std::string json = "{}";
+    best_effort([&] { json = cgos_analysis_json(analysis, *color, komi_, n_); });
+    text = "\n" + json + "\nplay " + text;
+  }
   if (commit) {
+    if (log_) {
+      best_effort([&] {
+        write_log_header();
+        log_analysis(analysis, "search", true, seconds, clocks_[*color].seconds, game_.move_count(), *color);
+      });
+    }
     if (!apply(*color, move, *color)) throw std::logic_error("search chose an illegal move");
   } else if (*color != previous) {
     game_.set_to_move(previous);
     search_->set_root(game_);
   }
-  return {true, format_vertex(move, n_)};
+  return {true, text};
 }
 
 Engine::Reply Engine::cmd_time_settings(const std::vector<std::string>& args) {
@@ -454,6 +599,7 @@ Engine::Reply Engine::cmd_undo() {
   if (history_.empty()) return {false, "cannot undo"};
   history_.pop_back();
   rebuild();
+  if (log_ && log_header_written_) best_effort([&] { log_->add(log_undo_json(game_.move_count())); });
   return {true, ""};
 }
 

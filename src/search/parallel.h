@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <vector>
 
 #include "go/board.h"
 #include "search/mcts.h"
@@ -29,6 +30,8 @@ class InferenceLane {
   virtual void forward(int batch) = 0;
   virtual const float* policy(int i) const = 0;  // [n*n+1] logits, pass last.
   virtual float score(int i) const = 0;          // Expected margin for the mover.
+  // [n*n] logits, positive for the mover. Used only when the search keeps analysis.
+  virtual const float* ownership(int /*i*/) const { return nullptr; }
   // Used only when the search values wins. Komi is positive when the mover gives it.
   virtual void set_komi(int /*i*/, float /*komi_for_mover*/) {}
   virtual float win(int /*i*/) const { return 0; }  // Win prediction for the mover in [-1, 1].
@@ -71,6 +74,9 @@ struct ParallelConfig {
   double batch_wait_ms = 0.3;  // Longest a lane waits for a batch to fill.
   bool random_symmetry = true;
   bool early_stop = true;  // Stop once the runner-up can no longer catch the most-visited move.
+  // Keeps each position's ownership and each subtree's mean margin, for analyze(). This
+  // adds about 100 bytes per node on 9x9. The network must provide ownership.
+  bool track_analysis = false;
   // Guards the machine, not the search: reaching it ends the search cleanly. Peak
   // memory is this limit plus the largest subtree kept between moves.
   uint64_t max_tree_bytes = uint64_t{8} << 30;
@@ -97,6 +103,25 @@ struct SearchStats {
   bool extended = false;   // The search continued past limits.seconds because it was unsettled.
 };
 
+// What a search currently expects. Margins are Black's area minus White's, before komi.
+struct MoveAnalysis {
+  go::Point move = go::kPass;
+  uint32_t visits = 0;
+  float prior = 0;
+  double margin_black = 0;
+  double win_black = 0;       // In [-1, 1]. Meaningful only if SearchAnalysis::has_win.
+  std::vector<go::Point> pv;  // The expected line after this move.
+};
+
+struct SearchAnalysis {
+  int visits = 0;
+  double margin_black = 0;
+  bool has_win = false;  // The search maximizes a utility that includes the win prediction.
+  double win_black = 0;
+  std::vector<float> ownership;     // [n*n] means in [-1, 1]; +1 is Black's.
+  std::vector<MoveAnalysis> moves;  // Visited root moves, most visits first.
+};
+
 class ParallelSearch {
  public:
   ParallelSearch(const Params& params, const ParallelConfig& config, int board_size,
@@ -121,6 +146,9 @@ class ParallelSearch {
   void root_visit_counts(uint32_t* out) const;  // [n*n+1], pass last.
   go::Point choose_move() const;                // Most visits, then highest Q.
   const SearchStats& last_stats() const;
+  // Needs ParallelConfig::track_analysis. Safe to call while run() is active on another
+  // thread, but not during set_root, advance or set_utility.
+  SearchAnalysis analyze(int max_moves) const;
   uint64_t tree_bytes() const;      // Memory holding the live tree's nodes and edges.
   uint64_t reserved_bytes() const;  // All memory held for the tree, including recycled chunks.
 
