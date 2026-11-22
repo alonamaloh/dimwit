@@ -20,10 +20,11 @@ CHAIN_SUMMARIES = 5  # Per channel: stone sum, mean and max; liberty sum and max
 
 @dataclass
 class ArchConfig:
-    block: str = "conv2"  # conv2, swiglu, or reglu.
+    block: str = "conv2"  # conv2, swiglu, reglu, or bottleneck.
     channels: int = 96
     blocks: int = 6
-    hidden: int = 0  # Gated-MLP width. Unused by conv2.
+    hidden: int = 0  # Gated width. Unused by conv2.
+    bottleneck: int = 0  # Width after the 1x1 reduction. Used only by bottleneck blocks.
     gpool_channels: int = 32
     policy_channels: int = 32
     ownership_channels: int = 64
@@ -37,7 +38,7 @@ class ArchConfig:
 
     @property
     def activation(self):
-        return F.silu if self.block == "swiglu" else F.relu
+        return F.silu if self.block in ("swiglu", "bottleneck") else F.relu
 
     @property
     def gpool_blocks(self):
@@ -49,6 +50,8 @@ class ArchConfig:
         c = self.channels
         if self.block == "conv2":
             return 2 * 9 * c * c
+        if self.block == "bottleneck":
+            return c * self.bottleneck + 9 * self.bottleneck * 2 * self.hidden + self.hidden * c
         return 9 * c * c + 2 * c * self.hidden + self.hidden * c
 
     def trunk_macs(self):
@@ -104,6 +107,24 @@ class GatedBlock(nn.Module):
         x = x + self.conv(self.act(self.norm1(x)))
         gate, value = self.gate_value(self.norm2(x)).chunk(2, 1)
         return x + self.out(self.act(gate) * value)
+
+
+class GatedBottleneckBlock(nn.Module):
+    """A 1x1 reduction, then a 3x3 convolution producing a SwiGLU's gate and value."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        c, b, g = cfg.channels, cfg.bottleneck, cfg.hidden
+        self.norm = RMSNorm(c)
+        self.reduce = nn.Conv2d(c, b, 1, bias=False)
+        self.gate_value = nn.Conv2d(b, 2 * g, 3, padding=1, bias=False)
+        self.expand = nn.Conv2d(g, c, 1, bias=False)
+        nn.init.zeros_(self.expand.weight)  # The block starts as the identity.
+
+    def forward(self, x):
+        reduced = F.relu(self.reduce(self.norm(x)))
+        gate, value = self.gate_value(reduced).chunk(2, 1)
+        return x + self.expand(F.silu(gate) * value)
 
 
 class GlobalPool(nn.Module):
@@ -166,7 +187,7 @@ class ArchNet(nn.Module):
         super().__init__()
         self.cfg = cfg
         c, cp, co = cfg.channels, cfg.policy_channels, cfg.ownership_channels
-        block = ConvBlock if cfg.block == "conv2" else GatedBlock
+        block = {"conv2": ConvBlock, "bottleneck": GatedBottleneckBlock}.get(cfg.block, GatedBlock)
         self.stem = nn.Conv2d(cfg.num_features, c, 3, padding=1)
         self.stem_global = nn.Linear(NUM_GLOBAL, c, bias=False)
         self.blocks = nn.ModuleList(block(cfg) for _ in range(cfg.blocks))
@@ -266,6 +287,12 @@ VARIANTS = {
     "rms_conv2_b6_chain_eyeish": ArchConfig(block="conv2", blocks=6, chain_blocks=(1, 3, 5), eyeish=True),
     "swiglu_b8_h144": ArchConfig(block="swiglu", blocks=8, hidden=144),
     "swiglu_b8_h144_chain": ArchConfig(block="swiglu", blocks=8, hidden=144, chain_blocks=(1, 3, 5, 7)),
+    # Bottleneck blocks at trunk:bottleneck:gated = 2:1:1, sized to the SwiGLU network's compute.
+    "bottleneck_b8_c152": ArchConfig(block="bottleneck", channels=152, blocks=8, bottleneck=76, hidden=76),
+    "bottleneck_b8_c152_chain": ArchConfig(block="bottleneck", channels=152, blocks=8, bottleneck=76, hidden=76,
+                                           chain_blocks=(1, 3, 5, 7)),
+    "bottleneck_b12_c124_chain": ArchConfig(block="bottleneck", channels=124, blocks=12, bottleneck=62, hidden=62,
+                                            chain_blocks=(1, 3, 5, 7, 9, 11)),
     "reglu_b8_h144": ArchConfig(block="reglu", blocks=8, hidden=144),
     "swiglu_b6_h288": ArchConfig(block="swiglu", blocks=6, hidden=288),
     "reglu_b6_h288": ArchConfig(block="reglu", blocks=6, hidden=288),
