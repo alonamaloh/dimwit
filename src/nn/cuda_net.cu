@@ -25,7 +25,6 @@ constexpr int kWinExtras = 4;
 constexpr int kThreads = 256;
 constexpr float kRmsEps = 1e-6f;
 constexpr int kChainSummaries = 5;  // Per channel: stone sum, mean, max; liberty sum, max.
-constexpr int kMaxChainChannels = 64;
 
 void check(cudaError_t e, const char* what) {
   if (e != cudaSuccess) {
@@ -371,50 +370,78 @@ __global__ void chain_values_kernel(const __half* in, const float* w, float* val
   for (int j = 0; j < count; ++j) o[j] = relu(__half2float(x[j]) * scale * w[j]);
 }
 
+// Lists each chain's members once per position, so the chain layers need not rescan the board.
+// members[b][offsets[b][r] .. offsets[b][r + 1]) holds root r's stones as p and liberties as -1 - p.
+__global__ void chain_lists_kernel(const short* labels, short* offsets, short* members, int batch,
+                                   int n) {
+  const size_t b = thread_index();
+  if (b >= static_cast<size_t>(batch)) return;
+  const int area = n * n;
+  const short* l = labels + b * area;
+  short* off = offsets + b * (area + 1);
+  short* m = members + b * 4 * area;
+  for (int r = 0; r <= area; ++r) off[r] = 0;
+  short chains[4];
+  for (int p = 0; p < area; ++p) {
+    if (l[p] >= 0) {
+      ++off[l[p] + 1];
+    } else {
+      const int adjacent = adjacent_chains(l, p, n, chains);
+      for (int e = 0; e < adjacent; ++e) ++off[chains[e] + 1];
+    }
+  }
+  for (int r = 0; r < area; ++r) off[r + 1] += off[r];
+  for (int p = 0; p < area; ++p) {  // Each offset advances to the start of the next chain.
+    if (l[p] >= 0) {
+      m[off[l[p]]++] = static_cast<short>(p);
+    } else {
+      const int adjacent = adjacent_chains(l, p, n, chains);
+      for (int e = 0; e < adjacent; ++e) m[off[chains[e]]++] = static_cast<short>(-1 - p);
+    }
+  }
+  for (int r = area; r > 0; --r) off[r] = off[r - 1];
+  off[0] = 0;
+}
+
 // summary[b][root][k*count + j], for k = log1p(stone sum), stone mean, stone max,
 // log1p(liberty sum), liberty max. Rows that are not chain roots are left untouched.
-__global__ void chain_summary_kernel(const short* raw, const short* labels, const float* values,
-                                     __half* summary, int batch, int n, int count) {
-  const size_t row = thread_index();
+__global__ void chain_summary_kernel(const short* raw, const short* labels, const short* offsets,
+                                     const short* members, const float* values, __half* summary,
+                                     int batch, int n, int count) {
+  const size_t idx = thread_index();
   const int area = n * n;
-  if (row >= static_cast<size_t>(batch) * area) return;
+  if (idx >= static_cast<size_t>(batch) * area * count) return;
+  const int j = static_cast<int>(idx % count);
+  const size_t row = idx / count;
   const int r = static_cast<int>(row % area);
   const size_t base = row - r;
-  const short* l = labels + base;
-  if (l[r] != r) return;
+  if (labels[row] != r) return;
 
-  float stone_sum[kMaxChainChannels] = {}, stone_max[kMaxChainChannels] = {};
-  float liberty_sum[kMaxChainChannels] = {}, liberty_max[kMaxChainChannels] = {};
-  const float* v = values + base * count;
-  for (int p = 0; p < area; ++p) {
-    float* sum;
-    float* mx;
-    if (l[p] == r) {
-      sum = stone_sum;
-      mx = stone_max;
-    } else if (l[p] < 0 && ((p >= n && l[p - n] == r) || (p < area - n && l[p + n] == r) ||
-                            (p % n > 0 && l[p - 1] == r) || (p % n < n - 1 && l[p + 1] == r))) {
-      sum = liberty_sum;
-      mx = liberty_max;
+  const size_t b = base / area;
+  const short* off = offsets + b * (area + 1);
+  const short* m = members + b * 4 * area;
+  const float* v = values + base * count + j;
+  float stone_sum = 0.0f, stone_max = 0.0f, liberty_sum = 0.0f, liberty_max = 0.0f;
+  for (int i = off[r]; i < off[r + 1]; ++i) {
+    const int e = m[i];
+    if (e >= 0) {
+      const float x = v[e * count];
+      stone_sum += x;
+      stone_max = x > stone_max ? x : stone_max;
     } else {
-      continue;
-    }
-    const float* x = v + static_cast<size_t>(p) * count;
-    for (int j = 0; j < count; ++j) {
-      sum[j] += x[j];
-      mx[j] = x[j] > mx[j] ? x[j] : mx[j];
+      const float x = v[(-1 - e) * count];
+      liberty_sum += x;
+      liberty_max = x > liberty_max ? x : liberty_max;
     }
   }
 
   const float size = static_cast<float>(raw[base * kRawPlanes + 2 * area + r]);
   __half* o = summary + row * kChainSummaries * count;
-  for (int j = 0; j < count; ++j) {
-    o[j] = __float2half(log1pf(stone_sum[j]));
-    o[count + j] = __float2half(stone_sum[j] / size);
-    o[2 * count + j] = __float2half(stone_max[j]);
-    o[3 * count + j] = __float2half(log1pf(liberty_sum[j]));
-    o[4 * count + j] = __float2half(liberty_max[j]);
-  }
+  o[j] = __float2half(log1pf(stone_sum));
+  o[count + j] = __float2half(stone_sum / size);
+  o[2 * count + j] = __float2half(stone_max);
+  o[3 * count + j] = __float2half(log1pf(liberty_sum));
+  o[4 * count + j] = __float2half(liberty_max);
 }
 
 // messages[b][root] = [to stones | to liberties]. A stone adds its chain's first half, and an
@@ -550,7 +577,7 @@ struct CudaNet::Impl {
   int hidden = 0, chain_channels = 0;
   std::vector<GatedBlock> gated_blocks;
   DeviceArray<float> final_norm, chain_values;
-  DeviceArray<short> chain_labels;
+  DeviceArray<short> chain_labels, chain_offsets, chain_members;
   DeviceArray<__half> gate_out, gated_out, chain_summary, chain_messages;
 
   Impl(const Weights& ws, int n, int max_batch)
@@ -638,7 +665,6 @@ struct CudaNet::Impl {
     gated = true;
     hidden = ws.hidden;
     chain_channels = ws.chain_channels;
-    if (chain_channels > kMaxChainChannels) throw std::runtime_error("too many chain channels");
     const int summaries = kChainSummaries * chain_channels;
     final_norm = DeviceArray<float>(ws.get("final.norm.w", {c}).data);
     for (int i = 0; i < ws.blocks; ++i) {
@@ -670,6 +696,8 @@ struct CudaNet::Impl {
     gated_out = DeviceArray<__half>(rows * hidden);
     if (has_chains) {
       chain_labels = DeviceArray<short>(rows);
+      chain_offsets = DeviceArray<short>(static_cast<size_t>(max_batch) * (area + 1));
+      chain_members = DeviceArray<short>(rows * 4);  // Stones + 4 * empty points <= 4 * area.
       chain_values = DeviceArray<float>(rows * chain_channels);
       chain_summary = DeviceArray<__half>(rows * summaries);
       chain_messages = DeviceArray<__half>(rows * 2 * c);
@@ -699,9 +727,9 @@ struct CudaNet::Impl {
     const int summaries = kChainSummaries * chain_channels;
     chain_values_kernel<<<blocks_for(rows), kThreads, 0, stream>>>(
         x.get(), block.chain_norm.get(), chain_values.get(), batch, area, c, chain_channels);
-    chain_summary_kernel<<<blocks_for(rows), kThreads, 0, stream>>>(
-        raw.get(), chain_labels.get(), chain_values.get(), chain_summary.get(), batch, n,
-        chain_channels);
+    chain_summary_kernel<<<blocks_for(rows * chain_channels), kThreads, 0, stream>>>(
+        raw.get(), chain_labels.get(), chain_offsets.get(), chain_members.get(), chain_values.get(),
+        chain_summary.get(), batch, n, chain_channels);
     gemm(block.chain_w.get(), 2 * c, summaries, chain_summary.get(), chain_messages.get(), batch, false);
     chain_apply_kernel<<<blocks_for(rows), kThreads, 0, stream>>>(
         x.get(), chain_labels.get(), chain_messages.get(), batch, n, c);
@@ -720,6 +748,8 @@ struct CudaNet::Impl {
     if (has_chains) {
       chain_labels_kernel<<<blocks_for(batch), kThreads, 0, stream>>>(raw.get(), chain_labels.get(),
                                                                       batch, n);
+      chain_lists_kernel<<<blocks_for(batch), kThreads, 0, stream>>>(
+          chain_labels.get(), chain_offsets.get(), chain_members.get(), batch, n);
     }
 
     for (const GatedBlock& block : gated_blocks) {
