@@ -1,0 +1,24 @@
+# Running the bot on CGOS from another machine
+
+`net.bin` here is the network the CGOS bot plays with. The setup script builds the engine for
+the local CPU and GPU, fetches the CGOS client with our draw fix, and writes a private config.
+
+You need an NVIDIA GPU with the CUDA toolkit, CMake, a C++20 compiler, Python 3 and `git`.
+
+```
+git clone -b win-head-and-pondering https://github.com/alonamaloh/dimwit.git
+cd dimwit
+deploy/cgos/setup.sh BOT_NAME
+```
+
+The script asks for the CGOS password and stores it only in the bot's `dimwit.cfg`, which git
+ignores. It prints the commands to start the bot, stop it after the current game, and open the
+local viewer.
+
+To update, stop the bot, then run `git pull && deploy/cgos/setup.sh BOT_NAME`.
+
+- Run a given bot name on only one machine at a time.
+- Use a new name when the network or the hardware changes, because CGOS ratings assume that a
+  name keeps the same strength.
+- Don't train or run other GPU work on the machine while the bot plays. It would take time from
+  the bot's clock.

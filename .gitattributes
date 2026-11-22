@@ -1,0 +1,2 @@
+deploy/cgos/*.patch -text
+deploy/cgos/net.bin binary

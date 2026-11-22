@@ -1,0 +1,60 @@
+diff --git a/client-python/src/cgosclient.py b/client-python/src/cgosclient.py
+index 448b459..e605b12 100644
+--- a/client-python/src/cgosclient.py
++++ b/client-python/src/cgosclient.py
+@@ -102,6 +102,7 @@ class CGOSClient(object):
+             0  # Stats about how many games were won/lost during this session
+         )
+         self._lostGames = 0
++        self._drawnGames = 0
+ 
+         self._timeStarted = time.localtime()  # Will not change
+         self._timeCheckPoint = (
+@@ -444,7 +445,10 @@ class CGOSClient(object):
+         result = parameters[1]
+         self.logger.info("Game over. Result: " + result)
+ 
+-        if self._engineColour[0] == result.lower()[0]:
++        if result == "Draw":
++            self.logger.info("Local engine drew :-|")
++            self._drawnGames += 1
++        elif self._engineColour[0] == result.lower()[0]:
+             self.logger.info("Local engine won :-)")
+             self._wonGames += 1
+         else:
+@@ -453,7 +457,10 @@ class CGOSClient(object):
+ 
+         self._gameInProgress = False
+ 
+-        if "+Resign" in result:
++        if result == "Draw":
++            self._sgfGame.setScoreDraw()
++            self._engine.notifyCGOSGameover(result)
++        elif "+Resign" in result:
+             self._sgfGame.setScoreResign(GTPTools.convertColourToConstant(result[0]))
+             self._engine.notifyCGOSGameover(result)
+         elif "+Time" in result:
+@@ -591,6 +598,8 @@ class CGOSClient(object):
+                 + str(self._wonGames)
+                 + " games, lost "
+                 + str(self._lostGames)
++                + ", drew "
++                + str(self._drawnGames)
+                 + "."
+             )
+ 
+diff --git a/client-python/src/sgf.py b/client-python/src/sgf.py
+index d6c74e0..3117282 100644
+--- a/client-python/src/sgf.py
++++ b/client-python/src/sgf.py
+@@ -99,6 +99,10 @@ class SGFGame(object):
+         """
+         self._result = self._sgfColour(winColour) + "+" + str(score)
+ 
++    def setScoreDraw(self):
++        """Set the result of a drawn game."""
++        self._result = "Draw"
++
+     def setScoreResign(self, winColour):
+         """
+         Set a resignation score. winColour is the player who win, a constant

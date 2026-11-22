@@ -13,6 +13,7 @@ runs/
 *.gosp
 *.pt
 *.bin
+!deploy/cgos/net.bin
 
 # Local tool state
 .claude/
