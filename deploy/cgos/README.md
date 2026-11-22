@@ -6,7 +6,7 @@ the local CPU and GPU, fetches the CGOS client with our draw fix, and writes a p
 You need an NVIDIA GPU with the CUDA toolkit, CMake, a C++20 compiler, Python 3 and `git`.
 
 ```
-git clone -b win-head-and-pondering https://github.com/alonamaloh/dimwit.git
+git clone https://github.com/alonamaloh/dimwit.git
 cd dimwit
 deploy/cgos/setup.sh BOT_NAME
 ```
