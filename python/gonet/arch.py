@@ -211,6 +211,7 @@ VARIANTS = {
     "rms_conv2_b6_eyeish": ArchConfig(block="conv2", blocks=6, eyeish=True),
     "rms_conv2_b6_chain_eyeish": ArchConfig(block="conv2", blocks=6, chain_blocks=(1, 3, 5), eyeish=True),
     "swiglu_b8_h144": ArchConfig(block="swiglu", blocks=8, hidden=144),
+    "swiglu_b8_h144_chain": ArchConfig(block="swiglu", blocks=8, hidden=144, chain_blocks=(1, 3, 5, 7)),
     "reglu_b8_h144": ArchConfig(block="reglu", blocks=8, hidden=144),
     "swiglu_b6_h288": ArchConfig(block="swiglu", blocks=6, hidden=288),
     "reglu_b6_h288": ArchConfig(block="reglu", blocks=6, hidden=288),
