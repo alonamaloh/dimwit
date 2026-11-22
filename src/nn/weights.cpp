@@ -26,15 +26,24 @@ Weights Weights::load(const std::string& path) {
   if (!in || std::memcmp(magic, "GONN", 4) != 0) {
     throw std::runtime_error("not a weights file: " + path);
   }
-  if (read_u32(in) != 1) throw std::runtime_error("unsupported weights version: " + path);
+  const uint32_t version = read_u32(in);
+  if (version != 1 && version != 2) throw std::runtime_error("unsupported weights version: " + path);
 
   Weights w;
+  w.version = static_cast<int>(version);
   w.channels = read_u32(in);
   w.blocks = read_u32(in);
   w.gpool_channels = read_u32(in);
   w.policy_channels = read_u32(in);
   w.ownership_channels = read_u32(in);
+  if (version == 2) {
+    w.hidden = read_u32(in);
+    w.chain_channels = read_u32(in);
+  }
   for (int i = 0; i < w.blocks; ++i) w.gpool.push_back(read_u32(in));
+  if (version == 2) {
+    for (int i = 0; i < w.blocks; ++i) w.chain.push_back(read_u32(in));
+  }
 
   const uint32_t count = read_u32(in);
   for (uint32_t i = 0; i < count; ++i) {

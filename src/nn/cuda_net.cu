@@ -23,6 +23,8 @@ namespace {
 constexpr int kFeatures = 21;
 constexpr int kWinExtras = 4;
 constexpr int kThreads = 256;
+constexpr float kRmsEps = 1e-6f;
+constexpr int kChainSummaries = 5;  // Per channel: stone sum, mean, max; liberty sum, max.
 
 void check(cudaError_t e, const char* what) {
   if (e != cudaSuccess) {
@@ -227,6 +229,227 @@ __global__ void win_out_kernel(const float* hidden, const float* w, float bias, 
   win[b] = tanhf(0.5f * logit);
 }
 
+// Kernels for the version 2 network. Its activations can be negative, so these apply no
+// implicit ReLU.
+
+__device__ inline float silu(float v) { return v / (1.0f + expf(-v)); }
+
+// out[b][p][j] = in[b][p][j] * w[j] / rms(in[b][p]) for j < out_channels, optionally with SiLU.
+__global__ void rms_kernel(const __half* in, const float* w, __half* out, int batch, int area,
+                           int channels, int out_channels, bool apply_silu) {
+  const size_t i = thread_index();
+  if (i >= static_cast<size_t>(batch) * area) return;
+  const __half* x = in + i * channels;
+  float total = 0.0f;
+  for (int c = 0; c < channels; ++c) {
+    const float v = __half2float(x[c]);
+    total += v * v;
+  }
+  const float scale = 1.0f / sqrtf(total / channels + kRmsEps);
+  __half* o = out + i * out_channels;
+  for (int j = 0; j < out_channels; ++j) {
+    const float v = __half2float(x[j]) * scale * w[j];
+    o[j] = __float2half(apply_silu ? silu(v) : v);
+  }
+}
+
+// in: [batch][n*n][cin] -> cols: [batch*n*n][k*k][cin], zero off-board.
+__global__ void im2col_raw_kernel(const __half* in, __half* cols, int batch, int n, int cin, int k) {
+  const size_t idx = thread_index();
+  const int area = n * n, taps = k * k;
+  if (idx >= static_cast<size_t>(batch) * area * taps * cin) return;
+  const int c = static_cast<int>(idx % cin);
+  const size_t rest = idx / cin;
+  const int tap = static_cast<int>(rest % taps);
+  const size_t row = rest / taps;
+  const int p = static_cast<int>(row % area);
+  const int y = p / n + tap / k - k / 2, x = p % n + tap % k - k / 2;
+  cols[idx] = (x >= 0 && y >= 0 && x < n && y < n) ? in[(row - p + y * n + x) * cin + c]
+                                                   : __float2half(0.0f);
+}
+
+// x[b][p][c] += bias[c]
+__global__ void add_bias_kernel(__half* x, const float* bias, int batch, int area, int channels) {
+  const size_t idx = thread_index();
+  if (idx >= static_cast<size_t>(batch) * area * channels) return;
+  x[idx] = __float2half(__half2float(x[idx]) + bias[idx % channels]);
+}
+
+// out[b][p][j] = silu(gate[b][p][j]) * gate[b][p][hidden + j]
+__global__ void swiglu_kernel(const __half* gate, __half* out, int batch, int area, int hidden) {
+  const size_t idx = thread_index();
+  if (idx >= static_cast<size_t>(batch) * area * hidden) return;
+  const int j = static_cast<int>(idx % hidden);
+  const __half* g = gate + idx / hidden * 2 * hidden;
+  out[idx] = __float2half(silu(__half2float(g[j])) * __half2float(g[hidden + j]));
+}
+
+// out[b] = [mean | mean*s | max] of in[b][.][j], for in laid out [batch][area][count].
+__global__ void pool_raw_kernel(const __half* in, float* out, int batch, int area, int count, float s) {
+  const size_t idx = thread_index();
+  if (idx >= static_cast<size_t>(batch) * count) return;
+  const size_t b = idx / count;
+  const int j = static_cast<int>(idx % count);
+  const __half* src = in + b * area * count + j;
+  float sum = 0.0f, mx = __half2float(src[0]);
+  for (int p = 0; p < area; ++p) {
+    const float v = __half2float(src[static_cast<size_t>(p) * count]);
+    sum += v;
+    mx = v > mx ? v : mx;
+  }
+  const float mean = sum / area;
+  float* o = out + b * 3 * count;
+  o[j] = mean;
+  o[count + j] = mean * s;
+  o[2 * count + j] = mx;
+}
+
+// labels[b][p] = the lowest point of p's chain, or -1 on an empty point.
+__global__ void chain_labels_kernel(const short* raw, short* labels, int batch, int n) {
+  const size_t b = thread_index();
+  if (b >= static_cast<size_t>(batch)) return;
+  const int area = n * n;
+  const short* s = raw + b * kRawPlanes * area;
+  short* l = labels + b * area;
+  for (int p = 0; p < area; ++p) l[p] = s[p] != 0 ? static_cast<short>(p) : static_cast<short>(-1);
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (int p = 0; p < area; ++p) {
+      if (s[p] == 0) continue;
+      short best = l[p];
+      if (p % n > 0 && s[p - 1] == s[p] && l[p - 1] < best) best = l[p - 1];
+      if (p >= n && s[p - n] == s[p] && l[p - n] < best) best = l[p - n];
+      if (best != l[p]) {
+        l[p] = best;
+        changed = true;
+      }
+    }
+    for (int p = area - 1; p >= 0; --p) {
+      if (s[p] == 0) continue;
+      short best = l[p];
+      if (p % n < n - 1 && s[p + 1] == s[p] && l[p + 1] < best) best = l[p + 1];
+      if (p < area - n && s[p + n] == s[p] && l[p + n] < best) best = l[p + n];
+      if (best != l[p]) {
+        l[p] = best;
+        changed = true;
+      }
+    }
+  }
+}
+
+// The distinct chains next to point p, so a chain touching it twice counts once.
+__device__ inline int adjacent_chains(const short* label, int p, int n, short* out) {
+  const int area = n * n;
+  const int neighbors[4] = {p >= n ? p - n : -1, p < area - n ? p + n : -1, p % n > 0 ? p - 1 : -1,
+                            p % n < n - 1 ? p + 1 : -1};
+  int count = 0;
+  for (int d = 0; d < 4; ++d) {
+    if (neighbors[d] < 0 || label[neighbors[d]] < 0) continue;
+    const short chain = label[neighbors[d]];
+    bool seen = false;
+    for (int e = 0; e < count; ++e) seen = seen || out[e] == chain;
+    if (!seen) out[count++] = chain;
+  }
+  return count;
+}
+
+// values[b][p][j] = relu(in[b][p][j] * w[j] / rms(in[b][p])) for j < count.
+__global__ void chain_values_kernel(const __half* in, const float* w, float* values, int batch,
+                                    int area, int channels, int count) {
+  const size_t i = thread_index();
+  if (i >= static_cast<size_t>(batch) * area) return;
+  const __half* x = in + i * channels;
+  float total = 0.0f;
+  for (int c = 0; c < channels; ++c) {
+    const float v = __half2float(x[c]);
+    total += v * v;
+  }
+  const float scale = 1.0f / sqrtf(total / channels + kRmsEps);
+  float* o = values + i * count;
+  for (int j = 0; j < count; ++j) o[j] = relu(__half2float(x[j]) * scale * w[j]);
+}
+
+// summary[b][root][k*count + j], for k = log1p(stone sum), stone mean, stone max,
+// log1p(liberty sum), liberty max. Only entries at chain roots are written.
+__global__ void chain_summary_kernel(const short* raw, const short* labels, const float* values,
+                                     float* summary, int batch, int n, int count) {
+  const size_t idx = thread_index();
+  if (idx >= static_cast<size_t>(batch) * count) return;
+  const size_t b = idx / count;
+  const int j = static_cast<int>(idx % count);
+  const int area = n * n;
+  const short* sizes = raw + b * kRawPlanes * area + 2 * area;
+  const short* l = labels + b * area;
+  const float* v = values + b * area * count + j;
+  float* s = summary + b * area * kChainSummaries * count;
+  const int stride = kChainSummaries * count;
+  for (int r = 0; r < area; ++r) {
+    if (l[r] != r) continue;
+    for (int k = 0; k < kChainSummaries; ++k) s[r * stride + k * count + j] = 0.0f;
+  }
+  for (int p = 0; p < area; ++p) {
+    const float x = v[p * count];
+    if (l[p] >= 0) {
+      float* o = s + l[p] * stride + j;
+      o[0] += x;
+      o[2 * count] = x > o[2 * count] ? x : o[2 * count];
+    } else {
+      short chains[4];
+      const int adjacent = adjacent_chains(l, p, n, chains);
+      for (int e = 0; e < adjacent; ++e) {
+        float* o = s + chains[e] * stride + j;
+        o[3 * count] += x;
+        o[4 * count] = x > o[4 * count] ? x : o[4 * count];
+      }
+    }
+  }
+  for (int r = 0; r < area; ++r) {
+    if (l[r] != r) continue;
+    float* o = s + r * stride + j;
+    o[count] = o[0] / static_cast<float>(sizes[r]);
+    o[0] = log1pf(o[0]);
+    o[3 * count] = log1pf(o[3 * count]);
+  }
+}
+
+// out[b][root][c] = sum_i w[c][i] * summary[b][root][i]
+__global__ void chain_message_kernel(const short* labels, const float* summary, const float* w,
+                                     float* out, int batch, int area, int nin, int channels) {
+  const size_t idx = thread_index();
+  if (idx >= static_cast<size_t>(batch) * area * channels) return;
+  const size_t row = idx / channels;
+  if (labels[row] != static_cast<short>(row % area)) return;
+  const int c = static_cast<int>(idx % channels);
+  const float* x = summary + row * nin;
+  const float* wr = w + static_cast<size_t>(c) * nin;
+  float acc = 0.0f;
+  for (int i = 0; i < nin; ++i) acc += wr[i] * x[i];
+  out[idx] = acc;
+}
+
+// A stone adds its chain's message, and an empty point those of the chains around it.
+__global__ void chain_apply_kernel(__half* x, const short* labels, const float* to_stones,
+                                   const float* to_liberties, int batch, int n, int channels) {
+  const size_t idx = thread_index();
+  const int area = n * n;
+  if (idx >= static_cast<size_t>(batch) * area * channels) return;
+  const int c = static_cast<int>(idx % channels);
+  const size_t row = idx / channels;
+  const int p = static_cast<int>(row % area);
+  const size_t base = row - p;
+  const short* l = labels + base;
+  float delta = 0.0f;
+  if (l[p] >= 0) {
+    delta = to_stones[(base + l[p]) * channels + c];
+  } else {
+    short chains[4];
+    const int adjacent = adjacent_chains(l, p, n, chains);
+    for (int e = 0; e < adjacent; ++e) delta += to_liberties[(base + chains[e]) * channels + c];
+  }
+  x[idx] = __float2half(__half2float(x[idx]) + delta);
+}
+
 template <class T>
 class DeviceArray {
  public:
@@ -285,6 +508,15 @@ struct Block {
   bool has_gpool;
 };
 
+struct GatedBlock {
+  DeviceArray<float> norm1, norm2;
+  Conv conv;
+  DeviceArray<__half> gate, out;  // [2*hidden][channels] and [channels][hidden].
+  bool has_chain, has_gpool;
+  DeviceArray<float> chain_norm, chain_to_stones, chain_to_liberties;  // Empty without a chain layer.
+  DeviceArray<float> pool_norm, pool;  // Empty without global pooling.
+};
+
 }  // namespace
 
 struct CudaNet::Impl {
@@ -316,6 +548,14 @@ struct CudaNet::Impl {
   DeviceArray<float> win_hidden_w, win_hidden_b, win_out_w;
   DeviceArray<float> komi, win_features, win_hidden_out, win;
   std::unique_ptr<PinnedArray<float>> host_komi, host_win;
+
+  // Present only for version 2 weights.
+  bool gated = false, has_chains = false;
+  int hidden = 0, chain_channels = 0;
+  std::vector<GatedBlock> gated_blocks;
+  DeviceArray<float> final_norm, chain_values, chain_summary, chain_to_stones, chain_to_liberties;
+  DeviceArray<short> chain_labels;
+  DeviceArray<__half> gate_out, gated_out;
 
   Impl(const Weights& ws, int n, int max_batch)
       : n(n), area(n * n), max_batch(max_batch),
@@ -353,6 +593,12 @@ struct CudaNet::Impl {
     check(cudaStreamCreate(&stream), "cudaStreamCreate");
     check(cublasCreate(&blas), "cublasCreate");
     check(cublasSetStream(blas, stream), "cublasSetStream");
+
+    if (ws.version == 2) {
+      if (ws.has("win.hidden.w")) throw std::runtime_error("version 2 weights have no win head yet");
+      load_gated(ws);
+      return;
+    }
 
     for (int i = 0; i < ws.blocks; ++i) {
       const std::string name = "block" + std::to_string(i);
@@ -392,6 +638,132 @@ struct CudaNet::Impl {
     if (stream) cudaStreamDestroy(stream);
   }
 
+  void load_gated(const Weights& ws) {
+    gated = true;
+    hidden = ws.hidden;
+    chain_channels = ws.chain_channels;
+    const int summaries = kChainSummaries * chain_channels;
+    final_norm = DeviceArray<float>(ws.get("final.norm.w", {c}).data);
+    for (int i = 0; i < ws.blocks; ++i) {
+      const std::string name = "block" + std::to_string(i);
+      const bool chained = ws.chain[i] != 0, pooled_block = ws.gpool[i] != 0;
+      has_chains = has_chains || chained;
+      gated_blocks.push_back(GatedBlock{
+          DeviceArray<float>(ws.get(name + ".norm1.w", {c}).data),
+          DeviceArray<float>(ws.get(name + ".norm2.w", {c}).data),
+          Conv(ws, name + ".conv", c, c, 3),
+          upload_half(ws.get(name + ".gate.w", {2 * hidden, c}).data),
+          upload_half(ws.get(name + ".out.w", {c, hidden}).data),
+          chained, pooled_block,
+          chained ? DeviceArray<float>(ws.get(name + ".chain.norm.w", {c}).data) : DeviceArray<float>(),
+          chained ? DeviceArray<float>(ws.get(name + ".chain.stones.w", {c, summaries}).data)
+                  : DeviceArray<float>(),
+          chained ? DeviceArray<float>(ws.get(name + ".chain.liberties.w", {c, summaries}).data)
+                  : DeviceArray<float>(),
+          pooled_block ? DeviceArray<float>(ws.get(name + ".pool.norm.w", {c}).data)
+                       : DeviceArray<float>(),
+          pooled_block ? DeviceArray<float>(ws.get(name + ".pool.w", {c, 3 * cg}).data)
+                       : DeviceArray<float>()});
+    }
+    const size_t rows = static_cast<size_t>(max_batch) * area;
+    gate_out = DeviceArray<__half>(rows * 2 * hidden);
+    gated_out = DeviceArray<__half>(rows * hidden);
+    if (has_chains) {
+      chain_labels = DeviceArray<short>(rows);
+      chain_values = DeviceArray<float>(rows * chain_channels);
+      chain_summary = DeviceArray<float>(rows * summaries);
+      chain_to_stones = DeviceArray<float>(rows * c);
+      chain_to_liberties = DeviceArray<float>(rows * c);
+    }
+  }
+
+  // out[rows][cout] += a[rows][cin] * w[cout][cin]^T, or replaces out if not accumulating.
+  void gemm(const __half* w, int cout, int cin, const __half* a, __half* out, int batch,
+            bool accumulate) {
+    const __half one = __float2half(1.0f), zero = __float2half(0.0f);
+    check(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cout, batch * area, cin, &one, w, CUDA_R_16F,
+                       cin, a, CUDA_R_16F, cin, accumulate ? &one : &zero, out, CUDA_R_16F, cout,
+                       CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT),
+          "cublasGemmEx");
+  }
+
+  void rms(const __half* in, const DeviceArray<float>& w, __half* out, int batch, int out_channels,
+           bool apply_silu) {
+    rms_kernel<<<blocks_for(static_cast<size_t>(batch) * area), kThreads, 0, stream>>>(
+        in, w.get(), out, batch, area, c, out_channels, apply_silu);
+  }
+
+  void chain_layer(const GatedBlock& block, int batch) {
+    const size_t rows = static_cast<size_t>(batch) * area;
+    const int summaries = kChainSummaries * chain_channels;
+    chain_values_kernel<<<blocks_for(rows), kThreads, 0, stream>>>(
+        x.get(), block.chain_norm.get(), chain_values.get(), batch, area, c, chain_channels);
+    chain_summary_kernel<<<blocks_for(static_cast<size_t>(batch) * chain_channels), kThreads, 0, stream>>>(
+        raw.get(), chain_labels.get(), chain_values.get(), chain_summary.get(), batch, n,
+        chain_channels);
+    chain_message_kernel<<<blocks_for(rows * c), kThreads, 0, stream>>>(
+        chain_labels.get(), chain_summary.get(), block.chain_to_stones.get(), chain_to_stones.get(),
+        batch, area, summaries, c);
+    chain_message_kernel<<<blocks_for(rows * c), kThreads, 0, stream>>>(
+        chain_labels.get(), chain_summary.get(), block.chain_to_liberties.get(),
+        chain_to_liberties.get(), batch, area, summaries, c);
+    chain_apply_kernel<<<blocks_for(rows * c), kThreads, 0, stream>>>(
+        x.get(), chain_labels.get(), chain_to_stones.get(), chain_to_liberties.get(), batch, n, c);
+  }
+
+  void forward_gated(int batch) {
+    const size_t rows = static_cast<size_t>(batch) * area;
+    check(cudaMemcpyAsync(raw.get(), host_raw.get(), rows * kRawPlanes * sizeof(int16_t),
+                          cudaMemcpyHostToDevice, stream), "input upload");
+    check(cudaMemcpyAsync(global.get(), host_global.get(), batch * kNumGlobal * sizeof(float),
+                          cudaMemcpyHostToDevice, stream), "input upload");
+
+    encode_kernel<<<blocks_for(rows), kThreads, 0, stream>>>(raw.get(), feat.get(), batch, area);
+    linear(global.get(), stem_global, nullptr, per_batch.get(), batch, kNumGlobal, c);
+    conv(stem, feat.get(), x.get(), batch, nullptr, per_batch.get());  // The inputs are not negative.
+    if (has_chains) {
+      chain_labels_kernel<<<blocks_for(batch), kThreads, 0, stream>>>(raw.get(), chain_labels.get(),
+                                                                      batch, n);
+    }
+
+    for (const GatedBlock& block : gated_blocks) {
+      // x += conv(silu(norm1(x)))
+      rms(x.get(), block.norm1, h.get(), batch, c, true);
+      im2col_raw_kernel<<<blocks_for(rows * 9 * c), kThreads, 0, stream>>>(h.get(), cols.get(), batch,
+                                                                           n, c, 3);
+      add_bias_kernel<<<blocks_for(rows * c), kThreads, 0, stream>>>(x.get(), block.conv.b.get(),
+                                                                     batch, area, c);
+      gemm(block.conv.w.get(), c, 9 * c, cols.get(), x.get(), batch, true);
+
+      // x += out(silu(gate) * value), with [gate | value] = linear(norm2(x))
+      rms(x.get(), block.norm2, h.get(), batch, c, false);
+      gemm(block.gate.get(), 2 * hidden, c, h.get(), gate_out.get(), batch, false);
+      swiglu_kernel<<<blocks_for(rows * hidden), kThreads, 0, stream>>>(gate_out.get(), gated_out.get(),
+                                                                        batch, area, hidden);
+      gemm(block.out.get(), c, hidden, gated_out.get(), x.get(), batch, true);
+
+      if (block.has_chain) chain_layer(block, batch);
+      if (block.has_gpool) {
+        rms(x.get(), block.pool_norm, h.get(), batch, cg, false);
+        pool_raw_kernel<<<blocks_for(static_cast<size_t>(batch) * cg), kThreads, 0, stream>>>(
+            h.get(), pooled.get(), batch, area, cg, pool_scale);
+        linear(pooled.get(), block.pool, nullptr, per_batch.get(), batch, 3 * cg, c);
+        add_per_batch_kernel<<<blocks_for(rows * c), kThreads, 0, stream>>>(
+            x.get(), per_batch.get(), batch, area, c);
+      }
+    }
+
+    // head = bias + linear(silu(final_norm(x)))
+    rms(x.get(), final_norm, h.get(), batch, c, true);
+    seed_output_kernel<<<blocks_for(rows * head_channels), kThreads, 0, stream>>>(
+        head_out.get(), head.b.get(), nullptr, nullptr, batch, area, head_channels);
+    gemm(head.w.get(), head_channels, c, h.get(), head_out.get(), batch, true);
+
+    head_outputs(batch);
+    win_ready = false;
+    download_outputs(batch);
+  }
+
   // out = bias + relu(skip) + per_batch + conv(relu(in))
   void conv(const Conv& layer, const __half* in, __half* out, int batch, const __half* skip,
             const float* extra) {
@@ -421,8 +793,40 @@ struct CudaNet::Impl {
         in, w.get(), bias, out, batch, nin, nout);
   }
 
+  // From head_out: the policy, ownership and score.
+  void head_outputs(int batch) {
+    const size_t rows = static_cast<size_t>(batch) * area;
+    pool(head_out.get(), head_channels, cp, cp, batch);
+    linear(pooled.get(), policy_global_w, policy_global_b.get(), policy_global.get(), batch,
+           3 * cp, cp + 1);
+    policy_kernel<<<blocks_for(static_cast<size_t>(batch) * (area + 1)), kThreads, 0, stream>>>(
+        head_out.get(), policy_global.get(), policy_out_w.get(), policy_out_b, policy.get(),
+        batch, area, head_channels, cp);
+    ownership_kernel<<<blocks_for(rows), kThreads, 0, stream>>>(
+        head_out.get(), ownership_out_w.get(), ownership_out_b, ownership.get(), batch, area,
+        head_channels, 2 * cp, co);
+    score_kernel<<<blocks_for(batch), kThreads, 0, stream>>>(ownership.get(), score.get(), batch,
+                                                             area);
+  }
+
+  void download_outputs(int batch) {
+    const size_t rows = static_cast<size_t>(batch) * area;
+    check(cudaMemcpyAsync(host_policy.get(), policy.get(),
+                          static_cast<size_t>(batch) * (area + 1) * sizeof(float),
+                          cudaMemcpyDeviceToHost, stream), "output download");
+    check(cudaMemcpyAsync(host_ownership.get(), ownership.get(), rows * sizeof(float),
+                          cudaMemcpyDeviceToHost, stream), "output download");
+    check(cudaMemcpyAsync(host_score.get(), score.get(), batch * sizeof(float),
+                          cudaMemcpyDeviceToHost, stream), "output download");
+    check(cudaStreamSynchronize(stream), "forward");
+  }
+
   void forward(int batch) {
     if (batch <= 0 || batch > max_batch) throw std::runtime_error("CudaNet: bad batch size");
+    if (gated) {
+      forward_gated(batch);
+      return;
+    }
     const size_t rows = static_cast<size_t>(batch) * area;
     check(cudaMemcpyAsync(raw.get(), host_raw.get(), rows * kRawPlanes * sizeof(int16_t),
                           cudaMemcpyHostToDevice, stream), "input upload");
@@ -449,17 +853,7 @@ struct CudaNet::Impl {
 
     // Head channels: [policy | policy-global | ownership].
     conv(head, cur, head_out.get(), batch, nullptr, nullptr);
-    pool(head_out.get(), head_channels, cp, cp, batch);
-    linear(pooled.get(), policy_global_w, policy_global_b.get(), policy_global.get(), batch,
-           3 * cp, cp + 1);
-    policy_kernel<<<blocks_for(static_cast<size_t>(batch) * (area + 1)), kThreads, 0, stream>>>(
-        head_out.get(), policy_global.get(), policy_out_w.get(), policy_out_b, policy.get(),
-        batch, area, head_channels, cp);
-    ownership_kernel<<<blocks_for(rows), kThreads, 0, stream>>>(
-        head_out.get(), ownership_out_w.get(), ownership_out_b, ownership.get(), batch, area,
-        head_channels, 2 * cp, co);
-    score_kernel<<<blocks_for(batch), kThreads, 0, stream>>>(ownership.get(), score.get(), batch,
-                                                             area);
+    head_outputs(batch);
 
     win_ready = has_win && win_requested;
     win_requested = false;
@@ -479,14 +873,7 @@ struct CudaNet::Impl {
                             cudaMemcpyDeviceToHost, stream), "win download");
     }
 
-    check(cudaMemcpyAsync(host_policy.get(), policy.get(),
-                          static_cast<size_t>(batch) * (area + 1) * sizeof(float),
-                          cudaMemcpyDeviceToHost, stream), "output download");
-    check(cudaMemcpyAsync(host_ownership.get(), ownership.get(), rows * sizeof(float),
-                          cudaMemcpyDeviceToHost, stream), "output download");
-    check(cudaMemcpyAsync(host_score.get(), score.get(), batch * sizeof(float),
-                          cudaMemcpyDeviceToHost, stream), "output download");
-    check(cudaStreamSynchronize(stream), "forward");
+    download_outputs(batch);
   }
 };
 

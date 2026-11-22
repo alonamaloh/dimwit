@@ -4,6 +4,7 @@ All candidates take the same inputs and produce the same policy and ownership
 outputs as gonet.model.Net. Normalization uses no batch statistics, so a network
 behaves identically in training and inference and at any batch size.
 """
+import struct
 from dataclasses import dataclass
 
 import torch
@@ -203,6 +204,59 @@ class ArchNet(nn.Module):
 
     def forward(self, raw, glob):
         return self.outputs(self.trunk(raw, glob))
+
+
+@torch.no_grad()
+def export_gated(model, path):
+    """Writes a SwiGLU network, with or without chain layers, for the C++ engine (version 2)."""
+    cfg = model.cfg
+    if cfg.block != "swiglu" or cfg.eyeish:
+        raise ValueError("the engine supports SwiGLU networks without q_eyeish inputs")
+    tensors = {}
+
+    def conv(name, module):
+        tensors[name + ".w"] = module.weight.permute(0, 2, 3, 1)
+        tensors[name + ".b"] = module.bias
+
+    conv("stem", model.stem)
+    tensors["stem.global.w"] = model.stem_global.weight
+    for i, block in enumerate(model.blocks):
+        name = f"block{i}"
+        tensors[name + ".norm1.w"] = block.norm1.weight
+        tensors[name + ".norm2.w"] = block.norm2.weight
+        conv(name + ".conv", block.conv)
+        tensors[name + ".gate.w"] = block.gate_value.weight.flatten(1)
+        tensors[name + ".out.w"] = block.out.weight.flatten(1)
+        if str(i) in model.chains:
+            chain = model.chains[str(i)]
+            tensors[name + ".chain.norm.w"] = chain.norm.weight
+            tensors[name + ".chain.stones.w"] = chain.to_stones.weight
+            tensors[name + ".chain.liberties.w"] = chain.to_liberties.weight
+        if str(i) in model.pools:
+            tensors[name + ".pool.norm.w"] = model.pools[str(i)].norm.weight
+            tensors[name + ".pool.w"] = model.pools[str(i)].linear.weight
+    tensors["final.norm.w"] = model.final_norm.weight
+    conv("head", model.head)
+    tensors["policy.global.w"] = model.policy_global.weight
+    tensors["policy.global.b"] = model.policy_global.bias
+    tensors["policy.out.w"] = model.policy_out.weight.flatten()
+    tensors["policy.out.b"] = model.policy_out.bias
+    tensors["ownership.out.w"] = model.ownership_out.weight.flatten()
+    tensors["ownership.out.b"] = model.ownership_out.bias
+
+    with open(path, "wb") as f:
+        f.write(b"GONN")
+        f.write(struct.pack("<8I", 2, cfg.channels, cfg.blocks, cfg.gpool_channels, cfg.policy_channels,
+                            cfg.ownership_channels, cfg.hidden, cfg.chain_channels))
+        f.write(struct.pack(f"<{cfg.blocks}I", *(int(i in cfg.gpool_blocks) for i in range(cfg.blocks))))
+        f.write(struct.pack(f"<{cfg.blocks}I", *(int(i in cfg.chain_blocks) for i in range(cfg.blocks))))
+        f.write(struct.pack("<I", len(tensors)))
+        for name, t in tensors.items():
+            t = t.detach().float().cpu().contiguous()
+            encoded = name.encode()
+            f.write(struct.pack("<I", len(encoded)) + encoded)
+            f.write(struct.pack(f"<I{t.dim()}I", t.dim(), *t.shape))
+            f.write(t.numpy().tobytes())
 
 
 VARIANTS = {

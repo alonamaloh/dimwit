@@ -18,6 +18,11 @@ struct Weights {
   std::vector<int> gpool;  // Per block: 1 if it has global pooling.
   std::map<std::string, Tensor> tensors;
 
+  // Version 1 is the batch-norm network. Version 2 is python/gonet/arch.py's SwiGLU network.
+  int version = 1;
+  int hidden = 0, chain_channels = 0;  // Version 2 only.
+  std::vector<int> chain;  // Version 2, per block: 1 if a chain layer follows it.
+
   // Throws std::runtime_error on a missing or malformed file.
   static Weights load(const std::string& path);
   // Throws if the tensor is missing or its shape differs.
