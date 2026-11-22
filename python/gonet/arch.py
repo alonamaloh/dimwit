@@ -10,9 +10,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from gonet.chain import chain_graph, q_eyeish
 from gonet.model import NUM_FEATURES, NUM_GLOBAL, encode, pool
 
 RMS_EPS = 1e-6
+CHAIN_SUMMARIES = 5  # Per channel: stone sum, mean and max; liberty sum and max.
 
 
 @dataclass
@@ -24,6 +26,13 @@ class ArchConfig:
     gpool_channels: int = 32
     policy_channels: int = 32
     ownership_channels: int = 64
+    chain_blocks: tuple = ()  # Blocks followed by a chain layer.
+    chain_channels: int = 32
+    eyeish: bool = False  # Adds the two q_eyeish input planes.
+
+    @property
+    def num_features(self):
+        return NUM_FEATURES + 2 * self.eyeish
 
     @property
     def activation(self):
@@ -42,7 +51,9 @@ class ArchConfig:
         return 9 * c * c + 2 * c * self.hidden + self.hidden * c
 
     def trunk_macs(self):
-        return 9 * NUM_FEATURES * self.channels + self.blocks * self.block_macs()
+        # Chain layers multiply once per chain, so counting one chain per point is an upper bound.
+        chain = len(self.chain_blocks) * 2 * CHAIN_SUMMARIES * self.chain_channels * self.channels
+        return 9 * self.num_features * self.channels + self.blocks * self.block_macs() + chain
 
 
 class RMSNorm(nn.Module):
@@ -106,16 +117,60 @@ class GlobalPool(nn.Module):
         return x + self.linear(pool(self.norm(x)[:, : self.count]))[:, :, None, None]
 
 
+class ChainPool(nn.Module):
+    """Shares information along each chain and with its liberties.
+
+    Each chain summarizes its stones and its liberties. Sums can count, for example the eyes
+    among its liberties, and log1p keeps them in range on any board size. Every stone then
+    receives its chain's message, and every empty point receives those of the chains around
+    it, so chains that share a liberty can exchange information through it.
+    """
+
+    def __init__(self, channels, pool_channels):
+        super().__init__()
+        self.count = pool_channels
+        self.norm = RMSNorm(channels)
+        self.to_stones = nn.Linear(CHAIN_SUMMARIES * pool_channels, channels, bias=False)
+        self.to_liberties = nn.Linear(CHAIN_SUMMARIES * pool_channels, channels, bias=False)
+        nn.init.zeros_(self.to_stones.weight)
+        nn.init.zeros_(self.to_liberties.weight)
+
+    @staticmethod
+    def summaries(values, graph):
+        """values [points,P] -> [chains,5P]. Values must not be negative."""
+        k, p = graph.chain_count, values.shape[1]
+        blank = values.new_zeros(k, p)
+
+        def total_and_max(index, part):
+            return (blank.index_add(0, index, part),
+                    blank.scatter_reduce(0, index[:, None].expand(-1, p), part, "amax"))
+
+        stone_sum, stone_max = total_and_max(graph.stone_chain, values[graph.stones])
+        liberty_sum, liberty_max = total_and_max(graph.edge_chain, values[graph.edge_point])
+        stone_mean = stone_sum / graph.chain_size[:, None].clamp_min(1)
+        return torch.cat([stone_sum.log1p(), stone_mean, stone_max, liberty_sum.log1p(), liberty_max], 1)
+
+    def forward(self, x, graph):
+        b, c, n, _ = x.shape
+        values = F.relu(self.norm(x)[:, : self.count]).permute(0, 2, 3, 1).flatten(0, 2)
+        summary = self.summaries(values, graph)
+        update = x.new_zeros(b * n * n, c)
+        update = update.index_add(0, graph.stones, self.to_stones(summary)[graph.stone_chain])
+        update = update.index_add(0, graph.edge_point, self.to_liberties(summary)[graph.edge_chain])
+        return x + update.reshape(b, n, n, c).permute(0, 3, 1, 2)
+
+
 class ArchNet(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
         c, cp, co = cfg.channels, cfg.policy_channels, cfg.ownership_channels
         block = ConvBlock if cfg.block == "conv2" else GatedBlock
-        self.stem = nn.Conv2d(NUM_FEATURES, c, 3, padding=1)
+        self.stem = nn.Conv2d(cfg.num_features, c, 3, padding=1)
         self.stem_global = nn.Linear(NUM_GLOBAL, c, bias=False)
         self.blocks = nn.ModuleList(block(cfg) for _ in range(cfg.blocks))
         self.pools = nn.ModuleDict({str(i): GlobalPool(cfg) for i in cfg.gpool_blocks})
+        self.chains = nn.ModuleDict({str(i): ChainPool(c, cfg.chain_channels) for i in cfg.chain_blocks})
         self.final_norm = RMSNorm(c)
         self.head = nn.Conv2d(c, 2 * cp + co, 1)
         self.policy_global = nn.Linear(3 * cp, cp + 1)
@@ -123,9 +178,16 @@ class ArchNet(nn.Module):
         self.ownership_out = nn.Conv2d(co, 1, 1)
 
     def trunk(self, raw, glob):
-        x = self.stem(encode(raw)) + self.stem_global(glob)[:, :, None, None]
+        stone = raw[:, 0]
+        features = encode(raw)
+        if self.cfg.eyeish:
+            features = torch.cat([features, q_eyeish(stone).to(features.dtype)], 1)
+        graph = chain_graph(stone) if self.chains else None
+        x = self.stem(features) + self.stem_global(glob)[:, :, None, None]
         for i, block in enumerate(self.blocks):
             x = block(x)
+            if str(i) in self.chains:
+                x = self.chains[str(i)](x, graph)
             if str(i) in self.pools:
                 x = self.pools[str(i)](x)
         return self.cfg.activation(self.final_norm(x))
@@ -145,6 +207,9 @@ class ArchNet(nn.Module):
 
 VARIANTS = {
     "rms_conv2_b6": ArchConfig(block="conv2", blocks=6),
+    "rms_conv2_b6_chain": ArchConfig(block="conv2", blocks=6, chain_blocks=(1, 3, 5)),
+    "rms_conv2_b6_eyeish": ArchConfig(block="conv2", blocks=6, eyeish=True),
+    "rms_conv2_b6_chain_eyeish": ArchConfig(block="conv2", blocks=6, chain_blocks=(1, 3, 5), eyeish=True),
     "swiglu_b8_h144": ArchConfig(block="swiglu", blocks=8, hidden=144),
     "reglu_b8_h144": ArchConfig(block="reglu", blocks=8, hidden=144),
     "swiglu_b6_h288": ArchConfig(block="swiglu", blocks=6, hidden=288),
