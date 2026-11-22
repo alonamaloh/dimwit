@@ -60,13 +60,13 @@ LADDER_FIELDS = [
 ]
 
 
-def visits_for(net_version):
+def visits_for(net_version, full, cheap):
     """(full, cheap) visits. A random network does not deserve deep searches."""
     if net_version == 0:
         return 32, 32
     if net_version < 5:
         return 200, 50
-    return 400, 80
+    return full, cheap
 
 
 def window_size(rows_total, base):
@@ -330,6 +330,8 @@ def main():
     parser.add_argument("--min-rows", type=int, default=100_000)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--batch", type=int, default=64)
+    parser.add_argument("--full-visits", type=int, default=400)
+    parser.add_argument("--cheap-visits", type=int, default=80)
     parser.add_argument("--match-pairs", type=int, default=100)
     parser.add_argument("--match-visits", type=int, default=100)
     parser.add_argument("--seed", type=int, default=1)
@@ -400,7 +402,7 @@ def main():
             break
         started = time.time()
         generation = state["generation"]
-        full, cheap = visits_for(state["net_version"])
+        full, cheap = visits_for(state["net_version"], args.full_visits, args.cheap_visits)
 
         # Self-play with the current best network.
         final = run / "data" / f"gen_{generation:05d}"
