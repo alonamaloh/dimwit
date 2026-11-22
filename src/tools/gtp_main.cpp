@@ -1,8 +1,10 @@
 // GTP engine. Run with no arguments for usage.
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <iostream>
 #include <map>
+#include <stdexcept>
 #include <string>
 
 #include "gtp/gtp.h"
@@ -12,10 +14,18 @@
 namespace {
 
 const char* const kUsage =
-    "usage: gtp --weights FILE [--visits 800] [--size 9] [--komi 7.5] [--seed 1] [--quiet 1]\n"
+    "usage: gtp --weights FILE [--visits N] [--size 9] [--komi 7.5] [--seed 1] [--quiet 1]\n"
     "  [--threads 8] [--inflight 128] [--inflight-scale S] [--batch 64] [--lanes 2]\n"
-    "  [--collisions 32] [--batch-wait-ms 0.3] [--early-stop 1]\n"
-    "  [--move-seconds S]  fixed time per move, overriding the game clock\n";
+    "  [--collisions 32] [--batch-wait-ms 0.3] [--early-stop 1] [--max-tree-gb 8]\n"
+    "  --visits limits root visits. By default there is no limit under a clock, and 800\n"
+    "  visits without one.\n"
+    "  [--move-seconds S]  fixed time per move, overriding the game clock\n"
+    "  [--clock-reserve 3]  seconds of the clock never planned for\n"
+    "  [--moves-to-plan 12]  a 9x9 sudden-death move may use 1/N of the usable clock\n"
+    "  [--unsettled-extension 1]  budget multiplier while a visited move has a higher\n"
+    "  mean than the most-visited one\n"
+    "  [--win-weight 0]  K: maximize (margin + K * win) * C / (K + C). K > 0 needs a win head\n"
+    "  [--ponder 0]  keep searching while the opponent thinks. Needs a clock and no --visits\n";
 
 }  // namespace
 
@@ -51,6 +61,29 @@ int main(int argc, char** argv) {
     take("seed", [&](const std::string& v) { options.seed = std::stoull(v); });
     take("quiet", [&](const std::string& v) { options.verbose = v == "0"; });
     take("move-seconds", [&](const std::string& v) { options.move_seconds = std::stod(v); });
+    take("clock-reserve", [&](const std::string& v) {
+      options.clock_reserve_seconds = std::stod(v);
+      if (!(options.clock_reserve_seconds >= 0 && options.clock_reserve_seconds <= 3600)) {
+        throw std::invalid_argument("--clock-reserve must be in [0, 3600]");
+      }
+    });
+    take("moves-to-plan", [&](const std::string& v) {
+      options.moves_to_plan = std::stod(v);
+      if (!(options.moves_to_plan >= 1)) throw std::invalid_argument("--moves-to-plan must be at least 1");
+    });
+    take("unsettled-extension", [&](const std::string& v) {
+      options.unsettled_extension = std::stod(v);
+      if (!(options.unsettled_extension >= 1 && options.unsettled_extension <= 100)) {
+        throw std::invalid_argument("--unsettled-extension must be in [1, 100]");
+      }
+    });
+    take("win-weight", [&](const std::string& v) {
+      options.win_weight = std::stod(v);
+      if (!(options.win_weight >= 0 && options.win_weight <= 1000)) {
+        throw std::invalid_argument("--win-weight must be in [0, 1000]");
+      }
+    });
+    take("ponder", [&](const std::string& v) { options.ponder = v != "0"; });
     take("threads", [&](const std::string& v) { options.parallel.threads = std::stoi(v); });
     take("inflight", [&](const std::string& v) { options.parallel.inflight = std::stoi(v); });
     take("inflight-scale", [&](const std::string& v) { options.parallel.inflight_scale = std::stod(v); });
@@ -59,6 +92,11 @@ int main(int argc, char** argv) {
     take("batch", [&](const std::string& v) { options.parallel.batch = std::stoi(v); });
     take("lanes", [&](const std::string& v) { options.parallel.lanes = std::stoi(v); });
     take("batch-wait-ms", [&](const std::string& v) { options.parallel.batch_wait_ms = std::stod(v); });
+    take("max-tree-gb", [&](const std::string& v) {
+      const double gb = std::stod(v);
+      if (!(gb > 0 && gb <= 1024)) throw std::invalid_argument("--max-tree-gb must be in (0, 1024]");
+      options.parallel.max_tree_bytes = static_cast<uint64_t>(gb * (uint64_t{1} << 30));
+    });
     if (!args.empty()) {
       std::fprintf(stderr, "unknown option --%s\n%s", args.begin()->first.c_str(), kUsage);
       return 2;

@@ -22,6 +22,9 @@ class CudaNet {
   // Inputs to fill before forward(): see features.h for the layout.
   int16_t* spatial(int i);  // [kRawPlanes][n*n] for batch entry i.
   float* global(int i);     // [kNumGlobal] for batch entry i.
+  // Komi for entry i: positive when the player to move gives it. Needs a win head.
+  // The next forward() computes the head only if this was called for its entries.
+  void set_komi(int i, float komi_for_mover);
 
   // Evaluates entries [0, batch). Throws std::runtime_error on a CUDA failure.
   void forward(int batch);
@@ -29,6 +32,8 @@ class CudaNet {
   const float* policy(int i) const;  // [n*n + 1] logits, pass last.
   const float* ownership(int i) const;  // [n*n] logits; tanh gives the owner, +1 is the mover.
   float score(int i) const;  // Expected score margin for the mover: sum of tanh(ownership).
+  bool has_win() const;
+  float win(int i) const;  // Win prediction for the mover in [-1, 1]. Needs a win head.
 
  private:
   struct Impl;

@@ -5,7 +5,9 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "go/board.h"
@@ -68,9 +70,15 @@ int mover_margin(const int16_t* stones, int n) {
 class FakeEvaluator final : public search::InferenceBackend {
  public:
   std::unique_ptr<search::InferenceLane> create_lane(int n, int batch) override;
+  double win_scale() const override { return scale; }
+  double win_komi() const override { return head_komi; }
+  int win_board_size() const override { return head_size; }
 
   std::atomic<int> calls{0};
   int sleep_ms = 0;
+  double scale = 0;  // Positive pretends the network has a win head.
+  double head_komi = 0;
+  int head_size = 0;
 };
 
 class FakeLane final : public search::InferenceLane {
@@ -288,6 +296,78 @@ void test_komi_does_not_change_play() {
   }
 }
 
+void test_win_weight() {
+  Options options = small(5, 6.5);
+  options.win_weight = 20;
+
+  FakeEvaluator plain;  // No win head.
+  bool refused = false;
+  try {
+    Engine engine(plain, options);
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  CHECK(refused);
+
+  options.win_weight = -1;
+  FakeEvaluator negative;
+  negative.scale = 4;
+  refused = false;
+  try {
+    Engine engine(negative, options);
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  CHECK(refused);
+
+  // The head is valid only at the komi and size it was validated for.
+  options.win_weight = 20;
+  for (const auto& [head_komi, head_size] : {std::pair<double, int>{7.0, 5}, std::pair<double, int>{6.5, 9}}) {
+    FakeEvaluator wrong;
+    wrong.scale = 4;
+    wrong.head_komi = head_komi;
+    wrong.head_size = head_size;
+    refused = false;
+    try {
+      Engine engine(wrong, options);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    CHECK(refused);
+  }
+
+  FakeEvaluator with_head;
+  with_head.scale = 4;
+  with_head.head_komi = 6.5;
+  with_head.head_size = 5;
+  Engine engine(with_head, options);
+  ok(engine, "genmove B");
+  ok(engine, "genmove W");
+  fails(engine, "komi 7", "unacceptable komi");
+  fails(engine, "boardsize 7", "unacceptable size");
+  CHECK(ok(engine, "showboard").find("komi 6.5") != std::string::npos);
+  // Repeating the valid settings keeps the game, as servers do before each game.
+  ok(engine, "komi 6.5");
+  ok(engine, "genmove B");
+  ok(engine, "undo");
+  ok(engine, "genmove B");
+  ok(engine, "boardsize 5");
+  ok(engine, "genmove B");
+  ok(engine, "clear_board");
+  ok(engine, "genmove B");
+
+  // A score engine still accepts any komi and size from a network with a head.
+  Options score = small(5, 6.5);
+  FakeEvaluator unused_head;
+  unused_head.scale = 4;
+  unused_head.head_komi = 6.5;
+  unused_head.head_size = 5;
+  Engine score_engine(unused_head, score);
+  ok(score_engine, "komi 7.5");
+  ok(score_engine, "boardsize 7");
+  ok(score_engine, "genmove B");
+}
+
 void test_time_management() {
   FakeEvaluator net;
   Engine e(net, small(5));
@@ -350,13 +430,225 @@ void test_time_management() {
   options.visits = 100000;
   Engine timed(slow, options);
   ok(timed, "time_settings 300 0 0");
-  ok(timed, "time_left B 28 0");  // 25 usable seconds over about 50 moves: 0.5s.
+  ok(timed, "time_left B 9 0");  // 6 usable seconds, one twelfth of them per move: 0.5s.
   const auto started = std::chrono::steady_clock::now();
   ok(timed, "genmove B");
   const double seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-  std::printf("clock test: planned 0.49s, used %.2fs\n", seconds);
+  std::printf("clock test: planned 0.50s, used %.2fs\n", seconds);
   CHECK(seconds > 0.40 && seconds < 0.70);
+
+  // A larger board divides the clock over proportionally more moves.
+  FakeEvaluator slow_large;
+  slow_large.sleep_ms = 2;
+  Options large_options = small(19);
+  large_options.visits = 100000;
+  Engine large(slow_large, large_options);
+  ok(large, "time_settings 300 0 0");
+  ok(large, "time_left B 30 0");  // 27 usable seconds over 53.5 moves: about 0.5s.
+  const auto large_started = std::chrono::steady_clock::now();
+  ok(large, "genmove B");
+  const double large_seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - large_started).count();
+  std::printf("19x19 clock test: planned 0.50s, used %.2fs\n", large_seconds);
+  CHECK(large_seconds > 0.40 && large_seconds < 0.75);
+
+  // The fraction of the clock is configurable.
+  FakeEvaluator slow_fraction;
+  slow_fraction.sleep_ms = 2;
+  Options fraction_options = small(9);
+  fraction_options.visits = 100000;
+  fraction_options.moves_to_plan = 24;
+  Engine fraction(slow_fraction, fraction_options);
+  ok(fraction, "time_settings 300 0 0");
+  ok(fraction, "time_left B 9 0");  // 6 usable seconds over 24 moves: 0.25s.
+  const auto fraction_started = std::chrono::steady_clock::now();
+  ok(fraction, "genmove B");
+  const double fraction_seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - fraction_started).count();
+  std::printf("1/24 clock test: planned 0.25s, used %.2fs\n", fraction_seconds);
+  CHECK(fraction_seconds > 0.20 && fraction_seconds < 0.45);
+
+  // The reserve is configurable for short clocks, and fractional seconds are honored.
+  FakeEvaluator slow_reserve;
+  slow_reserve.sleep_ms = 2;
+  Options reserve_options = small(9);
+  reserve_options.visits = 100000;
+  reserve_options.clock_reserve_seconds = 0.5;
+  Engine reserve(slow_reserve, reserve_options);
+  ok(reserve, "time_settings 10 0 0");
+  ok(reserve, "time_left B 6.5 0");  // 6 usable seconds, one twelfth of them per move: 0.5s.
+  const auto reserve_started = std::chrono::steady_clock::now();
+  ok(reserve, "genmove B");
+  const double reserve_seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - reserve_started).count();
+  std::printf("short-clock test: planned 0.50s, used %.2fs\n", reserve_seconds);
+  CHECK(reserve_seconds > 0.40 && reserve_seconds < 0.70);
+
+  // An extension never spends more than its multiple of the budget.
+  FakeEvaluator slow_extended;
+  slow_extended.sleep_ms = 2;
+  Options extended_options = small(9);
+  extended_options.visits = 100000;
+  extended_options.unsettled_extension = 3;
+  Engine extended(slow_extended, extended_options);
+  ok(extended, "time_settings 300 0 0");
+  ok(extended, "time_left B 9 0");  // Between 0.5s and 1.5s, depending on the position.
+  const auto extended_started = std::chrono::steady_clock::now();
+  ok(extended, "genmove B");
+  const double extended_seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - extended_started).count();
+  std::printf("extension clock test: limits 0.50s and 1.50s, used %.2fs\n", extended_seconds);
+  CHECK(extended_seconds > 0.40 && extended_seconds < 1.75);
+
+  // With no visit limit, the clock alone ends the search.
+  FakeEvaluator open_net;
+  Options open_options = small(5);
+  open_options.visits = 0;
+  Engine open(open_net, open_options);
+  ok(open, "time_settings 300 0 0");
+  ok(open, "time_left B 9 0");
+  ok(open, "genmove B");
+  CHECK(open_net.calls > 1000);
+
+  // Without a clock, the default visit count applies instead of searching forever.
+  ok(open, "time_settings 0 1 0");
+  ok(open, "clear_board");
+  open_net.calls = 0;
+  ok(open, "genmove B");
+  CHECK(open_net.calls > 400 && open_net.calls <= 800);
+}
+
+void test_pondering() {
+  // True if the network is called again within two seconds.
+  const auto evaluates = [](FakeEvaluator& net) {
+    const int before = net.calls;
+    for (int i = 0; i < 2000 && net.calls == before; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return net.calls != before;
+  };
+  // True if the network stays quiet.
+  const auto idle = [](FakeEvaluator& net) {
+    const int before = net.calls;
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    return net.calls == before;
+  };
+
+  FakeEvaluator net;
+  net.sleep_ms = 1;
+  Options options = small(9);
+  options.visits = 0;
+  options.ponder = true;
+  {
+    Engine e(net, options);
+    CHECK(ok(e, "known_command cgos-gameover") == "true");
+    ok(e, "time_settings 300 0 0");
+    CHECK(idle(net));  // Nothing to ponder before our first move.
+
+    // It searches after a generated move, and the opponent's move ends that.
+    ok(e, "time_left B 5 0");
+    ok(e, "genmove B");
+    CHECK(evaluates(net));
+    ok(e, "play W pass");
+    CHECK(idle(net));
+
+    // So does the end of the game on the server.
+    ok(e, "time_left B 5 0");
+    ok(e, "genmove B");
+    CHECK(evaluates(net));
+    ok(e, "cgos-gameover W+Resign");
+    CHECK(idle(net));
+
+    // Commands that change the position are safe while pondering.
+    ok(e, "clear_board");
+    ok(e, "time_left B 5 0");
+    ok(e, "genmove B");
+    CHECK(evaluates(net));
+    ok(e, "undo");
+    CHECK(idle(net));
+    ok(e, "time_left B 5 0");
+    ok(e, "genmove B");
+    CHECK(evaluates(net));
+    ok(e, "boardsize 7");
+    CHECK(idle(net));
+    ok(e, "boardsize 9");
+
+    // A finished game gives nothing to ponder.
+    ok(e, "play B pass");
+    ok(e, "play W pass");
+    CHECK(ok(e, "genmove B") == "pass");
+    CHECK(idle(net));
+
+    // Neither does a game with no clock.
+    ok(e, "time_settings 0 1 0");
+    ok(e, "clear_board");
+    ok(e, "genmove B");
+    CHECK(idle(net));
+
+    // Quitting ends it.
+    ok(e, "time_settings 300 0 0");
+    ok(e, "clear_board");
+    ok(e, "time_left B 5 0");
+    ok(e, "genmove B");
+    CHECK(evaluates(net));
+    CHECK(e.handle_line("quit") == "= \n\n");
+    CHECK(idle(net));
+  }
+
+  {
+    // So does destroying the engine while it ponders.
+    Engine e(net, options);
+    ok(e, "time_settings 300 0 0");
+    ok(e, "time_left B 5 0");
+    ok(e, "genmove B");
+    CHECK(evaluates(net));
+  }
+  CHECK(idle(net));
+
+  {
+    // A fixed visit count leaves the search no reason to ponder.
+    Options limited = options;
+    limited.visits = 32;
+    Engine e(net, limited);
+    ok(e, "time_settings 300 0 0");
+    ok(e, "genmove B");
+    CHECK(idle(net));
+  }
+
+  // Off by default.
+  Options off = options;
+  off.ponder = false;
+  Engine quiet(net, off);
+  ok(quiet, "time_settings 300 0 0");
+  ok(quiet, "time_left B 5 0");
+  ok(quiet, "genmove B");
+  CHECK(idle(net));
+
+  // A whole game against an engine that answers at once.
+  FakeEvaluator a_net, b_net;
+  Options ponderer = small(5);
+  ponderer.visits = 0;
+  ponderer.ponder = true;
+  ponderer.clock_reserve_seconds = 0.2;
+  Engine a(a_net, ponderer);
+  Engine b(b_net, small(5));
+  ok(a, "time_settings 30 0 0");
+  int passes = 0, ply = 0;
+  for (; ply < 40 && passes < 2; ++ply) {
+    std::string move;
+    if (ply % 2 == 0) {
+      ok(a, "time_left B 2 0");
+      move = ok(a, "genmove B");
+      CHECK(b.handle_line("play B " + move) == "= \n\n");
+    } else {
+      move = ok(b, "genmove W");
+      CHECK(a.handle_line("play W " + move) == "= \n\n");
+    }
+    passes = move == "pass" ? passes + 1 : 0;
+  }
+  std::printf("pondering game: %d plies\n", ply);
+  CHECK(!ok(a, "final_score").empty());
 }
 
 void test_full_games() {
@@ -390,7 +682,9 @@ int main() {
   test_undo_and_turns();
   test_game_end();
   test_komi_does_not_change_play();
+  test_win_weight();
   test_time_management();
+  test_pondering();
   test_full_games();
   std::puts("all GTP tests passed");
   return 0;

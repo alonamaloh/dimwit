@@ -19,9 +19,9 @@ COLUMNS = "ABCDEFGHJKLMNOPQRST"
 
 
 class Engine:
-    def __init__(self, command):
+    def __init__(self, command, stderr=subprocess.DEVNULL):
         self.process = subprocess.Popen(shlex.split(command), stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=stderr,
                                         text=True, bufsize=1)
 
     def ask(self, command, allow_error=False):
@@ -104,7 +104,7 @@ def main():
     parser.add_argument("--pairs", type=int, default=50)
     parser.add_argument("--size", type=int, default=9)
     parser.add_argument("--opening-moves", type=int, default=5)
-    parser.add_argument("--komi", type=float, default=0.0)
+    parser.add_argument("--komi", type=float, required=True)
     parser.add_argument("--score-with-a", action="store_true",
                         help="use only engine A's final_score, for opponents that judge dead stones")
     parser.add_argument("--seed", type=int, default=1)

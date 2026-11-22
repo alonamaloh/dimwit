@@ -1,9 +1,11 @@
 // Tests the concurrent search against the sequential reference with a fake network.
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -263,6 +265,392 @@ void test_time_limit() {
   CHECK(s.choose_move() != kPass || s.root_visits() >= 2);
 }
 
+void test_tree_memory_limit() {
+  FakeBackend backend;
+  ParallelConfig cfg;
+  cfg.threads = 4;
+  cfg.inflight = 16;
+  cfg.batch = 8;
+  cfg.early_stop = false;
+  cfg.max_tree_bytes = uint64_t{4} << 20;
+  ParallelSearch s(Params{}, cfg, 9, backend);
+  s.set_root(Game(9, 0.0));
+
+  // With no other limit, only the memory guard can end this search.
+  s.run(SearchLimits{SearchLimits::kNoVisitLimit});
+  CHECK(s.last_stats().tree_full);
+  CHECK(s.root_visits() > 1000);
+  CHECK(s.tree_bytes() <= cfg.max_tree_bytes);
+  CHECK(s.validate());
+
+  // Reusing the subtree frees room, so the next search can continue.
+  s.advance(s.choose_move());
+  const int kept = s.root_visits();
+  CHECK(s.tree_bytes() < cfg.max_tree_bytes);
+  s.run(SearchLimits{SearchLimits::kNoVisitLimit});
+  CHECK(s.last_stats().tree_full);
+  CHECK(s.root_visits() > kept);
+  CHECK(s.tree_bytes() <= cfg.max_tree_bytes);
+  CHECK(s.validate());
+
+  // A tree that is already full still answers at once with a legal move.
+  const int before = s.root_visits();
+  s.run(SearchLimits{SearchLimits::kNoVisitLimit});
+  CHECK(s.root_visits() == before);
+  CHECK(s.last_stats().tree_full);
+  CHECK(s.root_game().is_legal(s.choose_move()));
+}
+
+void test_tree_memory_is_recycled() {
+  for (int n : {9, 19}) {
+    FakeBackend backend;
+    ParallelConfig cfg;
+    cfg.threads = 4;
+    cfg.inflight = 16;
+    cfg.batch = 8;
+    cfg.early_stop = false;
+    cfg.max_tree_bytes = uint64_t{48} << 20;
+    ParallelSearch s(Params{}, cfg, n, backend);
+    s.set_root(Game(n, 0.0));
+    uint64_t largest_kept = 0;
+    for (int move = 0; move < 5; ++move) {
+      s.run(SearchLimits{SearchLimits::kNoVisitLimit});
+      CHECK(s.last_stats().tree_full);
+      CHECK(s.tree_bytes() <= cfg.max_tree_bytes);
+      s.advance(s.choose_move());
+      largest_kept = std::max(largest_kept, s.tree_bytes());
+      // Chunks are allocated whole: allow one partly used chunk per pool.
+      const uint64_t slack = 2 * (uint64_t{1} << 16) * (40 + 12);
+      CHECK(s.reserved_bytes() <= cfg.max_tree_bytes + largest_kept + slack);
+    }
+    CHECK(s.validate());
+  }
+}
+
+void test_forced_move_uses_no_clock() {
+  FakeBackend backend;
+  ParallelConfig cfg;
+  cfg.threads = 4;
+  cfg.inflight = 16;
+  cfg.batch = 8;
+  ParallelSearch s(Params{}, cfg, 3, backend);
+  // White owns the board except two eyes, so Black's only legal move is to pass.
+  Game g(3, 0.0);
+  for (auto [x, y] : {std::pair{1, 0}, {2, 0}, {0, 1}, {1, 1}, {2, 1}, {0, 2}, {1, 2}}) {
+    CHECK(g.play(kPass));
+    CHECK(g.play(make_point(x, y)));
+  }
+  CHECK(g.to_move() == go::kBlack && !g.is_legal(make_point(0, 0)) && !g.is_legal(make_point(2, 2)));
+  s.set_root(g);
+  const auto started = std::chrono::steady_clock::now();
+  s.run(SearchLimits{SearchLimits::kNoVisitLimit, 5.0});
+  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  std::printf("forced move: %.3fs of a 5s budget\n", seconds);
+  CHECK(seconds < 1.0);
+  CHECK(s.last_stats().early_stopped);
+  CHECK(s.choose_move() == kPass);
+  CHECK(s.validate());
+}
+
+void test_unsettled_extension() {
+  // Every position strongly prefers point A, then B. Owning the valued point is worth a
+  // little, so the most-visited move A has the best mean only when A is the valued point.
+  class TwoPointLane final : public InferenceLane {
+   public:
+    TwoPointLane(int n, int batch, int a, int b, int valued)
+        : n_(n), a_(a), b_(b), valued_(valued),
+          raw_(static_cast<size_t>(batch) * nn::kRawPlanes * n * n),
+          global_(static_cast<size_t>(batch) * nn::kNumGlobal),
+          policy_(static_cast<size_t>(batch) * (n * n + 1)), score_(batch) {}
+    int16_t* spatial(int i) override { return raw_.data() + i * nn::kRawPlanes * n_ * n_; }
+    float* global(int i) override { return global_.data() + i * nn::kNumGlobal; }
+    void forward(int batch) override {
+      std::this_thread::sleep_for(std::chrono::microseconds(500));
+      for (int i = 0; i < batch; ++i) {
+        float* out = policy_.data() + i * (n_ * n_ + 1);
+        std::fill(out, out + n_ * n_ + 1, -10.0f);
+        out[a_] = 6.0f;
+        out[b_] = 3.0f;
+        const int stone = spatial(i)[valued_];
+        score_[i] = stone == 1 ? 0.001f : stone == 2 ? -0.001f : 0.0f;
+      }
+    }
+    const float* policy(int i) const override { return policy_.data() + i * (n_ * n_ + 1); }
+    float score(int i) const override { return score_[i]; }
+
+   private:
+    int n_, a_, b_, valued_;
+    std::vector<int16_t> raw_;
+    std::vector<float> global_, policy_, score_;
+  };
+  class TwoPointBackend final : public InferenceBackend {
+   public:
+    TwoPointBackend(int a, int b, int valued) : a_(a), b_(b), valued_(valued) {}
+    std::unique_ptr<InferenceLane> create_lane(int n, int batch) override {
+      return std::make_unique<TwoPointLane>(n, batch, a_, b_, valued_);
+    }
+
+   private:
+    int a_, b_, valued_;
+  };
+
+  const Point a = make_point(4, 4), b = make_point(2, 2);
+  const int ia = point_index(a, 9), ib = point_index(b, 9);
+  struct Outcome {
+    double seconds;
+    bool extended, early_stopped;
+    Point move;
+  };
+  const auto search = [&](int valued, bool early_stop, double base, double extended) {
+    TwoPointBackend backend(ia, ib, valued);
+    ParallelConfig cfg;
+    cfg.threads = 4;
+    cfg.inflight = 16;
+    cfg.batch = 8;
+    cfg.random_symmetry = false;
+    cfg.early_stop = early_stop;
+    ParallelSearch s(Params{}, cfg, 9, backend);
+    s.set_root(Game(9, 0.0));
+    const auto started = std::chrono::steady_clock::now();
+    s.run(SearchLimits{SearchLimits::kNoVisitLimit, base, extended});
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    CHECK(s.validate());
+    return Outcome{seconds, s.last_stats().extended, s.last_stats().early_stopped, s.choose_move()};
+  };
+
+  // While a less-visited move has the better mean, the search uses the longer limit.
+  const Outcome unsettled = search(ib, false, 0.10, 0.30);
+  std::printf("unsettled: limits 0.10s and 0.30s, used %.3fs\n", unsettled.seconds);
+  CHECK(unsettled.move == a && unsettled.extended);
+  CHECK(unsettled.seconds >= 0.30 && unsettled.seconds < 0.30 + TIME_SLACK);
+
+  // When the most-visited move also has the best mean, it stops at the normal limit.
+  const Outcome settled = search(ia, false, 0.10, 0.30);
+  std::printf("settled: limits 0.10s and 0.30s, used %.3fs\n", settled.seconds);
+  CHECK(settled.move == a && !settled.extended);
+  CHECK(settled.seconds >= 0.10 && settled.seconds < 0.10 + TIME_SLACK);
+
+  // Without a longer limit, an unsettled search still stops on time.
+  const Outcome off = search(ib, false, 0.10, 0.0);
+  CHECK(!off.extended && off.seconds < 0.10 + TIME_SLACK);
+
+  // Early stopping counts the visits available under the longer limit: the leader is
+  // far enough ahead to stop before that limit, but not before the normal one.
+  const Outcome stopped = search(ib, true, 0.20, 0.60);
+  std::printf("unsettled with early stop: limits 0.20s and 0.60s, used %.3fs\n", stopped.seconds);
+  CHECK(stopped.move == a && stopped.extended && stopped.early_stopped);
+  CHECK(stopped.seconds > 0.20 && stopped.seconds < 0.60);
+}
+
+void test_waking_gpu_does_not_end_the_search() {
+  // A GPU that has been idle runs its first batches slowly. The policy puts nearly all
+  // visits on one move, so the lead is about the size of the tree, as after tree reuse.
+  struct Delays {
+    std::atomic<int> slow_batches{0}, slow_us{0}, fast_us{0};
+  };
+  class WakingLane final : public InferenceLane {
+   public:
+    WakingLane(Delays& delays, int n, int batch, int a, int b)
+        : delays_(delays), n_(n), a_(a), b_(b),
+          raw_(static_cast<size_t>(batch) * nn::kRawPlanes * n * n),
+          global_(static_cast<size_t>(batch) * nn::kNumGlobal),
+          policy_(static_cast<size_t>(batch) * (n * n + 1)), score_(batch, 0.0f) {}
+    int16_t* spatial(int i) override { return raw_.data() + i * nn::kRawPlanes * n_ * n_; }
+    float* global(int i) override { return global_.data() + i * nn::kNumGlobal; }
+    void forward(int batch) override {
+      int left = delays_.slow_batches.load();
+      while (left > 0 && !delays_.slow_batches.compare_exchange_weak(left, left - 1)) {}
+      const int us = left > 0 ? delays_.slow_us.load() : delays_.fast_us.load();
+      if (us > 0) std::this_thread::sleep_for(std::chrono::microseconds(us));
+      for (int i = 0; i < batch; ++i) {
+        float* out = policy_.data() + i * (n_ * n_ + 1);
+        std::fill(out, out + n_ * n_ + 1, -10.0f);
+        out[a_] = 8.0f;
+        out[b_] = 3.0f;
+      }
+    }
+    const float* policy(int i) const override { return policy_.data() + i * (n_ * n_ + 1); }
+    float score(int i) const override { return score_[i]; }
+
+   private:
+    Delays& delays_;
+    int n_, a_, b_;
+    std::vector<int16_t> raw_;
+    std::vector<float> global_, policy_, score_;
+  };
+  class WakingBackend final : public InferenceBackend {
+   public:
+    WakingBackend(Delays& delays, int a, int b) : delays_(delays), a_(a), b_(b) {}
+    std::unique_ptr<InferenceLane> create_lane(int n, int batch) override {
+      return std::make_unique<WakingLane>(delays_, n, batch, a_, b_);
+    }
+
+   private:
+    Delays& delays_;
+    int a_, b_;
+  };
+
+  const int ia = point_index(make_point(4, 4), 9), ib = point_index(make_point(2, 2), 9);
+  ParallelConfig cfg;
+  cfg.threads = 4;
+  cfg.inflight = 16;
+  cfg.batch = 8;
+  cfg.random_symmetry = false;
+
+  {
+    // The speed of the previous search shows the leader can still be caught.
+    Delays delays;
+    delays.slow_us = 3000;
+    delays.fast_us = 300;
+    WakingBackend backend(delays, ia, ib);
+    ParallelSearch s(Params{}, cfg, 9, backend);
+    s.set_root(Game(9, 0.0));
+    s.run(SearchLimits{SearchLimits::kNoVisitLimit, 0.60});
+    CHECK(s.last_stats().seconds >= 0.20);
+    const int tree = s.root_visits();
+    const double speed = tree / s.last_stats().seconds;
+
+    delays.slow_batches = 40;
+    s.run(SearchLimits{SearchLimits::kNoVisitLimit, 3.0 * tree / speed});
+    const int added = s.root_visits() - tree;
+    std::printf("waking GPU: tree of %d visits, added %d in %.3fs\n", tree, added, s.last_stats().seconds);
+    CHECK(added > tree / 4);
+    CHECK(s.validate());
+
+    // A search that ends just after the wake-up period, still slow, must not teach the
+    // next search that the GPU is slow. A new root keeps its lead small until then.
+    const int before_short = s.root_visits();
+    delays.slow_batches = 1 << 30;
+    s.set_root(Game(9, 0.0));
+    s.run(SearchLimits{SearchLimits::kNoVisitLimit, 0.16});
+    const double short_seconds = s.last_stats().seconds;
+    std::printf("short slow search: ended after %.3fs\n", short_seconds);
+    CHECK(short_seconds >= 0.10);
+    CHECK(s.validate());
+    // On a machine so loaded that the search ran past 0.2s, it measured a real slow speed.
+    if (short_seconds < 0.20) {
+      delays.slow_batches = 0;
+      s.run(SearchLimits{2 * before_short});  // Regrows the tree with no clock, which measures no speed.
+      delays.slow_batches = 40;
+      const int grown = s.root_visits();
+      s.run(SearchLimits{SearchLimits::kNoVisitLimit, 3.0 * grown / speed});
+      const int regrown = s.root_visits() - grown;
+      std::printf("after the short search: tree of %d visits, added %d\n", grown, regrown);
+      CHECK(regrown > grown / 4);
+      CHECK(s.validate());
+    }
+
+    // When the leader really is out of reach, the search stops at its first check.
+    delays.slow_batches = 0;
+    const int before = s.root_visits();
+    s.run(SearchLimits{SearchLimits::kNoVisitLimit, 0.5 * before / speed});
+    std::printf("out of reach: added %d visits to %d\n", s.root_visits() - before, before);
+    CHECK(s.last_stats().early_stopped);
+    CHECK(s.root_visits() - before < 256);
+    CHECK(s.validate());
+  }
+
+  {
+    // With no earlier search to go by, the first slow batches are not trusted.
+    Delays delays;
+    delays.slow_us = 6000;
+    delays.slow_batches = 1 << 30;
+    WakingBackend backend(delays, ia, ib);
+    ParallelSearch s(Params{}, cfg, 9, backend);
+    s.set_root(Game(9, 0.0));
+    delays.slow_batches = 0;  // Grows the tree with no clock, which measures no speed.
+    s.run(SearchLimits{400});
+    delays.slow_batches = 1 << 30;
+    s.run(SearchLimits{SearchLimits::kNoVisitLimit, 0.12});
+    std::printf("no known speed: stopped after %.3fs of a 0.12s budget\n", s.last_stats().seconds);
+    CHECK(s.last_stats().seconds >= 0.10);
+    CHECK(s.last_stats().seconds < 0.12 + TIME_SLACK);
+    CHECK(s.validate());
+  }
+}
+
+void test_ponder_search() {
+  ParallelConfig cfg;
+  cfg.threads = 4;
+  cfg.inflight = 16;
+  cfg.batch = 8;
+
+  {
+    // It ends promptly when asked, and the real search continues from its tree.
+    FakeBackend backend;
+    backend.fixed_delay_us = 200;
+    ParallelSearch s(Params{}, cfg, 9, backend);
+    s.set_root(Game(9, 0.0));
+    s.run(SearchLimits{500});
+    const int before = s.root_visits();
+    std::atomic<bool> stop{false};
+    SearchLimits limits{SearchLimits::kNoVisitLimit, 30.0};
+    limits.ponder_stop = &stop;
+    std::thread ponder([&] { s.run(limits); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto asked = std::chrono::steady_clock::now();
+    stop = true;
+    ponder.join();
+    const double latency = std::chrono::duration<double>(std::chrono::steady_clock::now() - asked).count();
+    std::printf("ponder: %d visits became %d, stopped in %.1f ms\n", before, s.root_visits(), 1000 * latency);
+    CHECK(latency < TIME_SLACK);
+    CHECK(s.root_visits() > before + 100);
+    CHECK(!s.last_stats().early_stopped);
+    CHECK(s.validate());
+
+    // Asked to stop before it starts, it does nothing.
+    const int kept = s.root_visits();
+    s.run(limits);
+    CHECK(s.root_visits() == kept);
+    CHECK(s.validate());
+
+    s.advance(s.choose_move());
+    s.run(SearchLimits{s.root_visits() + 100});
+    CHECK(s.validate());
+  }
+
+  {
+    // A forced move ends a real search at once, but not a background one.
+    FakeBackend backend;
+    ParallelSearch s(Params{}, cfg, 3, backend);
+    Game g(3, 0.0);
+    for (auto [x, y] : {std::pair{1, 0}, {2, 0}, {0, 1}, {1, 1}, {2, 1}, {0, 2}, {1, 2}}) {
+      CHECK(g.play(kPass));
+      CHECK(g.play(make_point(x, y)));
+    }
+    s.set_root(g);
+    std::atomic<bool> stop{false};
+    SearchLimits limits{SearchLimits::kNoVisitLimit, 0.10};
+    limits.ponder_stop = &stop;
+    s.run(limits);
+    CHECK(s.last_stats().seconds >= 0.10);
+    CHECK(!s.last_stats().early_stopped);
+    CHECK(s.validate());
+  }
+
+  {
+    // It leaves half the tree memory for the real search.
+    FakeBackend backend;
+    ParallelConfig small_tree = cfg;
+    small_tree.early_stop = false;
+    small_tree.max_tree_bytes = uint64_t{8} << 20;
+    ParallelSearch s(Params{}, small_tree, 9, backend);
+    s.set_root(Game(9, 0.0));
+    std::atomic<bool> stop{false};
+    SearchLimits limits{SearchLimits::kNoVisitLimit, 30.0};
+    limits.ponder_stop = &stop;
+    s.run(limits);
+    CHECK(s.last_stats().tree_full);
+    CHECK(s.tree_bytes() <= small_tree.max_tree_bytes / 2);
+    const int pondered = s.root_visits();
+    s.run(SearchLimits{SearchLimits::kNoVisitLimit});
+    CHECK(s.last_stats().tree_full);
+    CHECK(s.root_visits() > pondered);
+    CHECK(s.tree_bytes() <= small_tree.max_tree_bytes);
+    CHECK(s.validate());
+  }
+}
+
 void test_no_new_work_when_target_met() {
   FakeBackend backend;
   ParallelSearch s(Params{}, sequential_config(), 5, backend);
@@ -514,11 +902,185 @@ void test_symmetry_mapping() {
 
 }  // namespace
 
+// Every position gets the same margin, and a win prediction that shows which komi arrived.
+class WinLane final : public InferenceLane {
+ public:
+  WinLane(int n, int batch, float margin, float win_value)
+      : n_(n), margin_(margin), win_value_(win_value),
+        raw_(static_cast<size_t>(batch) * nn::kRawPlanes * n * n),
+        global_(batch), komi_(batch, 0.0f),
+        policy_(static_cast<size_t>(batch) * (n * n + 1), 0.0f) {
+    for (int i = 0; i < batch; ++i) policy_[(i + 1) * (n * n + 1) - 1] = 20.0f;  // Prefer to pass.
+  }
+  int16_t* spatial(int i) override { return raw_.data() + i * nn::kRawPlanes * n_ * n_; }
+  float* global(int i) override { return global_.data() + i; }
+  void forward(int) override {}
+  const float* policy(int i) const override { return policy_.data() + i * (n_ * n_ + 1); }
+  float score(int) const override { return margin_; }
+  void set_komi(int i, float komi_for_mover) override { komi_[i] = komi_for_mover; }
+  float win(int i) const override { return komi_[i] > 0 ? win_value_ : -win_value_; }
+
+ private:
+  int n_;
+  float margin_, win_value_;
+  std::vector<int16_t> raw_;
+  std::vector<float> global_, komi_, policy_;
+};
+
+class WinBackend final : public InferenceBackend {
+ public:
+  WinBackend(float margin, float win_value) : margin_(margin), win_value_(win_value) {}
+  std::unique_ptr<InferenceLane> create_lane(int n, int batch) override {
+    return std::make_unique<WinLane>(n, batch, margin_, win_value_);
+  }
+  double win_scale() const override { return 10; }
+
+ private:
+  float margin_, win_value_;
+};
+
+ParallelConfig single_descent() {
+  ParallelConfig cfg;
+  cfg.threads = 1;
+  cfg.inflight = 1;
+  cfg.batch = 1;
+  cfg.lanes = 1;
+  cfg.collision_limit = 0;
+  cfg.early_stop = false;
+  cfg.random_symmetry = false;
+  return cfg;
+}
+
+bool near(double a, double b) { return std::fabs(a - b) < 1e-5; }
+
+void test_win_utility() {
+  // Network values. With K=20 and C=10 the factor C/(K+C) is 1/3.
+  // Black to move with komi 6.5 gets win +0.5, and the White reply gets -0.5.
+  {
+    WinBackend backend(3, 0.5);
+    ParallelSearch s(Params{}, single_descent(), 5, backend);
+    s.set_root(Game(5, 0.0));
+    s.run(SearchLimits{2});
+    CHECK(near(s.root_value(), 0));  // No utility set: pure margin, 3 and -3.
+
+    s.set_utility({0, 10, 6.5});
+    CHECK(s.root_visits() == 0);  // Old values no longer apply.
+    s.run(SearchLimits{2});
+    CHECK(near(s.root_value(), 0));  // K=0 ignores the win prediction.
+    CHECK(s.validate());
+
+    s.set_utility({20, 10, 6.5});
+    s.run(SearchLimits{2});
+    // Root (3 + 20 * 0.5) / 3 = 13/3. Reply (3 - 20 * 0.5) / 3 = -7/3, so +7/3 for Black.
+    CHECK(near(s.root_value(), (13.0 / 3 + 7.0 / 3) / 2));
+    CHECK(s.validate());
+  }
+
+  // Exact results. Black owns all 9 points of a 3x3 board, and passing ends the game.
+  // The finished position has White to move, so its value is from White's side.
+  struct Case {
+    double komi, white_value;
+  };
+  const double third = 1.0 / 3;
+  for (const Case& c : {Case{6.5, (-9.0 - 20) * third},   // Black wins.
+                        Case{9.5, (-9.0 + 20) * third},   // White wins on komi.
+                        Case{9.0, -9.0 * third}}) {       // Draw: no win term.
+    WinBackend backend(0, 0);
+    ParallelSearch s(Params{}, single_descent(), 3, backend);
+    Game game(3, 0.0);
+    CHECK(game.play(make_point(1, 1)));
+    CHECK(game.play(kPass));
+    s.set_utility({20, 10, c.komi});
+    s.set_root(game);
+    s.run(SearchLimits{2});
+    CHECK(s.choose_move() == kPass);
+    CHECK(near(s.root_value(), -c.white_value / 2));  // The root's own evaluation is 0.
+    CHECK(s.validate());
+  }
+
+  // The tree survives a move under a win utility.
+  {
+    FakeBackend backend;
+    ParallelConfig cfg;
+    cfg.threads = 4;
+    cfg.inflight = 16;
+    cfg.batch = 4;
+    cfg.early_stop = false;
+    ParallelSearch s(Params{}, cfg, 5, backend);
+    s.set_utility({20, 10, 2.5});
+    s.set_root(Game(5, 0.0));
+    s.run(SearchLimits{400});
+    CHECK(s.validate());
+    const Point move = s.choose_move();
+    s.advance(move);
+    CHECK(s.root_visits() > 0);
+    CHECK(s.validate());
+    s.run(SearchLimits{800});
+    CHECK(s.validate());
+  }
+
+  // A win weight of zero plays exactly as a search with no utility set.
+  {
+    FakeBackend a, b;
+    ParallelSearch plain(Params{}, single_descent(), 5, a), zero(Params{}, single_descent(), 5, b);
+    zero.set_utility({0, 10, 6.5});
+    plain.set_root(Game(5, 0.0));
+    zero.set_root(Game(5, 0.0));
+    plain.run(SearchLimits{500});
+    zero.run(SearchLimits{500});
+    std::vector<uint32_t> ca(26), cb(26);
+    plain.root_visit_counts(ca.data());
+    zero.root_visit_counts(cb.data());
+    CHECK(ca == cb);
+    CHECK(plain.root_value() == zero.root_value());
+  }
+
+  // Invalid settings are refused.
+  {
+    FakeBackend backend;
+    ParallelSearch s(Params{}, single_descent(), 5, backend);
+    for (const search::Utility& bad :
+         {search::Utility{-1, 10, 0}, search::Utility{20, 0, 0},
+          search::Utility{20, 10, std::numeric_limits<double>::infinity()},
+          search::Utility{std::numeric_limits<double>::quiet_NaN(), 10, 0}}) {
+      bool caught = false;
+      try {
+        s.set_utility(bad);
+      } catch (const std::invalid_argument&) {
+        caught = true;
+      }
+      CHECK(caught);
+    }
+  }
+
+  // An impossible win prediction is an error, not a value.
+  {
+    WinBackend backend(0, std::numeric_limits<float>::quiet_NaN());
+    ParallelSearch s(Params{}, single_descent(), 5, backend);
+    s.set_utility({20, 10, 6.5});
+    s.set_root(Game(5, 0.0));
+    bool caught = false;
+    try {
+      s.run(SearchLimits{2});
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    CHECK(caught);
+  }
+}
+
 int main() {
+  test_win_utility();
   test_matches_sequential_reference();
   test_concurrency_invariants();
   test_batches_form();
   test_time_limit();
+  test_tree_memory_limit();
+  test_tree_memory_is_recycled();
+  test_forced_move_uses_no_clock();
+  test_unsettled_extension();
+  test_waking_gpu_does_not_end_the_search();
+  test_ponder_search();
   test_no_new_work_when_target_met();
   test_failure_is_reported_and_recoverable();
   test_early_stop_keeps_the_move();

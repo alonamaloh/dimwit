@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -20,6 +21,7 @@ namespace nn {
 namespace {
 
 constexpr int kFeatures = 21;
+constexpr int kWinExtras = 4;
 constexpr int kThreads = 256;
 
 void check(cudaError_t e, const char* what) {
@@ -179,6 +181,52 @@ __global__ void score_kernel(const float* ownership, float* score, int batch, in
   score[b] = sum;
 }
 
+// features[b] = [mean of relu(z) / 6 | max of relu(z) / 6 | extras]
+__global__ void win_pool_kernel(const __half* z, float* features, int batch, int area, int channels,
+                                int inputs) {
+  const size_t idx = thread_index();
+  if (idx >= static_cast<size_t>(batch) * channels) return;
+  const size_t b = idx / channels;
+  const int c = static_cast<int>(idx % channels);
+  const __half* src = z + b * area * channels + c;
+  float sum = 0.0f, mx = 0.0f;
+  for (int p = 0; p < area; ++p) {
+    const float v = relu(__half2float(src[static_cast<size_t>(p) * channels]));
+    sum += v;
+    mx = v > mx ? v : mx;
+  }
+  float* f = features + b * inputs;
+  f[c] = sum / area / 6.0f;
+  f[channels + c] = mx / 6.0f;
+}
+
+// The last four features: (score - komi) / area, komi / area, occupied fraction, size term.
+__global__ void win_extra_kernel(const short* raw, const float* score, const float* komi,
+                                 float* features, int batch, int area, int channels, int inputs,
+                                 float size_term) {
+  const size_t b = thread_index();
+  if (b >= static_cast<size_t>(batch)) return;
+  const short* stones = raw + b * 4 * area;
+  int occupied = 0;
+  for (int p = 0; p < area; ++p) occupied += stones[p] != 0;
+  float* f = features + b * inputs + 2 * channels;
+  f[0] = (score[b] - komi[b]) / area;
+  f[1] = komi[b] / area;
+  f[2] = static_cast<float>(occupied) / area;
+  f[3] = size_term;
+}
+
+// win[b] = tanh(logit / 2), with logit = bias + sum_j w[j] * relu(hidden[b][j])
+__global__ void win_out_kernel(const float* hidden, const float* w, float bias, float* win,
+                               int batch, int count) {
+  const size_t b = thread_index();
+  if (b >= static_cast<size_t>(batch)) return;
+  const float* h = hidden + b * count;
+  float logit = bias;
+  for (int j = 0; j < count; ++j) logit += w[j] * relu(h[j]);
+  win[b] = tanhf(0.5f * logit);
+}
+
 template <class T>
 class DeviceArray {
  public:
@@ -259,6 +307,16 @@ struct CudaNet::Impl {
   DeviceArray<float> global, per_batch, pooled, policy_global, policy, ownership, score;
   DeviceArray<__half> feat, x, y, h, head_out, cols;
 
+  // Present only when the weights include a win head.
+  bool has_win = false;
+  bool win_requested = false;  // Komi was set since the last forward, so compute the head.
+  bool win_ready = false;      // The last forward computed the head.
+  int win_inputs = 0, win_hidden = 0;
+  float win_out_b = 0;
+  DeviceArray<float> win_hidden_w, win_hidden_b, win_out_w;
+  DeviceArray<float> komi, win_features, win_hidden_out, win;
+  std::unique_ptr<PinnedArray<float>> host_komi, host_win;
+
   Impl(const Weights& ws, int n, int max_batch)
       : n(n), area(n * n), max_batch(max_batch),
         c(ws.channels), cg(ws.gpool_channels), cp(ws.policy_channels),
@@ -304,6 +362,28 @@ struct CudaNet::Impl {
           pooled_block ? DeviceArray<float>(ws.get(name + ".gpool.w", {c, 3 * cg}).data)
                        : DeviceArray<float>(),
           pooled_block});
+    }
+
+    if (ws.has("win.hidden.w")) {
+      win_inputs = 2 * c + kWinExtras;
+      const std::vector<int>& shape = ws.tensors.at("win.hidden.w").shape;
+      if (shape.size() != 2 || shape[0] < 1 || shape[1] != win_inputs) {
+        throw std::runtime_error("unexpected shape for tensor win.hidden.w");
+      }
+      win_hidden = shape[0];
+      win_hidden_w = DeviceArray<float>(ws.get("win.hidden.w", {win_hidden, win_inputs}).data);
+      win_hidden_b = DeviceArray<float>(ws.get("win.hidden.b", {win_hidden}).data);
+      win_out_w = DeviceArray<float>(ws.get("win.out.w", {1, win_hidden}).data);
+      win_out_b = ws.get("win.out.b", {1}).data[0];
+      const size_t batch_size = static_cast<size_t>(max_batch);
+      komi = DeviceArray<float>(batch_size);
+      win_features = DeviceArray<float>(batch_size * win_inputs);
+      win_hidden_out = DeviceArray<float>(batch_size * win_hidden);
+      win = DeviceArray<float>(batch_size);
+      host_komi = std::make_unique<PinnedArray<float>>(batch_size);
+      host_win = std::make_unique<PinnedArray<float>>(batch_size);
+      std::fill_n(host_komi->get(), batch_size, 0.0f);
+      has_win = true;
     }
   }
 
@@ -381,6 +461,24 @@ struct CudaNet::Impl {
     score_kernel<<<blocks_for(batch), kThreads, 0, stream>>>(ownership.get(), score.get(), batch,
                                                              area);
 
+    win_ready = has_win && win_requested;
+    win_requested = false;
+    if (win_ready) {
+      check(cudaMemcpyAsync(komi.get(), host_komi->get(), batch * sizeof(float),
+                            cudaMemcpyHostToDevice, stream), "komi upload");
+      win_pool_kernel<<<blocks_for(static_cast<size_t>(batch) * c), kThreads, 0, stream>>>(
+          cur, win_features.get(), batch, area, c, win_inputs);
+      win_extra_kernel<<<blocks_for(batch), kThreads, 0, stream>>>(
+          raw.get(), score.get(), komi.get(), win_features.get(), batch, area, c, win_inputs,
+          pool_scale);
+      linear(win_features.get(), win_hidden_w, win_hidden_b.get(), win_hidden_out.get(), batch,
+             win_inputs, win_hidden);
+      win_out_kernel<<<blocks_for(batch), kThreads, 0, stream>>>(
+          win_hidden_out.get(), win_out_w.get(), win_out_b, win.get(), batch, win_hidden);
+      check(cudaMemcpyAsync(host_win->get(), win.get(), batch * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream), "win download");
+    }
+
     check(cudaMemcpyAsync(host_policy.get(), policy.get(),
                           static_cast<size_t>(batch) * (area + 1) * sizeof(float),
                           cudaMemcpyDeviceToHost, stream), "output download");
@@ -410,5 +508,15 @@ const float* CudaNet::ownership(int i) const {
   return impl_->host_ownership.get() + static_cast<size_t>(i) * impl_->area;
 }
 float CudaNet::score(int i) const { return impl_->host_score.get()[i]; }
+bool CudaNet::has_win() const { return impl_->has_win; }
+void CudaNet::set_komi(int i, float komi_for_mover) {
+  if (!impl_->has_win) throw std::logic_error("CudaNet: these weights have no win head");
+  impl_->host_komi->get()[i] = komi_for_mover;
+  impl_->win_requested = true;
+}
+float CudaNet::win(int i) const {
+  if (!impl_->win_ready) throw std::logic_error("CudaNet: the last forward computed no win head");
+  return impl_->host_win->get()[i];
+}
 
 }  // namespace nn

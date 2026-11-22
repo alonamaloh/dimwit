@@ -24,19 +24,26 @@ using Clock = std::chrono::steady_clock;
 
 constexpr uint32_t kNoEdge = std::numeric_limits<uint32_t>::max();
 constexpr int kMinVisitsForRate = 128;  // Before this, a clocked search cannot estimate its speed.
-
-float terminal_value(const go::Game& game) {
-  const double black = game.final_score();
-  return static_cast<float>(game.to_move() == go::kBlack ? black : -black);
-}
+// A GPU that has been idle takes about this long to approach full speed, so the speed
+// measured over a shorter time is too low.
+constexpr double kMinSecondsForRate = 0.1;
+constexpr int kStopCheckEvery = 8;  // Finished visits between checks of the stopping conditions.
 
 // Grow-only storage whose elements never move, so readers need no lock.
 template <class T>
 class Pool {
+  static constexpr uint32_t kChunkBits = 16;
+  static constexpr uint32_t kChunkSize = 1u << kChunkBits;
+  static constexpr uint32_t kMask = kChunkSize - 1;
+  static constexpr uint32_t kMaxChunks = 1u << 14;
+
  public:
+  static constexpr uint64_t kCapacity = uint64_t{kMaxChunks} << kChunkBits;
+
   Pool() : table_(new std::atomic<T*>[kMaxChunks]()) {}
   ~Pool() {
     for (uint32_t i = 0; i < kMaxChunks; ++i) delete[] table_[i].load(std::memory_order_relaxed);
+    for (T* chunk : free_) delete[] chunk;
   }
   Pool(const Pool&) = delete;
   Pool& operator=(const Pool&) = delete;
@@ -44,14 +51,21 @@ class Pool {
   // Returns the first index of `count` contiguous elements.
   uint32_t allocate(uint32_t count) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if ((next_ & kMask) + count > kChunkSize) next_ = (next_ | kMask) + 1;
-    const uint32_t chunk = next_ >> kChunkBits;
+    uint32_t first = next_.load(std::memory_order_relaxed);
+    if ((first & kMask) + count > kChunkSize) first = (first | kMask) + 1;
+    const uint32_t chunk = first >> kChunkBits;
     if (chunk >= kMaxChunks) throw std::runtime_error("search tree is out of capacity");
     if (table_[chunk].load(std::memory_order_relaxed) == nullptr) {
-      table_[chunk].store(new T[kChunkSize](), std::memory_order_release);
+      T* storage;
+      if (free_.empty()) {
+        storage = new T[kChunkSize]();
+      } else {
+        storage = free_.back();  // Stale contents: callers initialize before publishing.
+        free_.pop_back();
+      }
+      table_[chunk].store(storage, std::memory_order_release);
     }
-    const uint32_t first = next_;
-    next_ += count;
+    next_.store(first + count, std::memory_order_relaxed);
     return first;
   }
 
@@ -60,22 +74,42 @@ class Pool {
     return table_[i >> kChunkBits].load(std::memory_order_acquire)[i & kMask];
   }
 
-  uint32_t size() const { return next_; }
-  void clear() { next_ = 0; }  // Only while no other thread is using the pool.
+  uint32_t size() const { return next_.load(std::memory_order_relaxed); }
+  uint64_t reserved_bytes() const {
+    uint64_t chunks = free_.size();
+    for (uint32_t i = 0; i < kMaxChunks && table_[i].load(std::memory_order_relaxed) != nullptr; ++i) {
+      ++chunks;
+    }
+    return chunks * kChunkSize * sizeof(T);
+  }
+
+  // The rest are only safe while no other thread is using the pool.
+  void clear() {
+    for (uint32_t i = 0; i < kMaxChunks; ++i) {
+      T* chunk = table_[i].load(std::memory_order_relaxed);
+      if (chunk == nullptr) break;  // Chunks are always used in order.
+      free_.push_back(chunk);
+      table_[i].store(nullptr, std::memory_order_relaxed);
+    }
+    next_.store(0, std::memory_order_relaxed);
+  }
+  void take_free_chunks(Pool& other) {
+    free_.insert(free_.end(), other.free_.begin(), other.free_.end());
+    other.free_.clear();
+  }
   void swap(Pool& other) {
     table_.swap(other.table_);
-    std::swap(next_, other.next_);
+    free_.swap(other.free_);
+    const uint32_t mine = next_.load(std::memory_order_relaxed);
+    next_.store(other.next_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    other.next_.store(mine, std::memory_order_relaxed);
   }
 
  private:
-  static constexpr uint32_t kChunkBits = 16;
-  static constexpr uint32_t kChunkSize = 1u << kChunkBits;
-  static constexpr uint32_t kMask = kChunkSize - 1;
-  static constexpr uint32_t kMaxChunks = 1u << 14;
-
   std::unique_ptr<std::atomic<T*>[]> table_;
+  std::vector<T*> free_;  // Allocated chunks not in use, recycled before allocating more.
   std::mutex mutex_;
-  uint32_t next_ = 0;
+  std::atomic<uint32_t> next_{0};
 };
 
 // A node's first_edge, num_edges, terminal and net_value are written once, by the
@@ -125,6 +159,8 @@ struct Request {
   float global[nn::kNumGlobal] = {};
   std::vector<float> policy;
   float score = 0;
+  float win = 0;
+  float komi_for_mover = 0;
   std::vector<go::Point> legal;
   std::vector<uint32_t> path;
   const uint16_t* symmetry = nullptr;
@@ -157,7 +193,7 @@ struct ParallelSearch::Impl {
         symmetries(board_size),
         root_game(board_size, 0.0) {
     if (cfg.threads < 1 || cfg.inflight < 1 || cfg.batch < 1 || cfg.lanes < 1 ||
-        cfg.batch_wait_ms < 0) {
+        cfg.batch_wait_ms < 0 || cfg.max_tree_bytes == 0) {
       throw std::invalid_argument("invalid parallel search configuration");
     }
     for (int i = 0; i < cfg.lanes; ++i) lanes.push_back(b.create_lane(n, cfg.batch));
@@ -170,6 +206,29 @@ struct ParallelSearch::Impl {
     reset_tree();
   }
 
+  // ---- Values ----
+
+  bool values_wins() const { return utility.win_weight > 0; }
+
+  double komi_for(go::Color mover) const {
+    return mover == go::kBlack ? utility.komi : -utility.komi;
+  }
+
+  // With K = 0 the margin passes through unchanged.
+  float utility_value(double margin, double win) const {
+    if (!values_wins()) return static_cast<float>(margin);
+    const double k = utility.win_weight, c = utility.scale;
+    return static_cast<float>((margin + k * win) * c / (k + c));
+  }
+
+  // The exact result of a finished game, from the side to move.
+  float terminal_value(const go::Game& game) const {
+    const double black = game.final_score();
+    const double margin = game.to_move() == go::kBlack ? black : -black;
+    const double after_komi = margin - komi_for(game.to_move());
+    return utility_value(margin, after_komi > 0 ? 1.0 : after_komi < 0 ? -1.0 : 0.0);
+  }
+
   // ---- Tree ----
 
   void reset_tree() {
@@ -178,9 +237,26 @@ struct ParallelSearch::Impl {
     nodes[nodes.allocate(1)].reset();
   }
 
+  uint64_t tree_bytes() const {
+    return uint64_t{nodes.size()} * sizeof(Node) + uint64_t{edges.size()} * sizeof(Edge);
+  }
+
+  // Leaves room for everything already under way: each open descent can still add a
+  // node and that node's edges before the workers notice the tree is full.
+  bool tree_is_full() const {
+    const uint64_t open = static_cast<uint64_t>(cfg.inflight) + cfg.threads + kStopCheckEvery;
+    const uint64_t node_count = uint64_t{nodes.size()} + open;
+    const uint64_t edge_count = uint64_t{edges.size()} + open * (area + 1);
+    return node_count >= Pool<Node>::kCapacity || edge_count >= Pool<Edge>::kCapacity ||
+           node_count * sizeof(Node) + edge_count * sizeof(Edge) >= tree_limit;
+  }
+
   void compact(uint32_t new_root) {
+    // The copy uses recycled chunks first, and the old tree's chunks are recycled after.
     spare_nodes.clear();
     spare_edges.clear();
+    spare_nodes.take_free_chunks(nodes);
+    spare_edges.take_free_chunks(edges);
     spare_nodes[spare_nodes.allocate(1)].copy_from(nodes[new_root]);
     for (uint32_t i = 0; i < spare_nodes.size(); ++i) {
       const uint32_t old_first = spare_nodes[i].first_edge;
@@ -204,6 +280,10 @@ struct ParallelSearch::Impl {
     }
     nodes.swap(spare_nodes);
     edges.swap(spare_edges);
+    spare_nodes.clear();
+    spare_edges.clear();
+    nodes.take_free_chunks(spare_nodes);
+    edges.take_free_chunks(spare_edges);
   }
 
   // Chooses the edge with the best PUCT score, counting reservations as visits.
@@ -359,6 +439,9 @@ struct ParallelSearch::Impl {
 
   void expand_and_backup(Worker& w, Request& r) {
     if (!std::isfinite(r.score)) throw std::runtime_error("network returned a non-finite score");
+    if (values_wins() && !(r.win >= -1.0f && r.win <= 1.0f)) {
+      throw std::runtime_error("network returned an invalid win prediction");
+    }
     const int count = static_cast<int>(r.legal.size()) + 1;  // Pass is always legal.
     w.priors.resize(count);
     float max_logit = -std::numeric_limits<float>::infinity();
@@ -389,8 +472,9 @@ struct ParallelSearch::Impl {
     Node& node = nodes[r.path.back()];
     node.first_edge = first;
     node.num_edges = static_cast<uint16_t>(count);
-    node.net_value = r.score;
-    backup(r.path, r.score);
+    const float value = utility_value(r.score, r.win);
+    node.net_value = value;
+    backup(r.path, value);
   }
 
   // ---- Work scheduling ----
@@ -398,38 +482,72 @@ struct ParallelSearch::Impl {
   bool more_work_possible(int count) const {
     if (count >= budget) return false;
     if (count < required) return true;
-    return !decided.load(std::memory_order_relaxed) && Clock::now() < deadline;
+    if (ponder_stop != nullptr && ponder_stop->load(std::memory_order_relaxed)) return false;
+    return !decided.load(std::memory_order_relaxed) && !tree_full.load(std::memory_order_relaxed) &&
+           Clock::now() < (unsettled.load(std::memory_order_relaxed) ? extended_deadline : deadline);
   }
 
-  // Stops the search once the runner-up cannot catch the leader with all the visits
-  // that remain, counting everything in flight. A tie never stops it.
-  void check_decided(int done) {
+  // Inspects the root every few visits. The search is unsettled while a visited move
+  // has a higher mean than the most-visited one, which allows the longer time limit.
+  // It stops once the runner-up cannot catch the leader with all the visits that
+  // remain under the current limit, counting everything in flight. A tie never stops it.
+  void check_root(int done) {
     const Node& root = nodes[0];
-    if (root.visits.load(std::memory_order_acquire) == 0 || root.num_edges < 2) return;
+    if (root.visits.load(std::memory_order_acquire) == 0) return;
+    if (cfg.early_stop && root.num_edges == 1 && deadline != Clock::time_point::max() &&
+        ponder_stop == nullptr) {
+      decided.store(true, std::memory_order_relaxed);  // A forced move needs no clock time.
+      return;
+    }
+    if (root.num_edges < 2) return;
     uint32_t first = 0, second = 0;
+    double leader_q = -std::numeric_limits<double>::infinity();
+    double best_q = -std::numeric_limits<double>::infinity();
     const Edge* run = &edges[root.first_edge];
     for (uint32_t i = 0; i < root.num_edges; ++i) {
       const uint32_t c = run[i].child.load(std::memory_order_acquire);
-      const uint32_t v = c != 0 ? nodes[c].visits.load(std::memory_order_relaxed) : 0;
+      const uint32_t v = c != 0 ? nodes[c].visits.load(std::memory_order_acquire) : 0;
+      if (v == 0) continue;
+      const double q = -nodes[c].q.load(std::memory_order_relaxed);
+      best_q = std::max(best_q, q);
       if (v > first) {
         second = first;
         first = v;
-      } else if (v > second) {
-        second = v;
+        leader_q = q;
+      } else {
+        if (v == first) leader_q = std::max(leader_q, q);  // choose_move breaks ties by mean.
+        if (v > second) second = v;
       }
     }
+    const bool extendable = extended_deadline > deadline;
+    const bool is_unsettled = extendable && best_q > leader_q;
+    if (extendable) {
+      unsettled.store(is_unsettled, std::memory_order_relaxed);
+      if (is_unsettled && Clock::now() >= deadline) extended.store(true, std::memory_order_relaxed);
+    }
+    if (!cfg.early_stop) return;
+
     double remaining = budget - done;
     if (deadline != Clock::time_point::max()) {
       // With a clock, the visits still to come are estimated from the speed so far.
       if (done < kMinVisitsForRate) return;
       const auto now = Clock::now();
       const double elapsed = std::chrono::duration<double>(now - run_started).count();
-      const double left = std::chrono::duration<double>(deadline - now).count();
+      if (elapsed >= kMinSecondsForRate && !rate_marked.exchange(true, std::memory_order_relaxed)) {
+        rate_mark_time = now;  // Read only after the workers have joined.
+        rate_mark_done = done;
+      }
+      // Early on, the speed so far mostly measures the GPU waking up.
+      if (elapsed < kMinSecondsForRate && sustained_rate <= 0) return;
+      const double rate = std::max(done / std::max(elapsed, 1e-9), sustained_rate);
+      const double left =
+          std::chrono::duration<double>((is_unsettled ? extended_deadline : deadline) - now).count();
       const int outstanding = claimed.load(std::memory_order_acquire) - done;
-      remaining = std::min(remaining, done / std::max(elapsed, 1e-9) * std::max(left, 0.0) +
-                                          std::max(outstanding, 0));
+      remaining = std::min(remaining, rate * std::max(left, 0.0) + std::max(outstanding, 0));
     }
-    if (first > second && first - second > remaining) decided.store(true, std::memory_order_relaxed);
+    if (ponder_stop == nullptr && first > second && first - second > remaining) {
+      decided.store(true, std::memory_order_relaxed);
+    }
   }
 
   bool claim() {
@@ -449,7 +567,10 @@ struct ParallelSearch::Impl {
 
   void work_finished() {
     const int done = finished.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (cfg.early_stop && done % 8 == 0) check_decided(done);
+    if (done % kStopCheckEvery == 0) {
+      if (tree_is_full()) tree_full.store(true, std::memory_order_relaxed);
+      if (cfg.early_stop || extended_deadline > deadline) check_root(done);
+    }
     if (waiting.load(std::memory_order_relaxed) > 0) worker_cv.notify_all();
   }
 
@@ -539,6 +660,7 @@ struct ParallelSearch::Impl {
     r->symmetry =
         cfg.random_symmetry ? symmetries.get(static_cast<int>(w.rng() % nn::kNumSymmetries)) : nullptr;
     nn::encode_raw(w.game, w.superko, r->symmetry, r->raw.data(), r->global);
+    r->komi_for_mover = static_cast<float>(komi_for(w.game.to_move()));
     r->path.swap(w.path);
     {
       std::lock_guard<std::mutex> lock(queue_mutex);
@@ -629,11 +751,13 @@ struct ParallelSearch::Impl {
         for (size_t i = 0; i < batch.size(); ++i) {
           std::memcpy(lane.spatial(static_cast<int>(i)), batch[i]->raw.data(), raw_bytes);
           std::memcpy(lane.global(static_cast<int>(i)), batch[i]->global, sizeof batch[i]->global);
+          if (values_wins()) lane.set_komi(static_cast<int>(i), batch[i]->komi_for_mover);
         }
         lane.forward(static_cast<int>(batch.size()));
         for (size_t i = 0; i < batch.size(); ++i) {
           std::memcpy(batch[i]->policy.data(), lane.policy(static_cast<int>(i)), policy_bytes);
           batch[i]->score = lane.score(static_cast<int>(i));
+          batch[i]->win = values_wins() ? lane.win(static_cast<int>(i)) : 0.0f;
         }
         batches.fetch_add(1, std::memory_order_relaxed);
         {
@@ -660,6 +784,13 @@ struct ParallelSearch::Impl {
                    ? Clock::time_point::max()
                    : started + std::chrono::duration_cast<Clock::duration>(
                                    std::chrono::duration<double>(std::max(0.0, limits.seconds)));
+    extended_deadline = deadline;
+    if (deadline != Clock::time_point::max() && limits.extended_seconds > limits.seconds) {
+      extended_deadline = started + std::chrono::duration_cast<Clock::duration>(
+                                        std::chrono::duration<double>(limits.extended_seconds));
+    }
+    unsettled.store(false);
+    extended.store(false);
     claimed.store(0);
     finished.store(0);
     producing.store(0);
@@ -673,6 +804,10 @@ struct ParallelSearch::Impl {
     collisions_held.store(0);
     failed.store(false);
     decided.store(false);
+    ponder_stop = limits.ponder_stop;
+    tree_limit = ponder_stop != nullptr ? cfg.max_tree_bytes / 2 : cfg.max_tree_bytes;
+    tree_full.store(tree_is_full());
+    rate_marked.store(false);
     run_started = started;
     root_claimed.store(false);
     closing = false;
@@ -708,7 +843,17 @@ struct ParallelSearch::Impl {
     stats.blocked_descents = blocked_descents.load();
     stats.collisions = collisions.load();
     stats.early_stopped = decided.load();
-    stats.seconds = std::chrono::duration<double>(Clock::now() - started).count();
+    stats.tree_full = tree_full.load();
+    stats.extended = extended.load();
+    const auto ended = Clock::now();
+    stats.seconds = std::chrono::duration<double>(ended - started).count();
+    // The speed to remember excludes the time the GPU spent waking up. A search too
+    // short to measure it leaves the previous value alone.
+    if (rate_marked.load()) {
+      const double span = std::chrono::duration<double>(ended - rate_mark_time).count();
+      const int visits = finished.load() - rate_mark_done;
+      if (span >= kMinSecondsForRate && visits >= kMinVisitsForRate) sustained_rate = visits / span;
+    }
   }
 
   // ---- Validation ----
@@ -763,6 +908,7 @@ struct ParallelSearch::Impl {
 
   Params params;
   ParallelConfig cfg;
+  Utility utility;
   int n, area;
   double root_sigma_prior;
   nn::Symmetries symmetries;
@@ -782,13 +928,20 @@ struct ParallelSearch::Impl {
   std::exception_ptr error;
 
   int budget = 0, required = 0;
-  Clock::time_point deadline{};
+  Clock::time_point deadline{}, extended_deadline{};
   uint64_t run_counter = 0;
   std::atomic<int> claimed{0}, finished{0}, producing{0}, waiting{0}, completed_count{0};
   std::atomic<long> evaluations{0}, batches{0}, terminal_visits{0}, blocked_descents{0}, collisions{0};
   std::atomic<int> collisions_held{0};
-  std::atomic<bool> failed{false}, root_claimed{false}, decided{false};
+  std::atomic<bool> failed{false}, root_claimed{false}, decided{false}, tree_full{false};
+  std::atomic<bool> unsettled{false}, extended{false};
   Clock::time_point run_started{};
+  double sustained_rate = 0;  // Visits per second after waking, from the last search that measured it.
+  std::atomic<bool> rate_marked{false};
+  Clock::time_point rate_mark_time{};
+  int rate_mark_done = 0;
+  const std::atomic<bool>* ponder_stop = nullptr;  // Set for the length of a background search.
+  uint64_t tree_limit = 0;
   SearchStats stats;
 };
 
@@ -820,6 +973,16 @@ void ParallelSearch::advance(go::Point move) {
   } else {
     s.compact(child);
   }
+}
+
+void ParallelSearch::set_utility(const Utility& utility) {
+  if (!(utility.win_weight >= 0) || !std::isfinite(utility.win_weight) ||
+      !std::isfinite(utility.komi) ||
+      (utility.win_weight > 0 && !(utility.scale > 0 && std::isfinite(utility.scale)))) {
+    throw std::invalid_argument("invalid search utility");
+  }
+  impl_->utility = utility;
+  impl_->reset_tree();
 }
 
 void ParallelSearch::run(const SearchLimits& limits) { impl_->run(limits); }
@@ -871,6 +1034,14 @@ go::Point ParallelSearch::choose_move() const {
 }
 
 const SearchStats& ParallelSearch::last_stats() const { return impl_->stats; }
+
+uint64_t ParallelSearch::tree_bytes() const { return impl_->tree_bytes(); }
+
+uint64_t ParallelSearch::reserved_bytes() const {
+  const Impl& s = *impl_;
+  return s.nodes.reserved_bytes() + s.edges.reserved_bytes() + s.spare_nodes.reserved_bytes() +
+         s.spare_edges.reserved_bytes();
+}
 
 bool ParallelSearch::validate() const {
   double sum_squares = 0;

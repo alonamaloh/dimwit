@@ -22,6 +22,14 @@ struct Weights {
   static Weights load(const std::string& path);
   // Throws if the tensor is missing or its shape differs.
   const Tensor& get(const std::string& name, const std::vector<int>& shape) const;
+  bool has(const std::string& name) const { return tensors.count(name) != 0; }
+  // The win head's margin scale C, or 0 if these weights have no win head.
+  float win_scale() const { return has("win.scale") ? get("win.scale", {1}).data[0] : 0.0f; }
+  // The komi and board size the win head was validated for. Size 0 means unknown.
+  float win_komi() const { return has("win.komi") ? get("win.komi", {1}).data[0] : 0.0f; }
+  int win_board_size() const {
+    return has("win.size") ? static_cast<int>(get("win.size", {1}).data[0]) : 0;
+  }
 };
 
 }  // namespace nn

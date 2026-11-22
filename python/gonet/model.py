@@ -117,24 +117,30 @@ class Net(nn.Module):
         self.policy_out = nn.Conv2d(cp, 1, 1)
         self.ownership_out = nn.Conv2d(co, 1, 1)
 
+    def trunk(self, raw, glob):
+        """The last residual block's output, after its ReLU: [B,C,N,N]."""
+        x = self.stem(encode(raw))
+        x = F.relu(x + self.stem_global(glob)[:, :, None, None])
+        for block in self.blocks:
+            x = block(x)
+        return x
+
+    def outputs(self, z):
+        cp = self.cfg.policy_channels
+        h = self.head(z)
+        p, g, o = h[:, :cp], F.relu(h[:, cp : 2 * cp]), F.relu(h[:, 2 * cp :])
+        pg = self.policy_global(pool(g))
+        p = F.relu(p + pg[:, :cp, None, None])
+        policy = torch.cat([self.policy_out(p).flatten(1), pg[:, cp:]], 1)
+        return policy, self.ownership_out(o).flatten(1)
+
     def forward(self, raw, glob):
         """raw: int16 [B,4,N,N]; glob: float [B,1] = previous move was a pass.
 
         Returns policy logits [B,N*N+1] (pass last) and ownership logits [B,N*N],
         where tanh(logit) is the expected owner of the point (+1 is the mover).
         """
-        cp = self.cfg.policy_channels
-        x = self.stem(encode(raw))
-        x = F.relu(x + self.stem_global(glob)[:, :, None, None])
-        for block in self.blocks:
-            x = block(x)
-
-        h = self.head(x)
-        p, g, o = h[:, :cp], F.relu(h[:, cp : 2 * cp]), F.relu(h[:, 2 * cp :])
-        pg = self.policy_global(pool(g))
-        p = F.relu(p + pg[:, :cp, None, None])
-        policy = torch.cat([self.policy_out(p).flatten(1), pg[:, cp:]], 1)
-        return policy, self.ownership_out(o).flatten(1)
+        return self.outputs(self.trunk(raw, glob))
 
 
 MAGIC = b"GONN"

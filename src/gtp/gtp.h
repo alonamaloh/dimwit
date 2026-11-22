@@ -5,11 +5,13 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -20,11 +22,24 @@ namespace gtp {
 
 struct Options {
   int board_size = 9;
-  int visits = 800;
+  // Root visit limit. 0 means none under a clock, and a fixed default without one.
+  int visits = 0;
   double komi = 7.5;
   uint64_t seed = 1;
   bool verbose = false;  // Logs each generated move to stderr.
   double move_seconds = 0;  // If positive, a fixed time per move that overrides the clock.
+  // In sudden death, a 9x9 move may use 1/moves_to_plan of the usable clock.
+  double moves_to_plan = 12;
+  double clock_reserve_seconds = 3;  // Never planned for: covers process and network latency.
+  // A sudden-death move may take this many times its budget while the search is unsettled.
+  double unsettled_extension = 1;
+  // K in the search utility (margin + K * win) * C / (K + C). C comes from the network,
+  // which must have a win head if K is positive, and then only the komi and board size
+  // that head was validated for are accepted. 0 maximizes score alone.
+  double win_weight = 0;
+  // Keeps searching after each generated move until the next command. Needs a clock and
+  // no visit limit.
+  bool ponder = false;
   search::Params search;
   search::ParallelConfig parallel;
 };
@@ -36,9 +51,11 @@ std::string format_vertex(go::Point p, int n);
 class Engine {
  public:
   Engine(search::InferenceBackend& backend, const Options& options);
+  ~Engine();
 
   // Handles one input line and returns the complete response, including the
   // terminating blank line. Returns an empty string for blank and comment lines.
+  // Any command ends pondering, and a generated move starts it again.
   std::string handle_line(std::string_view line);
   bool finished() const { return finished_; }
 
@@ -62,9 +79,16 @@ class Engine {
 
   void reset(int n);
   void rebuild();
-  bool apply(go::Color color, go::Point move);
-  // Seconds to spend on this move; infinite when there is no clock.
-  double time_budget(go::Color color) const;
+  search::Utility utility() const;
+  // clock_owner is the side whose clock runs while the search tree is updated.
+  bool apply(go::Color color, go::Point move, go::Color clock_owner);
+  struct TimeBudget {
+    double seconds;           // Infinite when there is no clock.
+    double extended_seconds;  // The limit while the search is unsettled.
+  };
+  TimeBudget time_budget(go::Color color) const;
+  void start_pondering();
+  void stop_pondering();
 
   struct Clock {
     double seconds = -1;  // Negative means no time limit.
@@ -88,6 +112,8 @@ class Engine {
   std::array<Clock, 3> clocks_{};  // Indexed by go::Color.
   std::array<LagMeter, 3> lag_{};  // Indexed by go::Color.
   bool finished_ = false;
+  std::atomic<bool> ponder_stop_{false};
+  std::thread ponder_thread_;  // While joinable, it alone may use search_.
 };
 
 }  // namespace gtp

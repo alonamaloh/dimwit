@@ -9,25 +9,28 @@
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <system_error>
 
 namespace gtp {
 namespace {
 
-// Clock management. The reserve covers process and network latency, and planning
-// for at least this many more moves means the clock can never be spent in one go.
-constexpr double kClockReserveSeconds = 3.0;
-constexpr double kExpectedPliesPerPoint = 1.25;
-constexpr double kMinMovesToPlan = 12.0;
-// Measured lag is reserved for this many of our moves, so that even a very long
-// game cannot run the clock out through per-move overhead.
+// Clock management. On 9x9 each move may use 1/Options::moves_to_plan of the clock left
+// after the reserve, and usually stops earlier because the runner-up can no longer
+// catch the leader. Larger boards scale with their area.
+constexpr double kReferenceArea = 81.0;
+constexpr int kVisitsWithoutClock = 800;
+// Measured lag is reserved for this many of our moves on 9x9, so that even a very
+// long game cannot run the clock out through per-move overhead.
 constexpr double kLagHorizonMoves = 120.0;
 constexpr int kMinLagSamples = 10;
+// Frees the GPU if the next command never comes, as when the connection is lost.
+constexpr double kMaxPonderSeconds = 600.0;
 
 constexpr const char* kCommands[] = {
     "protocol_version", "name",          "version",   "known_command", "list_commands",
     "quit",             "boardsize",     "clear_board", "komi",        "play",
     "genmove",          "reg_genmove",   "undo",      "showboard",     "final_score",
-    "final_status_list", "time_settings", "time_left",
+    "final_status_list", "time_settings", "time_left", "cgos-gameover",
 };
 
 std::string lower(std::string_view text) {
@@ -134,8 +137,61 @@ Engine::Engine(search::InferenceBackend& backend, const Options& options)
       n_(options.board_size),
       komi_(options.komi),
       game_(options.board_size, 0.0) {
-  if (options_.visits < 2) throw std::invalid_argument("GTP engine needs at least 2 visits");
+  if (options_.visits != 0 && options_.visits < 2) {
+    throw std::invalid_argument("GTP engine needs at least 2 visits");
+  }
+  if (!(options_.win_weight >= 0) || !std::isfinite(options_.win_weight)) {
+    throw std::invalid_argument("the win weight must be finite and non-negative");
+  }
+  if (options_.win_weight > 0 && !(backend_.win_scale() > 0)) {
+    throw std::invalid_argument("a positive win weight needs a network with a win head");
+  }
+  if (options_.win_weight > 0 && (n_ != backend_.win_board_size() || komi_ != backend_.win_komi())) {
+    throw std::invalid_argument("this win head is validated only for size " +
+                                std::to_string(backend_.win_board_size()) + " and komi " +
+                                format_number(backend_.win_komi()));
+  }
   reset(n_);
+}
+
+Engine::~Engine() { stop_pondering(); }
+
+void Engine::start_pondering() {
+  if (!options_.ponder || options_.visits != 0 || game_.is_over()) return;
+  if (initial_clock_.seconds <= 0 && options_.move_seconds <= 0) return;
+  ponder_stop_.store(false);
+  try {
+    ponder_thread_ = std::thread([this] {
+      try {
+        search::SearchLimits limits{search::SearchLimits::kNoVisitLimit, kMaxPonderSeconds};
+        limits.ponder_stop = &ponder_stop_;
+        search_->run(limits);
+      } catch (const std::exception& e) {
+        // The search has reset its tree. A lasting failure will surface on the next move.
+        std::fprintf(stderr, "pondering failed: %s\n", e.what());
+      }
+    });
+  } catch (const std::system_error& e) {
+    std::fprintf(stderr, "could not start pondering: %s\n", e.what());
+  }
+}
+
+void Engine::stop_pondering() {
+  if (!ponder_thread_.joinable()) return;
+  ponder_stop_.store(true);
+  ponder_thread_.join();
+  const search::SearchStats& stats = search_->last_stats();
+  if (options_.verbose && stats.seconds > 0) {
+    std::fprintf(stderr, "ponder: %d visits (%ld new), %.2fs, %.0f evals/s, tree %.0f MB%s\n",
+                 search_->root_visits(), stats.evaluations + stats.terminal_visits, stats.seconds,
+                 stats.evaluations / stats.seconds,
+                 static_cast<double>(search_->tree_bytes()) / (1 << 20),
+                 stats.tree_full ? ", tree full" : "");
+  }
+}
+
+search::Utility Engine::utility() const {
+  return search::Utility{options_.win_weight, backend_.win_scale(), komi_};
 }
 
 void Engine::reset(int n) {
@@ -143,7 +199,9 @@ void Engine::reset(int n) {
     search::ParallelConfig config = options_.parallel;
     config.seed = options_.seed;
     // Built before the old search is released, so a failure leaves the engine usable.
-    search_ = std::make_unique<search::ParallelSearch>(options_.search, config, n, backend_);
+    auto replacement = std::make_unique<search::ParallelSearch>(options_.search, config, n, backend_);
+    replacement->set_utility(utility());
+    search_ = std::move(replacement);
   }
   n_ = n;
   game_ = go::Game(n, 0.0);
@@ -162,7 +220,7 @@ void Engine::rebuild() {
   search_->set_root(game_);
 }
 
-bool Engine::apply(go::Color color, go::Point move) {
+bool Engine::apply(go::Color color, go::Point move, go::Color clock_owner) {
   if (game_.is_over()) return move == go::kPass;  // Extra passes after the end are harmless.
   const bool in_turn = color == game_.to_move();
   go::Game next = game_;
@@ -171,7 +229,13 @@ bool Engine::apply(go::Color color, go::Point move) {
   game_ = std::move(next);
   history_.emplace_back(color, move);
   if (in_turn) {
+    // Copying a large kept subtree is search work, so it must not be mistaken for lag.
+    const auto started = std::chrono::steady_clock::now();
     search_->advance(move);
+    LagMeter& meter = lag_[clock_owner];
+    if (meter.first_left >= 0) {
+      meter.spent += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    }
   } else {
     search_->set_root(game_);
   }
@@ -189,6 +253,7 @@ std::string Engine::handle_line(std::string_view line) {
   }
   if (start >= tokens.size()) return "?" + id + " missing command\n\n";
 
+  stop_pondering();
   const std::vector<std::string> args(tokens.begin() + static_cast<std::ptrdiff_t>(start) + 1,
                                       tokens.end());
   Reply reply{false, ""};
@@ -197,6 +262,7 @@ std::string Engine::handle_line(std::string_view line) {
   } catch (const std::exception& e) {
     reply = {false, std::string("internal error: ") + e.what()};
   }
+  if (reply.ok && tokens[start] == "genmove") start_pondering();
   return (reply.ok ? "=" : "?") + id + " " + reply.text + "\n\n";
 }
 
@@ -237,6 +303,7 @@ Engine::Reply Engine::dispatch(const std::string& command, const std::vector<std
   if (command == "final_status_list") return cmd_final_status_list(args);
   if (command == "time_settings") return cmd_time_settings(args);
   if (command == "time_left") return cmd_time_left(args);
+  if (command == "cgos-gameover") return {true, ""};  // Being a command, it ends pondering.
   return {false, "unknown command"};
 }
 
@@ -246,6 +313,7 @@ Engine::Reply Engine::cmd_boardsize(const std::vector<std::string>& args) {
   }
   const int n = std::stoi(args[0]);
   if (n < 2 || n > go::kMaxSize) return {false, "unacceptable size"};
+  if (options_.win_weight > 0 && n != backend_.win_board_size()) return {false, "unacceptable size"};
   reset(n);
   return {true, ""};
 }
@@ -256,6 +324,8 @@ Engine::Reply Engine::cmd_komi(const std::vector<std::string>& args) {
     size_t used = 0;
     const double value = std::stod(args[0], &used);
     if (used != args[0].size() || !std::isfinite(value)) return {false, "syntax error"};
+    // Komi decides who wins, and the win head is valid at only one value.
+    if (options_.win_weight > 0 && value != backend_.win_komi()) return {false, "unacceptable komi"};
     komi_ = value;
   } catch (const std::exception&) {
     return {false, "syntax error"};
@@ -268,7 +338,8 @@ Engine::Reply Engine::cmd_play(const std::vector<std::string>& args) {
   const auto color = parse_color(args[0]);
   const auto vertex = parse_vertex(args[1], n_);
   if (!color || !vertex) return {false, "syntax error"};
-  if (!apply(*color, *vertex)) return {false, "illegal move"};
+  // The server starts our clock when it sends the opponent's move.
+  if (!apply(*color, *vertex, go::opposite(*color))) return {false, "illegal move"};
   return {true, ""};
 }
 
@@ -286,7 +357,12 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
 
   const auto started = std::chrono::steady_clock::now();
   try {
-    search_->run(search::SearchLimits{options_.visits, time_budget(*color)});
+    const TimeBudget budget = time_budget(*color);
+    int visits = options_.visits;
+    if (visits == 0) {
+      visits = std::isfinite(budget.seconds) ? search::SearchLimits::kNoVisitLimit : kVisitsWithoutClock;
+    }
+    search_->run(search::SearchLimits{visits, budget.seconds, budget.extended_seconds});
   } catch (...) {
     if (*color != previous) {
       game_.set_to_move(previous);
@@ -303,17 +379,19 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
   }
   if (options_.verbose) {
     const search::SearchStats& stats = search_->last_stats();
-    std::fprintf(stderr, "%s %s: %d visits (%ld new), expected margin for mover %+.1f, %.2fs, "
-                 "%.0f evals/s, mean batch %.1f%s\n",
+    std::fprintf(stderr, "%s %s: %d visits (%ld new), value for mover %+.1f, %.2fs, "
+                 "%.0f evals/s, mean batch %.1f, tree %.0f MB%s%s%s\n",
                  *color == go::kBlack ? "B" : "W", format_vertex(move, n_).c_str(),
                  search_->root_visits(), stats.evaluations + stats.terminal_visits,
                  search_->root_value(), seconds, stats.evaluations / std::max(seconds, 1e-9),
                  stats.batches ? static_cast<double>(stats.evaluations) / stats.batches : 0.0,
-                 stats.early_stopped ? ", stopped early" : "");
+                 static_cast<double>(search_->tree_bytes()) / (1 << 20),
+                 stats.early_stopped ? ", stopped early" : "",
+                 stats.tree_full ? ", tree full" : "", stats.extended ? ", extended" : "");
   }
 
   if (commit) {
-    if (!apply(*color, move)) throw std::logic_error("search chose an illegal move");
+    if (!apply(*color, move, *color)) throw std::logic_error("search chose an illegal move");
   } else if (*color != previous) {
     game_.set_to_move(previous);
     search_->set_root(game_);
@@ -350,22 +428,26 @@ Engine::Reply Engine::cmd_time_left(const std::vector<std::string>& args) {
   return {true, ""};
 }
 
-double Engine::time_budget(go::Color color) const {
-  if (options_.move_seconds > 0) return options_.move_seconds;
+Engine::TimeBudget Engine::time_budget(go::Color color) const {
+  if (options_.move_seconds > 0) return {options_.move_seconds, options_.move_seconds};
   const Clock& clock = clocks_[color];
-  if (clock.seconds < 0) return std::numeric_limits<double>::infinity();
+  if (clock.seconds < 0) {
+    const double unlimited = std::numeric_limits<double>::infinity();
+    return {unlimited, unlimited};
+  }
   const LagMeter& meter = lag_[color];
   double lag = 0;
   if (meter.moves >= kMinLagSamples) {
     lag = std::max(0.0, (meter.first_left - clock.seconds - meter.spent) / meter.moves);
   }
+  const double scale = std::max(1.0, n_ * n_ / kReferenceArea);
   const double own_moves = game_.move_count() / 2.0;
-  const double usable =
-      clock.seconds - kClockReserveSeconds - lag * std::max(0.0, kLagHorizonMoves - own_moves);
-  if (usable <= 0) return 0;
-  if (clock.stones > 0) return usable / clock.stones;
-  const double plies_left = kExpectedPliesPerPoint * n_ * n_ - game_.move_count();
-  return usable / std::max(kMinMovesToPlan, plies_left / 2);
+  const double usable = clock.seconds - options_.clock_reserve_seconds -
+                        lag * std::max(0.0, kLagHorizonMoves * scale - own_moves);
+  if (usable <= 0) return {0, 0};
+  if (clock.stones > 0) return {usable / clock.stones, usable / clock.stones};
+  const double seconds = usable / (options_.moves_to_plan * scale);
+  return {seconds, std::min(usable, seconds * options_.unsettled_extension)};
 }
 
 Engine::Reply Engine::cmd_undo() {

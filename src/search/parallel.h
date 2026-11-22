@@ -10,6 +10,7 @@
 // the same selections as the sequential Search in mcts.h.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -28,12 +29,34 @@ class InferenceLane {
   virtual void forward(int batch) = 0;
   virtual const float* policy(int i) const = 0;  // [n*n+1] logits, pass last.
   virtual float score(int i) const = 0;          // Expected margin for the mover.
+  // Used only when the search values wins. Komi is positive when the mover gives it.
+  virtual void set_komi(int /*i*/, float /*komi_for_mover*/) {}
+  virtual float win(int /*i*/) const { return 0; }  // Win prediction for the mover in [-1, 1].
 };
 
 class InferenceBackend {
  public:
   virtual ~InferenceBackend() = default;
   virtual std::unique_ptr<InferenceLane> create_lane(int board_size, int max_batch) = 0;
+  // The win head's margin scale C, or 0 if the network has no win head.
+  virtual double win_scale() const { return 0; }
+  // The komi and board size the win head was validated for. Size 0 means unknown.
+  virtual double win_komi() const { return 0; }
+  virtual int win_board_size() const { return 0; }
+};
+
+// What the search maximizes, for the player to move:
+//
+//   utility = (margin + K * win) * C / (K + C)
+//
+// win is in [-1, 1] and C is the inverse slope of win against margin near an even game,
+// so near an even game one point of margin is worth one point of utility whatever K is,
+// and the search constants need no change. K = 0 is the pure score search. The margin
+// here is raw area: komi only moves it by a constant, but it decides who wins.
+struct Utility {
+  double win_weight = 0;  // K
+  double scale = 0;       // C. Must be positive when K is.
+  double komi = 0;
 };
 
 struct ParallelConfig {
@@ -48,18 +71,30 @@ struct ParallelConfig {
   double batch_wait_ms = 0.3;  // Longest a lane waits for a batch to fill.
   bool random_symmetry = true;
   bool early_stop = true;  // Stop once the runner-up can no longer catch the most-visited move.
+  // Guards the machine, not the search: reaching it ends the search cleanly. Peak
+  // memory is this limit plus the largest subtree kept between moves.
+  uint64_t max_tree_bytes = uint64_t{8} << 30;
   uint64_t seed = 1;
 };
 
 struct SearchLimits {
+  static constexpr int kNoVisitLimit = 1 << 30;  // Pair with a time limit.
   int visits = 800;  // Target for total root visits, including reused ones.
   double seconds = std::numeric_limits<double>::infinity();
+  // If larger than seconds, the search may run this long while some visited root move
+  // has a higher mean than the most-visited one.
+  double extended_seconds = 0;
+  // If set, this is a background search while the opponent thinks. It never stops early,
+  // leaves half the tree memory for the real search, and ends once this becomes true.
+  const std::atomic<bool>* ponder_stop = nullptr;
 };
 
 struct SearchStats {
   long evaluations = 0, batches = 0, terminal_visits = 0, blocked_descents = 0, collisions = 0;
   double seconds = 0;
   bool early_stopped = false;
+  bool tree_full = false;  // The search ended because it reached max_tree_bytes.
+  bool extended = false;   // The search continued past limits.seconds because it was unsettled.
 };
 
 class ParallelSearch {
@@ -73,6 +108,8 @@ class ParallelSearch {
   // The tree may only be changed between calls to run().
   void set_root(const go::Game& game);
   void advance(go::Point move);  // Plays a legal move and keeps its subtree.
+  // Changes what the search maximizes. Discards the tree, whose values no longer apply.
+  void set_utility(const Utility& utility);
 
   // Searches until the visit target or the time limit, then drains all pending
   // work. At least two root visits are always made, so a move can be chosen.
@@ -84,6 +121,8 @@ class ParallelSearch {
   void root_visit_counts(uint32_t* out) const;  // [n*n+1], pass last.
   go::Point choose_move() const;                // Most visits, then highest Q.
   const SearchStats& last_stats() const;
+  uint64_t tree_bytes() const;      // Memory holding the live tree's nodes and edges.
+  uint64_t reserved_bytes() const;  // All memory held for the tree, including recycled chunks.
 
   // Recomputes all tree statistics from scratch. For tests.
   bool validate() const;

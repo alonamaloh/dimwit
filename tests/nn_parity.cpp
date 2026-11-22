@@ -54,10 +54,18 @@ void dump_size(const nn::Weights& weights, int n, int batch, std::ofstream& out,
   nn::CudaNet net(weights, n, batch);
   const int area = n * n;
   fill_batch(net, batch, rng);
+  // Komi from both sides, including values the training data rarely shows.
+  std::vector<float> komi(batch);
+  if (net.has_win()) {
+    for (int i = 0; i < batch; ++i) {
+      komi[i] = -15.0f + static_cast<float>(i % 61) * 0.5f;
+      net.set_komi(i, komi[i]);
+    }
+  }
   net.forward(batch);
 
-  const int32_t header[2] = {n, batch};
-  write(out, header, 2);
+  const int32_t header[3] = {n, batch, net.has_win() ? 1 : 0};
+  write(out, header, 3);
   write(out, net.spatial(0), static_cast<size_t>(batch) * nn::kRawPlanes * area);
   write(out, net.global(0), static_cast<size_t>(batch) * nn::kNumGlobal);
   write(out, net.policy(0), static_cast<size_t>(batch) * (area + 1));
@@ -65,14 +73,24 @@ void dump_size(const nn::Weights& weights, int n, int batch, std::ofstream& out,
   std::vector<float> scores(batch);
   for (int i = 0; i < batch; ++i) scores[i] = net.score(i);
   write(out, scores.data(), scores.size());
+  float first_win = 0;
+  if (net.has_win()) {
+    std::vector<float> wins(batch);
+    for (int i = 0; i < batch; ++i) wins[i] = net.win(i);
+    write(out, komi.data(), komi.size());
+    write(out, wins.data(), wins.size());
+    first_win = wins[0];
+  }
 
   // A position must evaluate the same alone as inside a full batch.
   std::vector<float> full_policy(net.policy(0), net.policy(0) + (area + 1));
   std::vector<float> full_ownership(net.ownership(0), net.ownership(0) + area);
+  if (net.has_win()) net.set_komi(0, komi[0]);
   net.forward(1);
   double worst = 0;
   for (int i = 0; i <= area; ++i) worst = std::max<double>(worst, std::fabs(net.policy(0)[i] - full_policy[i]));
   for (int i = 0; i < area; ++i) worst = std::max<double>(worst, std::fabs(net.ownership(0)[i] - full_ownership[i]));
+  if (net.has_win()) worst = std::max<double>(worst, std::fabs(net.win(0) - first_win));
   std::printf("%2dx%-2d batch-of-1 vs full batch: max logit difference %.2e\n", n, n, worst);
 }
 
@@ -103,8 +121,8 @@ int main(int argc, char** argv) {
     std::mt19937_64 rng(7);
     std::ofstream out(argv[2], std::ios::binary);
     for (int n : {5, 9, 13, 19}) dump_size(weights, n, 64, out, rng);
-    const int32_t end[2] = {0, 0};
-    write(out, end, 2);
+    const int32_t end[3] = {0, 0, 0};
+    write(out, end, 3);
     out.close();
     if (!out) throw std::runtime_error("failed to write dump");
     for (int batch : {64, 256, 1024}) bench(weights, 9, batch, rng);
