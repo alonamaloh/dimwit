@@ -537,6 +537,7 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
       });
     }
     if (!apply(*color, move, *color)) throw std::logic_error("search chose an illegal move");
+    charge_clock(*color, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
   } else if (*color != previous) {
     game_.set_to_move(previous);
     search_->set_root(game_);
@@ -571,6 +572,15 @@ Engine::Reply Engine::cmd_time_left(const std::vector<std::string>& args) {
   clocks_[*color] = Clock{*seconds, *stones};
   if (*stones == 0 && lag_[*color].first_left < 0) lag_[*color].first_left = *seconds;
   return {true, ""};
+}
+
+// Not every controller sends time_left, so the clock runs down on its own. A later time_left
+// replaces this estimate.
+void Engine::charge_clock(go::Color color, double seconds) {
+  Clock& clock = clocks_[color];
+  if (clock.seconds < 0) return;
+  clock.seconds = std::max(0.0, clock.seconds - seconds);  // Negative would mean no limit.
+  if (clock.stones > 0 && --clock.stones == 0 && initial_clock_.stones > 0) clock = initial_clock_;
 }
 
 Engine::TimeBudget Engine::time_budget(go::Color color) const {

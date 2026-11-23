@@ -96,6 +96,7 @@ class Engine {
     double extended_seconds;  // The limit while the search is unsettled.
   };
   TimeBudget time_budget(go::Color color) const;
+  void charge_clock(go::Color color, double seconds);
   void start_pondering();
   void stop_pondering();
   bool knows_command(const std::string& name) const;

@@ -498,6 +498,24 @@ void test_time_management() {
   std::printf("short-clock test: planned 0.50s, used %.2fs\n", reserve_seconds);
   CHECK(reserve_seconds > 0.40 && reserve_seconds < 0.70);
 
+  // A controller that never sends time_left still gets a clock that runs down.
+  FakeEvaluator slow_tracked;
+  slow_tracked.sleep_ms = 2;
+  Options tracked_options = small(9);
+  tracked_options.visits = 100000;
+  tracked_options.clock_reserve_seconds = 0.5;
+  Engine tracked(slow_tracked, tracked_options);
+  ok(tracked, "time_settings 3 0 0");  // At most 2.5 seconds of search, however long the game.
+  const auto tracked_started = std::chrono::steady_clock::now();
+  for (int i = 0; i < 24; ++i) {
+    ok(tracked, "genmove B");
+    ok(tracked, "play W pass");
+  }
+  const double tracked_seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - tracked_started).count();
+  std::printf("self-tracked clock test: 3s clock, used %.2fs over 24 moves\n", tracked_seconds);
+  CHECK(tracked_seconds < 3.0);
+
   // An extension never spends more than its multiple of the budget.
   FakeEvaluator slow_extended;
   slow_extended.sleep_ms = 2;
