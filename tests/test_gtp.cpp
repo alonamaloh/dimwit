@@ -78,12 +78,15 @@ class FakeEvaluator final : public search::InferenceBackend {
   double win_scale() const override { return scale; }
   double win_komi() const override { return head_komi; }
   int win_board_size() const override { return head_size; }
+  bool win_any_komi() const override { return any_komi; }
 
   std::atomic<int> calls{0};
+  std::atomic<float> last_komi{0};
   int sleep_ms = 0;
   double scale = 0;  // Positive pretends the network has a win head.
   double head_komi = 0;
   int head_size = 0;
+  bool any_komi = false;
 };
 
 class FakeLane final : public search::InferenceLane {
@@ -113,6 +116,7 @@ class FakeLane final : public search::InferenceLane {
   const float* policy(int i) const override { return policy_.data() + i * (n_ * n_ + 1); }
   const float* ownership(int i) const override { return ownership_.data() + i * n_ * n_; }
   float score(int i) const override { return score_[i]; }
+  void set_komi(int /*i*/, float komi_for_mover) override { owner_.last_komi = komi_for_mover; }
 
  private:
   FakeEvaluator& owner_;
@@ -368,6 +372,20 @@ void test_win_weight() {
   ok(engine, "genmove B");
   ok(engine, "clear_board");
   ok(engine, "genmove B");
+
+  // A final-margin head reads any komi, and the search passes a new komi on to it.
+  FakeEvaluator margin_head;
+  margin_head.scale = 4;
+  margin_head.any_komi = true;
+  margin_head.head_size = 5;
+  Options margin_options = small(5, 6.5);
+  margin_options.win_weight = 20;
+  Engine margin_engine(margin_head, margin_options);
+  ok(margin_engine, "komi 3.5");
+  ok(margin_engine, "genmove B");
+  const float seen_komi = margin_head.last_komi;
+  CHECK(seen_komi == 3.5f || seen_komi == -3.5f);
+  fails(margin_engine, "boardsize 7", "unacceptable size");
 
   // A score engine still accepts any komi and size from a network with a head.
   Options score = small(5, 6.5);

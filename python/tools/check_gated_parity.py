@@ -21,11 +21,13 @@ sys.path.insert(0, str(ROOT / "python"))
 
 from gonet.arch import VARIANTS, ArchNet, export_gated  # noqa: E402
 from gonet.model import NUM_GLOBAL, expected_score  # noqa: E402
+from gonet.targets import win_value  # noqa: E402
 
 # Tolerances for FP16 inference, the same as check_parity.py.
 MAX_POLICY_TV = 0.01
 MAX_OWNERSHIP_ERROR = 0.05
 MAX_SCORE_ERROR = 0.25
+MAX_WIN_ERROR = 0.02  # Win prediction, on its [-1, 1] scale.
 
 
 def read_dump(path):
@@ -42,8 +44,6 @@ def read_dump(path):
         n, batch, has_win = take(np.int32, 3)
         if n == 0:
             return
-        if has_win:
-            raise RuntimeError("these networks have no win head")
         n, batch = int(n), int(batch)
         area = n * n
         raw = take(np.int16, batch * 4 * area).reshape(batch, 4, n, n)
@@ -51,7 +51,9 @@ def read_dump(path):
         policy = take(np.float32, batch * (area + 1)).reshape(batch, area + 1)
         ownership = take(np.float32, batch * area).reshape(batch, area)
         score = take(np.float32, batch)
-        yield n, raw, glob, policy, ownership, score
+        komi = take(np.float32, batch) if has_win else None
+        win = take(np.float32, batch) if has_win else None
+        yield n, raw, glob, policy, ownership, score, komi, win
 
 
 @torch.no_grad()
@@ -59,12 +61,16 @@ def compare(model, parity, device):
     failed = False
     with tempfile.TemporaryDirectory() as tmp:
         weights, dump = Path(tmp) / "net.bin", Path(tmp) / "dump.bin"
-        export_gated(model, weights)
+        with_margin = model.cfg.score_head
+        export_gated(model, weights, win_scale=4.0 if with_margin else None)
         run = subprocess.run([str(parity), str(weights), str(dump)], check=True, capture_output=True, text=True)
         for line in run.stdout.splitlines():
             print("  " + line)
-        for n, raw, glob, policy, ownership, score in read_dump(dump):
-            p, o = model(torch.from_numpy(raw.copy()).to(device), torch.from_numpy(glob.copy()).to(device))
+        for n, raw, glob, policy, ownership, score, komi, win in read_dump(dump):
+            if (komi is not None) != with_margin:
+                raise RuntimeError("the engine and the network disagree about the final-margin head")
+            z = model.trunk(torch.from_numpy(raw.copy()).to(device), torch.from_numpy(glob.copy()).to(device))
+            p, o, _, margin_logits = model.training_outputs(z)
             s = expected_score(o)
             cuda_p = torch.from_numpy(policy.copy()).to(device)
             cuda_o = torch.from_numpy(ownership.copy()).to(device)
@@ -73,8 +79,14 @@ def compare(model, parity, device):
             own = (o - cuda_o).abs().max().item()
             sc = (s - cuda_s).abs().max().item()
             ok = tv <= MAX_POLICY_TV and own <= MAX_OWNERSHIP_ERROR and sc <= MAX_SCORE_ERROR
+            win_text = ""
+            if with_margin:
+                expected = win_value(margin_logits, torch.from_numpy(komi.copy()).to(device))
+                win_error = (expected - torch.from_numpy(win.copy()).to(device)).abs().max().item()
+                ok = ok and win_error <= MAX_WIN_ERROR
+                win_text = f"win err={win_error:.2e} "
             failed |= not ok
-            print(f"  {n:2d}x{n:<2d} policy TV={tv:.2e} ownership err={own:.2e} score err={sc:.3f} "
+            print(f"  {n:2d}x{n:<2d} policy TV={tv:.2e} ownership err={own:.2e} score err={sc:.3f} {win_text}"
                   f"logit range=[{o.min().item():.2f}, {o.max().item():.2f}] {'ok' if ok else 'FAILED'}")
     return failed
 
@@ -92,6 +104,9 @@ def randomized(variant, device):
         for chain in model.chains.values():
             torch.nn.init.normal_(chain.to_stones.weight, 0, 0.05)
             torch.nn.init.normal_(chain.to_liberties.weight, 0, 0.05)
+        if model.cfg.score_head:
+            torch.nn.init.normal_(model.score_out.weight, 0, 0.05)
+            torch.nn.init.normal_(model.score_out.bias, 0, 0.5)
     return model
 
 
@@ -103,7 +118,7 @@ def main():
     device = "cuda"
     torch.manual_seed(13)
     failed = False
-    for variant in ("swiglu_b8_h144", "swiglu_b8_h144_chain"):
+    for variant in ("swiglu_b8_h144", "swiglu_b8_h144_chain", "swiglu_b8_h144_chain_reply_score"):
         print(f"random {variant}:", flush=True)
         failed |= compare(randomized(variant, device), args.parity, device)
     for path in args.trained:

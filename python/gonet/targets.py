@@ -29,8 +29,8 @@ def at_least(logits, thresholds):
 
 
 def win_value(logits, threshold):
-    """P(win) - P(loss) in [-1, 1] for an integer threshold, counting a draw as zero."""
-    return at_least(logits, threshold) + at_least(logits, threshold + 1) - 1
+    """P(margin > threshold) - P(margin < threshold), so a draw counts as zero at any komi."""
+    return at_least(logits, torch.ceil(threshold)) + at_least(logits, torch.floor(threshold) + 1) - 1
 
 
 def expected_margin(logits):

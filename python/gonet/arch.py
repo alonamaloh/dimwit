@@ -257,8 +257,74 @@ class ArchNet(nn.Module):
 
 
 @torch.no_grad()
-def export_gated(model, path):
-    """Writes a SwiGLU network, with or without chain layers, for the C++ engine (version 2)."""
+def load_gated(model, path):
+    """Loads the shared network, policy and ownership from a file written by export_gated."""
+    cfg = model.cfg
+    data = bytearray(open(path, "rb").read())
+    if data[:4] != b"GONN":
+        raise ValueError(f"{path}: not a weights file")
+    header = struct.unpack_from("<8I", data, 4)
+    expected = (2, cfg.channels, cfg.blocks, cfg.gpool_channels, cfg.policy_channels, cfg.ownership_channels,
+                cfg.hidden, cfg.chain_channels)
+    if header != expected:
+        raise ValueError(f"{path}: header {header} does not match the network {expected}")
+    at = 36 + 8 * cfg.blocks
+    count = struct.unpack_from("<I", data, at)[0]
+    at += 4
+    tensors = {}
+    for _ in range(count):
+        length = struct.unpack_from("<I", data, at)[0]
+        name = bytes(data[at + 4 : at + 4 + length]).decode()
+        at += 4 + length
+        ndim = struct.unpack_from("<I", data, at)[0]
+        shape = struct.unpack_from(f"<{ndim}I", data, at + 4)
+        at += 4 + 4 * ndim
+        size = 1
+        for dim in shape:
+            size *= dim
+        tensors[name] = torch.frombuffer(data, dtype=torch.float32, count=size, offset=at).clone().reshape(shape)
+        at += 4 * size
+
+    def assign(param, value):
+        param.copy_(value.to(param.device).reshape(param.shape))
+
+    def conv(name, module):
+        assign(module.weight, tensors[name + ".w"].permute(0, 3, 1, 2))
+        assign(module.bias, tensors[name + ".b"])
+
+    conv("stem", model.stem)
+    assign(model.stem_global.weight, tensors["stem.global.w"])
+    for i, block in enumerate(model.blocks):
+        name = f"block{i}"
+        assign(block.norm1.weight, tensors[name + ".norm1.w"])
+        assign(block.norm2.weight, tensors[name + ".norm2.w"])
+        conv(name + ".conv", block.conv)
+        assign(block.gate_value.weight, tensors[name + ".gate.w"])
+        assign(block.out.weight, tensors[name + ".out.w"])
+        if str(i) in model.chains:
+            chain = model.chains[str(i)]
+            assign(chain.norm.weight, tensors[name + ".chain.norm.w"])
+            assign(chain.to_stones.weight, tensors[name + ".chain.stones.w"])
+            assign(chain.to_liberties.weight, tensors[name + ".chain.liberties.w"])
+        if str(i) in model.pools:
+            assign(model.pools[str(i)].norm.weight, tensors[name + ".pool.norm.w"])
+            assign(model.pools[str(i)].linear.weight, tensors[name + ".pool.w"])
+    assign(model.final_norm.weight, tensors["final.norm.w"])
+    conv("head", model.head)
+    assign(model.policy_global.weight, tensors["policy.global.w"])
+    assign(model.policy_global.bias, tensors["policy.global.b"])
+    assign(model.policy_out.weight, tensors["policy.out.w"])
+    assign(model.policy_out.bias, tensors["policy.out.b"])
+    assign(model.ownership_out.weight, tensors["ownership.out.w"])
+    assign(model.ownership_out.bias, tensors["ownership.out.b"])
+
+
+@torch.no_grad()
+def export_gated(model, path, win_scale=None, win_size=9):
+    """Writes a SwiGLU network, with or without chain layers, for the C++ engine (version 2).
+
+    With win_scale C, it also writes the final-margin head, which the engine reads at any komi.
+    """
     cfg = model.cfg
     if cfg.block != "swiglu" or cfg.eyeish:
         raise ValueError("the engine supports SwiGLU networks without q_eyeish inputs")
@@ -293,6 +359,14 @@ def export_gated(model, path):
     tensors["policy.out.b"] = model.policy_out.bias
     tensors["ownership.out.w"] = model.ownership_out.weight.flatten()
     tensors["ownership.out.b"] = model.ownership_out.bias
+    if win_scale is not None:
+        conv("margin.conv", model.score_conv)
+        tensors["margin.hidden.w"] = model.score_hidden.weight
+        tensors["margin.hidden.b"] = model.score_hidden.bias
+        tensors["margin.out.w"] = model.score_out.weight
+        tensors["margin.out.b"] = model.score_out.bias
+        tensors["win.scale"] = torch.tensor([float(win_scale)])
+        tensors["win.size"] = torch.tensor([float(win_size)])
 
     with open(path, "wb") as f:
         f.write(b"GONN")

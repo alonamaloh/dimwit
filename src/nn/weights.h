@@ -35,6 +35,8 @@ struct Weights {
   int win_board_size() const {
     return has("win.size") ? static_cast<int>(get("win.size", {1}).data[0]) : 0;
   }
+  // A final-margin head predicts the whole margin distribution, so it can read any komi.
+  bool win_any_komi() const { return has("margin.out.w"); }
 };
 
 }  // namespace nn

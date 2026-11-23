@@ -39,8 +39,9 @@ struct Options {
   // A sudden-death move may take this many times its budget while the search is unsettled.
   double unsettled_extension = 1;
   // K in the search utility (margin + K * win) * C / (K + C). C comes from the network,
-  // which must have a win head if K is positive, and then only the komi and board size
-  // that head was validated for are accepted. 0 maximizes score alone.
+  // which must have a win head if K is positive. Only the board size that head was validated
+  // for is accepted, and also only its komi unless it is a final-margin head. 0 maximizes
+  // score alone.
   double win_weight = 0;
   // Keeps searching after each generated move until the next command. Needs a clock and
   // no visit limit.

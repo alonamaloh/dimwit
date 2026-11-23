@@ -38,6 +38,7 @@ class CudaBackend final : public search::InferenceBackend {
   double win_scale() const override { return weights_.win_scale(); }
   double win_komi() const override { return weights_.win_komi(); }
   int win_board_size() const override { return weights_.win_board_size(); }
+  bool win_any_komi() const override { return weights_.win_any_komi(); }
 
  private:
   const Weights& weights_;

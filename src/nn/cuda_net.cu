@@ -304,6 +304,39 @@ __global__ void pool_raw_kernel(const __half* in, float* out, int batch, int are
   o[2 * count + j] = mx;
 }
 
+// inputs[b] = [pooled[b] | score[b] / area], the final-margin head's input.
+__global__ void margin_inputs_kernel(const float* pooled, const float* score, float* inputs, int batch,
+                                     int area, int pooled_count) {
+  const size_t idx = thread_index();
+  if (idx >= static_cast<size_t>(batch) * (pooled_count + 1)) return;
+  const size_t b = idx / (pooled_count + 1);
+  const int j = static_cast<int>(idx % (pooled_count + 1));
+  inputs[idx] = j < pooled_count ? pooled[b * pooled_count + j] : score[b] / area;
+}
+
+__global__ void silu_float_kernel(float* x, size_t count) {
+  const size_t idx = thread_index();
+  if (idx < count) x[idx] = silu(x[idx]);
+}
+
+// win[b] = P(margin > komi[b]) - P(margin < komi[b]), for the mover's final area margin.
+__global__ void margin_win_kernel(const float* logits, const float* komi, float* win, int batch, int bins) {
+  const size_t b = thread_index();
+  if (b >= static_cast<size_t>(batch)) return;
+  const float* l = logits + b * bins;
+  float highest = l[0];
+  for (int i = 1; i < bins; ++i) highest = l[i] > highest ? l[i] : highest;
+  float total = 0.0f, above = 0.0f, below = 0.0f;
+  for (int i = 0; i < bins; ++i) {
+    const float p = expf(l[i] - highest), margin = static_cast<float>(i - bins / 2);
+    total += p;
+    if (margin > komi[b]) above += p;
+    if (margin < komi[b]) below += p;
+  }
+  const float value = (above - below) / total;
+  win[b] = value > 1.0f ? 1.0f : value < -1.0f ? -1.0f : value;
+}
+
 // labels[b][p] = the lowest point of p's chain, or -1 on an empty point.
 __global__ void chain_labels_kernel(const short* raw, short* labels, int batch, int n) {
   const size_t b = thread_index();
@@ -580,6 +613,13 @@ struct CudaNet::Impl {
   DeviceArray<short> chain_labels, chain_offsets, chain_members;
   DeviceArray<__half> gate_out, gated_out, chain_summary, chain_messages;
 
+  // Present only for version 2 weights with a final-margin head.
+  std::unique_ptr<Conv> margin_conv;
+  int margin_channels = 0, margin_inputs = 0, margin_hidden = 0, margin_bins = 0;
+  DeviceArray<__half> margin_z;
+  DeviceArray<float> margin_pooled, margin_features, margin_hidden_w, margin_hidden_b, margin_hidden_out;
+  DeviceArray<float> margin_out_w, margin_out_b, margin_logits;
+
   Impl(const Weights& ws, int n, int max_batch)
       : n(n), area(n * n), max_batch(max_batch),
         c(ws.channels), cg(ws.gpool_channels), cp(ws.policy_channels),
@@ -620,6 +660,7 @@ struct CudaNet::Impl {
     if (ws.version == 2) {
       if (ws.has("win.hidden.w")) throw std::runtime_error("version 2 weights have no win head yet");
       load_gated(ws);
+      if (ws.has("margin.out.w")) load_margin(ws);
       return;
     }
 
@@ -706,6 +747,61 @@ struct CudaNet::Impl {
     }
   }
 
+  void load_margin(const Weights& ws) {
+    const std::vector<int>& conv_shape = ws.tensors.at("margin.conv.w").shape;
+    const std::vector<int>& hidden_shape = ws.tensors.at("margin.hidden.w").shape;
+    const std::vector<int>& out_shape = ws.tensors.at("margin.out.w").shape;
+    if (conv_shape.size() != 4 || hidden_shape.size() != 2 || out_shape.size() != 2) {
+      throw std::runtime_error("unexpected shape for the final-margin head");
+    }
+    margin_channels = conv_shape[0];
+    margin_inputs = 3 * margin_channels + 1;
+    margin_hidden = hidden_shape[0];
+    margin_bins = out_shape[0];
+    if (margin_bins % 2 == 0) throw std::runtime_error("the final-margin head needs an odd bin count");
+    margin_conv = std::make_unique<Conv>(ws, "margin.conv", c, margin_channels, 1);
+    margin_hidden_w = DeviceArray<float>(ws.get("margin.hidden.w", {margin_hidden, margin_inputs}).data);
+    margin_hidden_b = DeviceArray<float>(ws.get("margin.hidden.b", {margin_hidden}).data);
+    margin_out_w = DeviceArray<float>(ws.get("margin.out.w", {margin_bins, margin_hidden}).data);
+    margin_out_b = DeviceArray<float>(ws.get("margin.out.b", {margin_bins}).data);
+    const size_t batch_size = static_cast<size_t>(max_batch);
+    margin_z = DeviceArray<__half>(batch_size * area * margin_channels);
+    margin_pooled = DeviceArray<float>(batch_size * 3 * margin_channels);
+    margin_features = DeviceArray<float>(batch_size * margin_inputs);
+    margin_hidden_out = DeviceArray<float>(batch_size * margin_hidden);
+    margin_logits = DeviceArray<float>(batch_size * margin_bins);
+    komi = DeviceArray<float>(batch_size);
+    win = DeviceArray<float>(batch_size);
+    host_komi = std::make_unique<PinnedArray<float>>(batch_size);
+    host_win = std::make_unique<PinnedArray<float>>(batch_size);
+    std::fill_n(host_komi->get(), batch_size, 0.0f);
+    has_win = true;
+  }
+
+  // Reads z from h and the score from the head outputs.
+  void margin_win(int batch) {
+    const size_t rows = static_cast<size_t>(batch) * area;
+    check(cudaMemcpyAsync(komi.get(), host_komi->get(), batch * sizeof(float),
+                          cudaMemcpyHostToDevice, stream), "komi upload");
+    seed_output_kernel<<<blocks_for(rows * margin_channels), kThreads, 0, stream>>>(
+        margin_z.get(), margin_conv->b.get(), nullptr, nullptr, batch, area, margin_channels);
+    gemm(margin_conv->w.get(), margin_channels, c, h.get(), margin_z.get(), batch, true);
+    pool_kernel<<<blocks_for(static_cast<size_t>(batch) * margin_channels), kThreads, 0, stream>>>(
+        margin_z.get(), margin_pooled.get(), batch, area, margin_channels, 0, margin_channels, pool_scale);
+    margin_inputs_kernel<<<blocks_for(static_cast<size_t>(batch) * margin_inputs), kThreads, 0, stream>>>(
+        margin_pooled.get(), score.get(), margin_features.get(), batch, area, 3 * margin_channels);
+    linear(margin_features.get(), margin_hidden_w, margin_hidden_b.get(), margin_hidden_out.get(), batch,
+           margin_inputs, margin_hidden);
+    const size_t hidden_values = static_cast<size_t>(batch) * margin_hidden;
+    silu_float_kernel<<<blocks_for(hidden_values), kThreads, 0, stream>>>(margin_hidden_out.get(), hidden_values);
+    linear(margin_hidden_out.get(), margin_out_w, margin_out_b.get(), margin_logits.get(), batch, margin_hidden,
+           margin_bins);
+    margin_win_kernel<<<blocks_for(batch), kThreads, 0, stream>>>(margin_logits.get(), komi.get(), win.get(),
+                                                                  batch, margin_bins);
+    check(cudaMemcpyAsync(host_win->get(), win.get(), batch * sizeof(float),
+                          cudaMemcpyDeviceToHost, stream), "win download");
+  }
+
   // out[rows][cout] += a[rows][cin] * w[cout][cin]^T, or replaces out if not accumulating.
   void gemm(const __half* w, int cout, int cin, const __half* a, __half* out, int batch,
             bool accumulate) {
@@ -786,7 +882,9 @@ struct CudaNet::Impl {
     gemm(head.w.get(), head_channels, c, h.get(), head_out.get(), batch, true);
 
     head_outputs(batch);
-    win_ready = false;
+    win_ready = has_win && win_requested;
+    win_requested = false;
+    if (win_ready) margin_win(batch);
     download_outputs(batch);
   }
 

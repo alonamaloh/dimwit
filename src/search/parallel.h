@@ -46,6 +46,8 @@ class InferenceBackend {
   // The komi and board size the win head was validated for. Size 0 means unknown.
   virtual double win_komi() const { return 0; }
   virtual int win_board_size() const { return 0; }
+  // True if the win prediction is valid at any komi, not only at win_komi().
+  virtual bool win_any_komi() const { return false; }
 };
 
 // What the search maximizes, for the player to move:

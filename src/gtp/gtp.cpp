@@ -162,7 +162,8 @@ Engine::Engine(search::InferenceBackend& backend, const Options& options)
   if (options_.win_weight > 0 && !(backend_.win_scale() > 0)) {
     throw std::invalid_argument("a positive win weight needs a network with a win head");
   }
-  if (options_.win_weight > 0 && (n_ != backend_.win_board_size() || komi_ != backend_.win_komi())) {
+  if (options_.win_weight > 0 && (n_ != backend_.win_board_size() ||
+                                  (!backend_.win_any_komi() && komi_ != backend_.win_komi()))) {
     throw std::invalid_argument("this win head is validated only for size " +
                                 std::to_string(backend_.win_board_size()) + " and komi " +
                                 format_number(backend_.win_komi()));
@@ -452,9 +453,16 @@ Engine::Reply Engine::cmd_komi(const std::vector<std::string>& args) {
     size_t used = 0;
     const double value = std::stod(args[0], &used);
     if (used != args[0].size() || !std::isfinite(value)) return {false, "syntax error"};
-    // Komi decides who wins, and the win head is valid at only one value.
-    if (options_.win_weight > 0 && value != backend_.win_komi()) return {false, "unacceptable komi"};
+    // Komi decides who wins, and a scalar win head is valid at only one value.
+    if (options_.win_weight > 0 && !backend_.win_any_komi() && value != backend_.win_komi()) {
+      return {false, "unacceptable komi"};
+    }
+    const bool changed = value != komi_;
     komi_ = value;
+    if (changed && options_.win_weight > 0) {  // Values in the tree assumed the old komi.
+      search_->set_utility(utility());
+      search_->set_root(game_);
+    }
   } catch (const std::exception&) {
     return {false, "syntax error"};
   }
