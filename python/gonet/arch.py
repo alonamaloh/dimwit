@@ -31,6 +31,11 @@ class ArchConfig:
     chain_blocks: tuple = ()  # Blocks followed by a chain layer.
     chain_channels: int = 32
     eyeish: bool = False  # Adds the two q_eyeish input planes.
+    reply_head: bool = False  # Predicts the search distribution of the opponent's next move.
+    score_head: bool = False  # Predicts the distribution of the final area margin.
+    max_margin: int = 81
+    score_channels: int = 32
+    score_hidden: int = 256
 
     @property
     def num_features(self):
@@ -198,6 +203,15 @@ class ArchNet(nn.Module):
         self.policy_global = nn.Linear(3 * cp, cp + 1)
         self.policy_out = nn.Conv2d(cp, 1, 1)
         self.ownership_out = nn.Conv2d(co, 1, 1)
+        if cfg.reply_head:
+            self.reply_out = nn.Conv2d(cp, 1, 1)
+            self.reply_pass = nn.Linear(cp + 1, 1)
+        if cfg.score_head:
+            self.score_conv = nn.Conv2d(c, cfg.score_channels, 1)
+            self.score_hidden = nn.Linear(3 * cfg.score_channels + 1, cfg.score_hidden)
+            self.score_out = nn.Linear(cfg.score_hidden, 2 * cfg.max_margin + 1)
+            nn.init.zeros_(self.score_out.weight)
+            nn.init.zeros_(self.score_out.bias)
 
     def trunk(self, raw, glob):
         stone = raw[:, 0]
@@ -214,14 +228,29 @@ class ArchNet(nn.Module):
                 x = self.pools[str(i)](x)
         return self.cfg.activation(self.final_norm(x))
 
-    def outputs(self, z):
+    def head_features(self, z):
         cp = self.cfg.policy_channels
         h = self.head(z)
         p, g, o = h[:, :cp], F.relu(h[:, cp : 2 * cp]), F.relu(h[:, 2 * cp :])
         pg = self.policy_global(pool(g))
         p = F.relu(p + pg[:, :cp, None, None])
         policy = torch.cat([self.policy_out(p).flatten(1), pg[:, cp:]], 1)
-        return policy, self.ownership_out(o).flatten(1)
+        return policy, self.ownership_out(o).flatten(1), p, pg
+
+    def outputs(self, z):
+        return self.head_features(z)[:2]
+
+    def training_outputs(self, z):
+        """(policy, ownership, reply logits or None, final-margin logits or None)."""
+        policy, ownership, p, pg = self.head_features(z)
+        reply = score = None
+        if self.cfg.reply_head:
+            reply = torch.cat([self.reply_out(p).flatten(1), self.reply_pass(pg)], 1)
+        if self.cfg.score_head:
+            margin = torch.tanh(ownership).mean(1, keepdim=True)
+            pooled = pool(F.relu(self.score_conv(z)))
+            score = self.score_out(F.silu(self.score_hidden(torch.cat([pooled, margin], 1))))
+        return policy, ownership, reply, score
 
     def forward(self, raw, glob):
         return self.outputs(self.trunk(raw, glob))
@@ -287,6 +316,12 @@ VARIANTS = {
     "rms_conv2_b6_chain_eyeish": ArchConfig(block="conv2", blocks=6, chain_blocks=(1, 3, 5), eyeish=True),
     "swiglu_b8_h144": ArchConfig(block="swiglu", blocks=8, hidden=144),
     "swiglu_b8_h144_chain": ArchConfig(block="swiglu", blocks=8, hidden=144, chain_blocks=(1, 3, 5, 7)),
+    "swiglu_b8_h144_chain_reply": ArchConfig(block="swiglu", blocks=8, hidden=144, chain_blocks=(1, 3, 5, 7),
+                                             reply_head=True),
+    "swiglu_b8_h144_chain_score": ArchConfig(block="swiglu", blocks=8, hidden=144, chain_blocks=(1, 3, 5, 7),
+                                             score_head=True),
+    "swiglu_b8_h144_chain_reply_score": ArchConfig(block="swiglu", blocks=8, hidden=144, chain_blocks=(1, 3, 5, 7),
+                                                   reply_head=True, score_head=True),
     "bottleneck_b8_c192": ArchConfig(block="bottleneck", channels=192, blocks=8, bottleneck=96, hidden=96),
     "bottleneck_b8_c192_chain": ArchConfig(block="bottleneck", channels=192, blocks=8, bottleneck=96, hidden=96,
                                            chain_blocks=(1, 3, 5, 7)),
