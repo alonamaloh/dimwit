@@ -87,6 +87,8 @@ class FakeEvaluator final : public search::InferenceBackend {
   double head_komi = 0;
   int head_size = 0;
   bool any_komi = false;
+  bool opponent_dead = false;  // The mover is predicted to own the opponent's stones.
+  int territory_point = -1;    // An empty point the mover is predicted to own.
 };
 
 class FakeLane final : public search::InferenceLane {
@@ -109,7 +111,9 @@ class FakeLane final : public search::InferenceLane {
       score_[i] = static_cast<float>(mover_margin(spatial(i), n_));
       const int16_t* stones = spatial(i);
       for (int p = 0; p < n_ * n_; ++p) {
-        ownership_[i * n_ * n_ + p] = stones[p] == 1 ? 4.0f : stones[p] == 2 ? -4.0f : 0.0f;
+        ownership_[i * n_ * n_ + p] = stones[p] == 1 ? 4.0f
+                                      : stones[p] == 2 ? (owner_.opponent_dead ? 4.0f : -4.0f)
+                                      : p == owner_.territory_point ? 4.0f : 0.0f;
       }
     }
   }
@@ -260,6 +264,29 @@ void test_scoring() {
   CHECK(ok(e, "final_status_list dead").empty());
   CHECK(ok(e, "final_status_list seki").empty());
   fails(e, "final_status_list maybe", "syntax error");
+  CHECK(ok(e, "final_status B2") == "alive");
+  CHECK(ok(e, "final_status C3") == "dame");
+  fails(e, "final_status pass", "syntax error");
+  fails(e, "final_status", "syntax error");
+  CHECK(ok(e, "known_command final_status") == "true");
+
+  // Dead stones are reported, and the score stays strict Tromp-Taylor.
+  FakeEvaluator dead_net;
+  dead_net.opponent_dead = true;
+  dead_net.territory_point = 12;  // The center, which every symmetry leaves in place.
+  Engine judged(dead_net, small(5, 0.5));
+  ok(judged, "play B B2");
+  ok(judged, "play W D4");
+  ok(judged, "play B C2");  // White to move, so Black's chain is the one predicted dead.
+  CHECK(ok(judged, "final_status C3") == "white_territory");
+  CHECK(ok(judged, "final_status B2") == "dead");
+  CHECK(ok(judged, "final_status C2") == "dead");
+  CHECK(ok(judged, "final_status D4") == "alive");
+  CHECK(ok(judged, "final_status_list alive") == "D4");
+  const std::string dead_list = ok(judged, "final_status_list dead");
+  CHECK(dead_list.find("B2") != std::string::npos && dead_list.find("C2") != std::string::npos);
+  CHECK(dead_list.find('\n') == std::string::npos);  // One chain, on one line.
+  CHECK(ok(judged, "final_score") == "B+0.5");  // Two stones to one, less komi.
 }
 
 void test_undo_and_turns() {

@@ -84,7 +84,12 @@ class Engine {
   Reply cmd_time_left(const std::vector<std::string>& args);
   Reply cmd_undo();
   Reply cmd_final_score() const;
+  Reply cmd_final_status(const std::vector<std::string>& args) const;
   Reply cmd_final_status_list(const std::vector<std::string>& args) const;
+  // The predicted owner of each point in [-1, 1], positive for Black, over all board symmetries.
+  std::vector<float> black_ownership() const;
+  // A chain's stones share one fate, so it is dead if its mean predicted ownership is against it.
+  bool chain_is_dead(const std::vector<float>& ownership, go::Point head) const;
   std::string board_text() const;
 
   void reset(int n);

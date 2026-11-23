@@ -1,6 +1,7 @@
 #include "gtp/gtp.h"
 
 #include "gtp/analysis.h"
+#include "nn/features.h"
 
 #include <algorithm>
 #include <cctype>
@@ -28,13 +29,14 @@ constexpr int kMinLagSamples = 10;
 // Frees the GPU if the next command never comes, as when the connection is lost.
 constexpr double kMaxPonderSeconds = 600.0;
 constexpr int kAnalysisMoves = 10;  // Candidate moves reported to the log and to CGOS.
+constexpr float kTerritoryOwnership = 0.5f;  // An empty point this far from zero is territory.
 
 constexpr const char* kCommands[] = {
     "protocol_version", "name",          "version",   "known_command", "list_commands",
     "quit",             "boardsize",     "clear_board", "komi",        "play",
     "genmove",          "reg_genmove",   "undo",      "showboard",     "final_score",
-    "final_status_list", "time_settings", "time_left", "cgos-gameover", "cgos-opponent_name",
-    "cgos-opponent_rating",
+    "final_status",     "final_status_list", "time_settings", "time_left", "cgos-gameover",
+    "cgos-opponent_name", "cgos-opponent_rating",
 };
 
 // Analysis is a diagnostic: a failure in it must never cost a move.
@@ -416,6 +418,7 @@ Engine::Reply Engine::dispatch(const std::string& command, const std::vector<std
   if (command == "undo") return cmd_undo();
   if (command == "showboard") return {true, board_text()};
   if (command == "final_score") return cmd_final_score();
+  if (command == "final_status") return cmd_final_status(args);
   if (command == "final_status_list") return cmd_final_status_list(args);
   if (command == "time_settings") return cmd_time_settings(args);
   if (command == "time_left") return cmd_time_left(args);
@@ -627,18 +630,69 @@ Engine::Reply Engine::cmd_final_score() const {
   return {true, (margin > 0 ? "B+" : "W+") + format_number(std::fabs(margin))};
 }
 
+std::vector<float> Engine::black_ownership() const {
+  const int area = n_ * n_;
+  const auto lane = backend_.create_lane(n_, nn::kNumSymmetries);
+  const nn::Symmetries symmetries(n_);
+  go::PointMask ko;
+  game_.superko_mask(ko);
+  for (int s = 0; s < nn::kNumSymmetries; ++s) {
+    nn::encode_raw(game_, ko, symmetries.get(s), lane->spatial(s), lane->global(s));
+  }
+  lane->forward(nn::kNumSymmetries);
+  const float sign = game_.to_move() == go::kBlack ? 1.0f : -1.0f;
+  std::vector<float> ownership(area, 0.0f);
+  for (int s = 0; s < nn::kNumSymmetries; ++s) {
+    const float* logits = lane->ownership(s);
+    if (logits == nullptr) throw std::runtime_error("the network gave no ownership");
+    const uint16_t* map = symmetries.get(s);
+    for (int i = 0; i < area; ++i) ownership[i] += sign * std::tanh(logits[map[i]]) / nn::kNumSymmetries;
+  }
+  return ownership;
+}
+
+bool Engine::chain_is_dead(const std::vector<float>& ownership, go::Point head) const {
+  const go::Board& board = game_.board();
+  const float sign = board.color(head) == go::kBlack ? 1.0f : -1.0f;
+  float total = 0;
+  go::Point stone = head;
+  do {
+    total += sign * ownership[go::point_index(stone, n_)];
+    stone = board.next_in_chain(stone);
+  } while (stone != head);
+  return total < 0;
+}
+
+// Reports the network's judgment for display. final_score stays strict Tromp-Taylor.
+Engine::Reply Engine::cmd_final_status(const std::vector<std::string>& args) const {
+  if (args.empty() || args.size() > 2) return {false, "syntax error"};  // GNU Go allows a seed.
+  const auto vertex = parse_vertex(args[0], n_);
+  if (!vertex || *vertex == go::kPass) return {false, "syntax error"};
+  const std::vector<float> ownership = black_ownership();
+  const go::Board& board = game_.board();
+  if (board.color(*vertex) != go::kEmpty) {
+    return {true, chain_is_dead(ownership, board.chain_head(*vertex)) ? "dead" : "alive"};
+  }
+  const float owner = ownership[go::point_index(*vertex, n_)];
+  return {true, owner >= kTerritoryOwnership    ? "black_territory"
+                : owner <= -kTerritoryOwnership ? "white_territory"
+                                                : "dame"};
+}
+
 Engine::Reply Engine::cmd_final_status_list(const std::vector<std::string>& args) const {
   if (args.size() != 1) return {false, "syntax error"};
   const std::string status = lower(args[0]);
-  if (status == "dead" || status == "seki") return {true, ""};  // Tromp-Taylor: all stones live.
-  if (status != "alive") return {false, "syntax error"};
+  if (status == "seki") return {true, ""};  // Seki stones survive, so the head calls them alive.
+  if (status != "alive" && status != "dead") return {false, "syntax error"};
 
+  const std::vector<float> ownership = black_ownership();
   std::string out;
   const go::Board& board = game_.board();
   for (int y = 0; y < n_; ++y) {
     for (int x = 0; x < n_; ++x) {
       const go::Point p = go::make_point(x, y);
       if (board.color(p) == go::kEmpty || board.chain_head(p) != p) continue;
+      if (chain_is_dead(ownership, p) != (status == "dead")) continue;
       if (!out.empty()) out += '\n';
       go::Point s = p;
       bool first = true;
