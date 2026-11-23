@@ -10,6 +10,7 @@ previous training state stays in latest_before_<variant>.pt.
 """
 import argparse
 import copy
+import json
 import shutil
 import sys
 from collections import deque
@@ -102,6 +103,9 @@ def main():
                  best=str(candidate), rating_points=state["rating_points"] + margin, **counters)
     state["best_history"].append(str(candidate))
     T.save_state(run, model, ema, optimizer, state, grad_norms)
+    # These gates run outside a generation, so the progress charts read them from here.
+    with open(run / "network_switches.jsonl", "a") as f:
+        f.write(json.dumps({"generation": state["generation"], "variant": variant, "gate": gate}) + "\n")
     print(f"{run} now uses {variant}, net {state['net_version']}, at generation {state['generation']}", flush=True)
 
 
