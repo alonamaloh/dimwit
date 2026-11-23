@@ -14,6 +14,7 @@ runs/
 *.pt
 *.bin
 !deploy/cgos/net.bin
+!deploy/cgos/net_00344.bin
 
 # Local tool state
 .claude/
