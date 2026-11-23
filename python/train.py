@@ -35,6 +35,7 @@ sys.path.insert(0, str(ROOT / "python"))
 from gonet.arch import VARIANTS, ArchNet, RMSNorm, export_gated  # noqa: E402
 from gonet.data import read_file  # noqa: E402
 from gonet.model import Config, Net, expected_score, export_weights  # noqa: E402
+from gonet.targets import threshold_loss  # noqa: E402
 
 BATCH = 512
 LR = 0.05
@@ -43,6 +44,8 @@ LR_WARMUP_SAMPLES = 1_000_000
 MOMENTUM = 0.9
 WEIGHT_DECAY = 3e-5
 OWNERSHIP_WEIGHT = 1.5
+REPLY_WEIGHT = 0.15
+SCORE_WEIGHT = 0.02
 EMA_DECAY = 0.999
 TRAIN_SAMPLES_PER_ROW = 4
 MAX_ROWS_PER_GAME = 64
@@ -85,12 +88,15 @@ class Replay:
         self.visits = np.zeros((capacity, n * n + 1), np.uint16)
         self.ownership = np.zeros((capacity, n, n), np.int8)
         self.prev_pass = np.zeros(capacity, np.uint8)
+        self.reply = np.zeros((capacity, n * n + 1), np.uint16)
         self.head = self.size = 0
 
-    def add(self, rows):
+    def add(self, rows, reply=None):
+        """Adds rows, with the next position's search visits if the network has a reply head."""
         count = len(rows)
         if count > self.capacity:
             rows, count = rows[-self.capacity:], self.capacity
+            reply = None if reply is None else reply[-self.capacity:]
         first = min(count, self.capacity - self.head)
         for start, length, at in ((0, first, self.head), (first, count - first, 0)):
             if length == 0:
@@ -100,6 +106,8 @@ class Replay:
             self.visits[at:at + length] = part["visits"]
             self.ownership[at:at + length] = part["ownership"]
             self.prev_pass[at:at + length] = part["prev_pass"]
+            if reply is not None:
+                self.reply[at:at + length] = reply[start:start + length]
         self.head = (self.head + count) % self.capacity
         self.size = min(self.size + count, self.capacity)
 
@@ -107,6 +115,25 @@ class Replay:
         offsets = rng.integers(0, min(window, self.size), count)
         index = (self.head - 1 - offsets) % self.capacity
         return self.raw[index], self.visits[index], self.ownership[index], self.prev_pass[index]
+
+    def sample_with_reply(self, count, window, rng):
+        offsets = rng.integers(0, min(window, self.size), count)
+        index = (self.head - 1 - offsets) % self.capacity
+        return self.raw[index], self.visits[index], self.ownership[index], self.prev_pass[index], self.reply[index]
+
+
+def next_visits(path, rows):
+    """The stored search visits of the position after each row. All zeros if there is none."""
+    data = np.concatenate([read_file(f)[1] for f in sorted(path.glob("*.gosp"))])
+    keys = (data["game_id"].astype(np.uint64) << np.uint64(16)) | data["move_number"].astype(np.uint64)
+    order = np.argsort(keys)
+    keys = keys[order]
+    wanted = ((rows["game_id"].astype(np.uint64) << np.uint64(16)) |
+              rows["move_number"].astype(np.uint64)) + np.uint64(1)
+    at = np.minimum(np.searchsorted(keys, wanted), len(keys) - 1)
+    reply = data["visits"][order[at]].copy()
+    reply[keys[at] != wanted] = 0
+    return reply
 
 
 def load_generation(path, generation, rng):
@@ -159,11 +186,44 @@ def to_batch(raw, visits, ownership, prev_pass, device, augment):
     return raw, glob, policy, own.flatten(1)
 
 
+def to_aux_batch(raw, visits, ownership, prev_pass, reply, device, augment):
+    """Like to_batch, with the reply target under the same symmetries."""
+    raw = torch.from_numpy(raw).to(device, non_blocking=True)
+    visits = torch.from_numpy(visits.astype(np.float32)).to(device, non_blocking=True)
+    reply = torch.from_numpy(reply.astype(np.float32)).to(device, non_blocking=True)
+    own = torch.from_numpy(ownership.astype(np.float32)).to(device, non_blocking=True)
+    glob = torch.from_numpy(prev_pass.astype(np.float32)).to(device, non_blocking=True)[:, None]
+    policy = visits / visits.sum(1, keepdim=True)
+    has_reply = reply.sum(1) > 0
+    reply = reply / reply.sum(1, keepdim=True).clamp_min(1)
+    if augment:
+        n = raw.shape[-1]
+        board = policy[:, :-1].reshape(-1, n, n)
+        reply_board = reply[:, :-1].reshape(-1, n, n)
+        for s, idx in enumerate(torch.arange(len(raw), device=device).chunk(8)):
+            for tensor in (raw, board, reply_board, own):
+                part = tensor[idx]
+                if s & 4:
+                    part = part.transpose(-1, -2)
+                if s & 1:
+                    part = part.flip(-1)
+                if s & 2:
+                    part = part.flip(-2)
+                tensor[idx] = part
+        policy = torch.cat([board.flatten(1), policy[:, -1:]], 1)
+        reply = torch.cat([reply_board.flatten(1), reply[:, -1:]], 1)
+    return raw, glob, policy, own.flatten(1), reply, has_reply
+
+
 def losses(policy_logits, own_logits, policy, own):
     policy_ce = -(policy * F.log_softmax(policy_logits, 1)).sum(1).mean()
     # Optimum at tanh(logit) = E[owner], so the summed ownership is the expected score.
     own_ce = F.binary_cross_entropy_with_logits(2 * own_logits, (1 + own) / 2)
     return policy_ce, own_ce
+
+
+def reply_loss(logits, target, has_reply):
+    return -((target * F.log_softmax(logits, 1)).sum(1) * has_reply).sum() / has_reply.sum().clamp_min(1)
 
 
 @torch.no_grad()
@@ -200,9 +260,16 @@ def export_net(model, path):
     (export_gated if isinstance(model, ArchNet) else export_weights)(model, path)
 
 
+def has_aux_heads(model):
+    return isinstance(model, ArchNet) and (model.cfg.reply_head or model.cfg.score_head)
+
+
 def param_groups(model):
     """Weight decay on weights only: not norms, biases, or the output layers."""
     output_layers = {model.policy_out, model.ownership_out}
+    for name in ("reply_out", "reply_pass", "score_out"):
+        if hasattr(model, name):
+            output_layers.add(getattr(model, name))
     decay, no_decay = [], []
     for module in model.modules():
         for name, param in module.named_parameters(recurse=False):
@@ -242,7 +309,8 @@ def reestimate_batch_norm(model, replay, window, rng, device):
 
 def train_steps(model, ema, optimizer, replay, window, steps, state, grad_norms, rng, device):
     model.train()
-    totals = np.zeros(2)
+    aux = has_aux_heads(model)
+    totals = np.zeros(4)
     clipped = 0
     params = list(model.parameters())
     for _ in range(steps):
@@ -251,10 +319,23 @@ def train_steps(model, ema, optimizer, replay, window, steps, state, grad_norms,
         for group in optimizer.param_groups:
             group["lr"] = lr
 
-        raw, glob, policy, own = to_batch(*replay.sample(BATCH, window, rng), device, True)
-        policy_logits, own_logits = model(raw, glob)
+        reply_logits = score_logits = None
+        if aux:
+            raw, glob, policy, own, reply, has_reply = to_aux_batch(
+                *replay.sample_with_reply(BATCH, window, rng), device, True)
+            policy_logits, own_logits, reply_logits, score_logits = model.training_outputs(model.trunk(raw, glob))
+        else:
+            raw, glob, policy, own = to_batch(*replay.sample(BATCH, window, rng), device, True)
+            policy_logits, own_logits = model(raw, glob)
         policy_ce, own_ce = losses(policy_logits, own_logits, policy, own)
         loss = policy_ce + OWNERSHIP_WEIGHT * own_ce
+        reply_ce = score_nll = torch.zeros((), device=device)
+        if reply_logits is not None:
+            reply_ce = reply_loss(reply_logits, reply, has_reply)
+            loss = loss + REPLY_WEIGHT * reply_ce
+        if score_logits is not None:
+            score_nll = threshold_loss(score_logits, own.sum(1))
+            loss = loss + SCORE_WEIGHT * score_nll
         if not torch.isfinite(loss):
             raise RuntimeError(f"non-finite loss at step {state['steps']}")
 
@@ -269,9 +350,12 @@ def train_steps(model, ema, optimizer, replay, window, steps, state, grad_norms,
 
         state["steps"] += 1
         state["samples_trained"] += BATCH
-        totals += (policy_ce.item(), own_ce.item())
-    return {"train_policy_ce": totals[0] / steps, "train_ownership_ce": totals[1] / steps,
-            "clip_rate": clipped / steps, "grad_norm": float(np.median(grad_norms))}
+        totals += (policy_ce.item(), own_ce.item(), reply_ce.item(), score_nll.item())
+    result = {"train_policy_ce": totals[0] / steps, "train_ownership_ce": totals[1] / steps,
+              "clip_rate": clipped / steps, "grad_norm": float(np.median(grad_norms))}
+    if aux:
+        result.update(train_reply_ce=totals[2] / steps, train_score_nll=totals[3] / steps)
+    return result
 
 
 def run_logged(command, log_path):
@@ -308,12 +392,13 @@ def reload_replay(run, replay, holdout, state, base, rng):
         path = run / "data" / f"gen_{generation:05d}"
         if not path.exists():
             break
-        parts.append(load_generation(path, generation, rng))
-        count += len(parts[-1][0])
+        train_rows, held_rows = load_generation(path, generation, rng)
+        parts.append((train_rows, held_rows, next_visits(path, train_rows)))
+        count += len(train_rows)
         if count >= wanted:
             break
-    for train_rows, held_rows in reversed(parts):
-        replay.add(train_rows)
+    for train_rows, held_rows, reply in reversed(parts):
+        replay.add(train_rows, reply)
         holdout.add(held_rows)
     return count
 
@@ -432,7 +517,7 @@ def main():
 
         train_rows, held_rows = load_generation(final, generation, rng)
         newest = evaluate(ema, train_rows, device) if state["net_version"] > 0 else None
-        replay.add(train_rows)
+        replay.add(train_rows, next_visits(final, train_rows))
         holdout.add(held_rows)
         state["rows_total"] += len(train_rows)
         state["bucket"] += TRAIN_SAMPLES_PER_ROW * len(train_rows)

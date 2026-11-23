@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Moves a stopped ladder onto a network trained by arch_replay.
+"""Moves a stopped ladder onto a network trained by arch_replay or aux_replay.
 
 The network first trains on the generations it has not seen, at the ladder's usual rate, then
 plays the usual gate against the ladder's best network. The run changes only if it passes. The
@@ -32,7 +32,7 @@ def report(label, result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run", type=Path, required=True)
-    parser.add_argument("--net", type=Path, required=True, help="net.pt from arch_replay")
+    parser.add_argument("--net", type=Path, required=True, help="net.pt from arch_replay or aux_replay")
     parser.add_argument("--size", type=int, default=9)
     parser.add_argument("--min-rows", type=int, default=100_000)
     parser.add_argument("--match-pairs", type=int, default=100)
@@ -74,8 +74,9 @@ def main():
 
     counters = {"steps": state["steps"], "samples_trained": state["samples_trained"]}
     for generation in range(first_unseen, state["generation"]):
-        rows, held = T.load_generation(run / "data" / f"gen_{generation:05d}", generation, rng)
-        replay.add(rows)
+        path = run / "data" / f"gen_{generation:05d}"
+        rows, held = T.load_generation(path, generation, rng)
+        replay.add(rows, T.next_visits(path, rows))
         holdout.add(held)
         steps = T.TRAIN_SAMPLES_PER_ROW * len(rows) // T.BATCH
         info = T.train_steps(model, ema, optimizer, replay, window, steps, counters, grad_norms, rng, device)
