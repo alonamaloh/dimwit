@@ -1,0 +1,166 @@
+#!/usr/bin/env python
+"""Compares a wider and a deeper network with the ladder's current size, on the ladder's games.
+
+Waits for the ladder to stop after --through, trains the three networks from scratch on the same
+games, measures their search speed, and plays every pairing at equal visits and at equal time.
+Equal time gives each network visits in proportion to its measured speed. The ladder then restarts
+on its current network, even if a step failed. Running the command again skips finished steps.
+
+  python python/tools/size_test.py --run runs/main --out runs/size_test --through 344
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "python"))
+
+from gonet.arch import VARIANTS, ArchNet, export_gated  # noqa: E402
+
+ARMS = {
+    "control": "swiglu_b8_h144_chain_reply_score",
+    "wider": "swiglu_b8_c128_h192_chain_reply_score",
+    "deeper": "swiglu_b14_h144_chain_reply_score",
+}
+PAIRINGS = (("wider", "control"), ("deeper", "control"), ("wider", "deeper"))
+LADDER_PATTERN = r"^\.venv/bin/python -u python/train\.py"
+
+
+def ladder_running():
+    return subprocess.run(["pgrep", "-f", LADDER_PATTERN], capture_output=True).returncode == 0
+
+
+def wait_for_ladder(run, through):
+    while True:
+        state = json.loads((run / "state.json").read_text())
+        if state["generation"] > through and not ladder_running():
+            return
+        if not ladder_running():
+            raise RuntimeError(f"the ladder stopped at generation {state['generation']}, before {through}")
+        time.sleep(5)
+
+
+def resume_ladder(run):
+    if ladder_running():
+        return
+    (run / "STOP").unlink(missing_ok=True)
+    with open(run / "train.log", "a") as log:
+        subprocess.Popen([".venv/bin/python", "-u", "python/train.py", "--run", str(run.resolve().relative_to(ROOT)),
+                          "--full-visits", "1600", "--cheap-visits", "320"],
+                         cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    print("ladder restarted", flush=True)
+
+
+def train(args, name):
+    out = args.out / name
+    if (out / "net.pt").exists():
+        return
+    print(f"training {name}", flush=True)
+    command = [sys.executable, "-u", ROOT / "python" / "tools" / "aux_replay.py", "--source", args.run,
+               "--variant", ARMS[name], "--out", out, "--first-gen", args.first_gen, "--through", args.through,
+               "--holdout-from", args.holdout_from, "--min-rows", args.min_rows, "--seed", args.seed]
+    with open(args.out / f"{name}.log", "w") as log:
+        subprocess.run(list(map(str, command)), cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
+
+
+def export(args, name):
+    path = args.out / "bins" / f"{name}.bin"
+    if not path.exists():
+        path.parent.mkdir(exist_ok=True)
+        checkpoint = torch.load(args.out / name / "net.pt", map_location="cpu", weights_only=False)
+        model = ArchNet(VARIANTS[checkpoint["variant"]])
+        model.load_state_dict(checkpoint["ema"])
+        tmp = path.with_suffix(".tmp")
+        export_gated(model, tmp)
+        os.replace(tmp, path)
+    return path
+
+
+def play(args, label, a, b, visits_a, visits_b, seed):
+    folder = args.out / "matches"
+    folder.mkdir(exist_ok=True)
+    path = folder / f"{label}.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    tmp = path.with_suffix(".tmp")
+    command = [args.match, "--a", a, "--b", b, "--size", 9, "--pairs", args.speed_pairs if label.startswith("speed_")
+               else args.pairs, "--visits", visits_a, "--visits-b", visits_b, "--workers", args.workers,
+               "--batch", args.batch, "--seed", seed, "--json", tmp]
+    with open(folder / f"{label}.log", "w") as log:
+        subprocess.run(list(map(str, command)), cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
+    os.replace(tmp, path)
+    return json.loads(path.read_text())
+
+
+def speed(args, name, weights):
+    """Visits per second with the network playing itself."""
+    r = play(args, f"speed_{name}", weights, weights, args.speed_visits, args.speed_visits, args.seed)
+    return r["games"] * r["mean_moves"] * args.speed_visits / r["seconds"]
+
+
+def run_test(args):
+    args.out.mkdir(parents=True, exist_ok=True)
+    if args.wait:
+        print(f"waiting for the ladder to finish generation {args.through}", flush=True)
+        wait_for_ladder(args.run, args.through)
+    for name in ARMS:
+        train(args, name)
+    bins = {name: export(args, name) for name in ARMS}
+    rates = {name: speed(args, name, bins[name]) for name in ARMS}
+    timed = {name: max(1, round(args.visits * rates[name] / rates["control"])) for name in ARMS}
+    print("visits/s", {k: round(v) for k, v in rates.items()}, "equal-time visits", timed, flush=True)
+
+    report = {"through": args.through, "visits": args.visits, "visits_per_second": rates, "equal_time_visits": timed,
+              "networks": {}, "matches": {}}
+    for name, variant in ARMS.items():
+        result = json.loads((args.out / name / "result.json").read_text())
+        report["networks"][name] = {"variant": variant, **result}
+    for index, (a, b) in enumerate(PAIRINGS):
+        seed = args.seed * 1000 + index
+        for kind, visits_a, visits_b in (("equal_visits", args.visits, args.visits),
+                                         ("equal_time", timed[a], timed[b])):
+            label = f"{a}_vs_{b}_{kind}"
+            result = play(args, label, bins[a], bins[b], visits_a, visits_b, seed)
+            report["matches"][label] = {"visits_a": visits_a, "visits_b": visits_b, **result}
+            print(f"{label} ({visits_a} vs {visits_b} visits): {result['mean_margin_a']:+.2f} +/- "
+                  f"{result['standard_error']:.2f}, {result['wins_a']}-{result['wins_b']}-{result['draws']}",
+                  flush=True)
+            (args.out / "report.json").write_text(json.dumps(report, indent=1) + "\n")
+    print("finished", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--run", type=Path, default=ROOT / "runs" / "main")
+    parser.add_argument("--out", type=Path, default=ROOT / "runs" / "size_test")
+    parser.add_argument("--through", type=int, default=344)
+    parser.add_argument("--first-gen", type=int, default=10)
+    parser.add_argument("--holdout-from", type=int, default=309)
+    parser.add_argument("--min-rows", type=int, default=100_000)
+    parser.add_argument("--match", type=Path, default=ROOT / "build-play" / "match")
+    parser.add_argument("--pairs", type=int, default=200)
+    parser.add_argument("--visits", type=int, default=800)
+    parser.add_argument("--speed-pairs", type=int, default=30)
+    parser.add_argument("--speed-visits", type=int, default=400)
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--batch", type=int, default=64)
+    parser.add_argument("--seed", type=int, default=5)
+    parser.add_argument("--no-wait", dest="wait", action="store_false")
+    parser.add_argument("--no-resume", dest="resume", action="store_false")
+    args = parser.parse_args()
+    args.run, args.out = args.run.resolve(), args.out.resolve()
+    try:
+        run_test(args)
+    finally:
+        if args.resume:
+            resume_ladder(args.run)
+
+
+if __name__ == "__main__":
+    main()

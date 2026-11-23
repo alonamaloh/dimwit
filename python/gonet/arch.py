@@ -36,6 +36,7 @@ class ArchConfig:
     max_margin: int = 81
     score_channels: int = 32
     score_hidden: int = 256
+    gpool_at: tuple = ()  # Blocks followed by global pooling. Empty means the middle and the last.
 
     @property
     def num_features(self):
@@ -47,8 +48,7 @@ class ArchConfig:
 
     @property
     def gpool_blocks(self):
-        """Global pooling follows the middle and the last block."""
-        return (self.blocks // 2 - 1, self.blocks - 1)
+        return self.gpool_at or (self.blocks // 2 - 1, self.blocks - 1)
 
     def block_macs(self):
         """Multiplications per board point for one residual block."""
@@ -396,7 +396,12 @@ VARIANTS = {
                                              score_head=True),
     "swiglu_b8_h144_chain_reply_score": ArchConfig(block="swiglu", blocks=8, hidden=144, chain_blocks=(1, 3, 5, 7),
                                                    reply_head=True, score_head=True),
-    "bottleneck_b8_c192": ArchConfig(block="bottleneck", channels=192, blocks=8, bottleneck=96, hidden=96),
+    "swiglu_b8_c128_h192_chain_reply_score": ArchConfig(block="swiglu", channels=128, blocks=8, hidden=192,
+                                                        chain_blocks=(1, 3, 5, 7), reply_head=True, score_head=True),
+    "swiglu_b14_h144_chain_reply_score": ArchConfig(block="swiglu", blocks=14, hidden=144,
+                                                    chain_blocks=(1, 3, 5, 7, 9, 11, 13), gpool_at=(3, 7, 11, 13),
+                                                    reply_head=True, score_head=True),
+    "bottleneck_b8_c192":ArchConfig(block="bottleneck", channels=192, blocks=8, bottleneck=96, hidden=96),
     "bottleneck_b8_c192_chain": ArchConfig(block="bottleneck", channels=192, blocks=8, bottleneck=96, hidden=96,
                                            chain_blocks=(1, 3, 5, 7)),
     "reglu_b8_h144": ArchConfig(block="reglu", blocks=8, hidden=144),

@@ -118,7 +118,8 @@ def main():
     device = "cuda"
     torch.manual_seed(13)
     failed = False
-    for variant in ("swiglu_b8_h144", "swiglu_b8_h144_chain", "swiglu_b8_h144_chain_reply_score"):
+    for variant in ("swiglu_b8_h144", "swiglu_b8_h144_chain", "swiglu_b8_h144_chain_reply_score",
+                    "swiglu_b8_c128_h192_chain_reply_score", "swiglu_b14_h144_chain_reply_score"):
         print(f"random {variant}:", flush=True)
         failed |= compare(randomized(variant, device), args.parity, device)
     for path in args.trained:
