@@ -39,6 +39,8 @@ def main():
     parser.add_argument("--match-pairs", type=int, default=100)
     parser.add_argument("--match-visits", type=int, default=100)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--policy-temperature", type=float, default=1.0, help="the ladder's gate setting")
+    parser.add_argument("--uniform-prior", type=float, default=0.0, help="the ladder's gate setting")
     args = parser.parse_args()
 
     run = args.run
