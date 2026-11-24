@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Play dimwit</title>
+<link rel="stylesheet" href="play.css">
+<script src="play.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <h1>dimwit</h1>
+    <p id="status" class="status" aria-live="polite">Connecting…</p>
+  </header>
+  <div id="board" class="board"></div>
+  <p id="estimate" class="estimate"></p>
+  <p id="captures" class="captures"></p>
+  <div class="controls">
+    <button id="pass" type="button">Pass</button>
+    <button id="undo" type="button">Undo</button>
+    <button id="resign" type="button">Resign</button>
+    <button id="territory" type="button" aria-pressed="false">Territory</button>
+  </div>
+  <div class="newgame">
+    <span>New game</span>
+    <button id="new-black" type="button">Play Black</button>
+    <button id="new-white" type="button">Play White</button>
+  </div>
+  <p id="note" class="note"></p>
+</main>
+</body>
+</html>

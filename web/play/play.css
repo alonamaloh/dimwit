@@ -1,0 +1,92 @@
+:root {
+  --page: #f4f1ea;
+  --ink: #1d1b18;
+  --muted: #6b655c;
+  --wood: #dcb05e;
+  --wood-edge: #b98d3e;
+  --line: #3a2b12;
+  --button: #ffffff;
+  --button-ink: #1d1b18;
+  --button-border: #cfc6b6;
+  --accent: #2f6fdb;
+  --danger: #b3261e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #191816;
+    --ink: #ece8e1;
+    --muted: #a59e93;
+    --button: #2a2825;
+    --button-ink: #ece8e1;
+    --button-border: #4a4640;
+    --accent: #7aa7ff;
+    --danger: #ff8a80;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--page);
+  color: var(--ink);
+  font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+}
+main {
+  max-width: 520px;
+  margin: 0 auto;
+  padding: max(12px, env(safe-area-inset-top)) 16px max(20px, env(safe-area-inset-bottom));
+}
+header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+h1 { font-size: 1.4rem; margin: 4px 0 8px; letter-spacing: 0.02em; }
+.status { margin: 0; font-weight: 600; text-align: right; }
+.status.thinking { color: var(--accent); }
+.status.error { color: var(--danger); }
+
+.board {
+  width: 100%;
+  aspect-ratio: 1;
+  border-radius: 6px;
+  background: var(--wood);
+  box-shadow: inset 0 0 0 2px var(--wood-edge), 0 2px 8px rgba(0, 0, 0, 0.25);
+  touch-action: manipulation;
+  user-select: none;
+}
+.board svg { display: block; width: 100%; height: 100%; }
+.grid { stroke: var(--line); stroke-width: 0.25; }
+.star { fill: var(--line); }
+.coord { fill: var(--line); font-size: 2.6px; text-anchor: middle; dominant-baseline: central; opacity: 0.75; }
+.stone-B { fill: #111; stroke: #000; stroke-width: 0.3; }
+.stone-W { fill: #fafafa; stroke: #555; stroke-width: 0.3; }
+.stone.pending { opacity: 0.55; }
+.stone.dead { opacity: 0.45; }
+.last-B { fill: none; stroke: #fff; stroke-width: 0.6; }
+.last-W { fill: none; stroke: #111; stroke-width: 0.6; }
+.own-B { fill: #000; }
+.own-W { fill: #fff; }
+.cross { stroke: var(--danger); stroke-width: 0.7; stroke-linecap: round; }
+
+.estimate, .captures { margin: 10px 2px 0; color: var(--muted); }
+.estimate strong { color: var(--ink); }
+.controls, .newgame {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+  align-items: center;
+}
+.newgame span { color: var(--muted); margin-right: 4px; }
+button {
+  flex: 1 1 0;
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 1px solid var(--button-border);
+  border-radius: 10px;
+  background: var(--button);
+  color: var(--button-ink);
+  font: inherit;
+  font-weight: 600;
+}
+button:disabled { opacity: 0.45; }
+button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.note { margin-top: 16px; font-size: 0.85rem; color: var(--muted); }
