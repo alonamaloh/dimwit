@@ -1,12 +1,14 @@
 #!/usr/bin/env python
-"""Fits the final-margin head on a frozen exported network, so the engine can play with K > 0.
+"""Adds the final-margin head to an exported network, so the engine can play with K > 0.
 
 Ladder exports leave this head out. The policy, ownership and shared layers stay exactly as they
-are in --weights. The head starts from the one in --init and trains on the given generations. The
-output also stores the margin scale C, measured at --komi on held-out games.
+are in --weights. The head is the one the ladder trained, taken from --init, which must then hold
+the same network. With --epochs, the head is also fine-tuned on the given generations. The output
+stores the margin scale C, measured at --komi on held-out games from those generations.
 
-  python python/tools/fit_margin_head.py --weights runs/main/nets/net_00307.bin \
-      --first-gen 272 --through 307 --out runs/margin_head/net_00307
+  python python/tools/fit_margin_head.py --weights runs/main/nets/net_00353.bin \
+      --variant swiglu_b14_h144_chain_reply_score --first-gen 317 --through 352 \
+      --out runs/margin_head/net_00353
 """
 import argparse
 import json
@@ -67,7 +69,7 @@ def main():
     parser.add_argument("--source", type=Path, default=ROOT / "runs" / "main")
     parser.add_argument("--first-gen", type=int, required=True)
     parser.add_argument("--through", type=int, required=True)
-    parser.add_argument("--epochs", type=float, default=2)
+    parser.add_argument("--epochs", type=float, default=0, help="fine-tuning; 0 keeps the ladder's head")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--komi", type=float, default=7)
     parser.add_argument("--seed", type=int, default=1)
@@ -83,6 +85,12 @@ def main():
     if not same_as_source(model, args.weights):
         sys.exit("the loaded network does not reproduce the source file")
     start = torch.load(args.init, map_location=device, weights_only=False)["ema"]
+    if args.epochs == 0:
+        source = ArchNet(VARIANTS[args.variant]).to(device).eval()
+        source.load_state_dict(start)
+        if not same_as_source(source, args.weights):
+            sys.exit("--init holds a different network, so its head does not belong to --weights. "
+                     "Pass the matching checkpoint, or fine-tune the head with --epochs.")
     model.load_state_dict({k: v for k, v in start.items() if k.startswith(HEAD_PREFIXES)}, strict=False)
     head = [p for name, p in model.named_parameters() if name.startswith(HEAD_PREFIXES)]
     for name, param in model.named_parameters():
@@ -92,12 +100,14 @@ def main():
     for generation in range(args.first_gen, args.through + 1):
         rows, held = T.load_generation(args.source / "data" / f"gen_{generation:05d}", generation,
                                        np.random.default_rng(generation))
-        train_parts.append(rows)
+        if args.epochs > 0:
+            train_parts.append(rows)
         held_parts.append(held)
     total = sum(map(len, train_parts))
-    replay = T.Replay(9, total)
-    for rows in train_parts:
-        replay.add(rows)
+    if total:
+        replay = T.Replay(9, total)
+        for rows in train_parts:
+            replay.add(rows)
     held = np.concatenate(held_parts)
     del train_parts, held_parts
     no_reply = np.zeros((len(held), 82), np.uint16)
