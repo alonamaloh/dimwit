@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Builds the engine and prepares a CGOS bot on this machine. It never connects to the server.
 #
-#   deploy/cgos/setup.sh BOT_NAME [BOT_DIR]
+#   [NET=FILE.bin] [ENGINE_FLAGS="..."] deploy/cgos/setup.sh BOT_NAME [BOT_DIR]
+#
+# NET picks the network in deploy/cgos. By default it is the one this bot used last time, or
+# net.bin for a new bot. ENGINE_FLAGS adds engine options to a new bot's config.
 #
 # Run it again after `git pull` to update the engine and network. An existing config, including
 # its password, is kept.
@@ -37,6 +40,20 @@ if pgrep -f -- "$BOT/gtp --weights" >/dev/null; then
   exit 1
 fi
 
+NET_FILE=${NET:-}
+if [[ -z $NET_FILE && -e $BOT/net.source ]]; then NET_FILE=$(<"$BOT/net.source"); fi
+NET_FILE=${NET_FILE:-net.bin}
+if [[ ! $NET_FILE =~ ^[A-Za-z0-9_.-]+\.bin$ || ! -f $HERE/$NET_FILE ]]; then
+  echo "there is no network $NET_FILE in $HERE" >&2
+  exit 2
+fi
+ENGINE_FLAGS=${ENGINE_FLAGS:-}
+flags_pattern='^[A-Za-z0-9 ._=-]*$'
+if [[ ! $ENGINE_FLAGS =~ $flags_pattern ]]; then
+  echo "ENGINE_FLAGS may use only letters, digits, spaces, '.', '_', '=' and '-'" >&2
+  exit 2
+fi
+
 echo "Building the engine for this machine's CPU and GPU..."
 generator=()
 if command -v ninja >/dev/null; then generator=(-G Ninja); fi
@@ -56,12 +73,16 @@ chmod 700 "$BOT"
 mkdir -p "$BOT/analysis" "$BOT/log" "$BOT/sgf"
 install -m 755 "$ROOT/build-cgos/gtp" "$BOT/gtp.new"
 mv -f "$BOT/gtp.new" "$BOT/gtp"
-install -m 600 "$HERE/net.bin" "$BOT/net.bin.new"
+install -m 600 "$HERE/$NET_FILE" "$BOT/net.bin.new"
 mv -f "$BOT/net.bin.new" "$BOT/net.bin"
+echo "$NET_FILE" > "$BOT/net.source"
 rm -f "$BOT/kill.txt"  # The client leaves it behind, and it would end the next launch.
 
 if [[ -e $BOT/dimwit.cfg ]]; then
   echo "Keeping the existing config."
+  if [[ -n $ENGINE_FLAGS ]]; then
+    echo "ENGINE_FLAGS only apply to a new config, so they were not added." >&2
+  fi
 else
   read -rsp "CGOS password for $NAME: " PASSWORD
   echo >&2
@@ -83,7 +104,7 @@ Common:
 
 GTPEngine:
   Name = $NAME
-  CommandLine = $BOT/gtp --weights $BOT/net.bin --komi 7 --win-weight 20 --seed 1 --ponder 1$tree_limit --analysis-dir $BOT/analysis --send-analysis 1
+  CommandLine = $BOT/gtp --weights $BOT/net.bin --komi 7 --win-weight 20 --seed 1 --ponder 1$tree_limit${ENGINE_FLAGS:+ $ENGINE_FLAGS} --analysis-dir $BOT/analysis --send-analysis 1
   ServerHost = $SERVER_HOST
   ServerPort = $SERVER_PORT
   ServerUser = $NAME
@@ -97,7 +118,7 @@ fi
 
 cat <<EOF
 
-Ready. Nothing has connected to CGOS.
+Ready with network $NET_FILE. Nothing has connected to CGOS.
   Start:  cd $BOT && python3 $CLIENT/client-python/src/cgosclient.py dimwit.cfg
   Stop after the current game:  touch $BOT/kill.txt
   Viewer: python3 $ROOT/python/tools/watch.py --dir $BOT/analysis

@@ -17,6 +17,14 @@ local viewer.
 
 To update, stop the bot, then run `git pull && deploy/cgos/setup.sh BOT_NAME`.
 
+To play a different network from this directory, name it in `NET` the first time. Later runs
+keep using it. `ENGINE_FLAGS` adds engine options when the config is first written:
+
+```
+NET=net_00375_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prior 0.02" \
+    deploy/cgos/setup.sh dimwit-375
+```
+
 - Run a given bot name on only one machine at a time.
 - Use a new name when the network or the hardware changes, because CGOS ratings assume that a
   name keeps the same strength.
