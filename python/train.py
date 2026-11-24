@@ -367,11 +367,19 @@ def run_logged(command, log_path):
                        start_new_session=True)
 
 
+def search_flags(args):
+    """Prior settings for self-play and matches. The defaults leave the engine's search unchanged."""
+    temperature, uniform = getattr(args, "policy_temperature", 1.0), getattr(args, "uniform_prior", 0.0)
+    if temperature == 1.0 and uniform == 0.0:
+        return []
+    return ["--policy-temperature", temperature, "--uniform-prior", uniform]
+
+
 def play_match(run, a, b, args, seed):
     out = run / "match.json"
     run_logged([ROOT / "build" / "match", "--a", a, "--b", b, "--size", args.size,
                 "--pairs", args.match_pairs, "--visits", args.match_visits, "--seed", seed,
-                "--json", out], run / "match.log")
+                *search_flags(args), "--json", out], run / "match.log")
     return json.loads(out.read_text())
 
 
@@ -433,6 +441,10 @@ def main():
     parser.add_argument("--match-pairs", type=int, default=100)
     parser.add_argument("--match-visits", type=int, default=100)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--policy-temperature", type=float, default=1.0,
+                        help="softens the priors in self-play and matches")
+    parser.add_argument("--uniform-prior", type=float, default=0.0,
+                        help="share of each node's prior spread evenly over legal moves")
     args = parser.parse_args()
 
     run = args.run
@@ -510,7 +522,7 @@ def main():
         run_logged([ROOT / "build" / "selfplay", "--weights", state["best"], "--out", tmp,
                     "--size", args.size, "--games", args.games_per_gen, "--workers", args.workers,
                     "--batch", args.batch, "--full-visits", full, "--cheap-visits", cheap,
-                    "--seed", args.seed * 100000 + generation, "--stats", stats_path],
+                    "--seed", args.seed * 100000 + generation, *search_flags(args), "--stats", stats_path],
                    run / "selfplay.log")
         os.replace(tmp, final)
         stats = json.loads(stats_path.read_text())
@@ -523,7 +535,8 @@ def main():
         state["bucket"] += TRAIN_SAMPLES_PER_ROW * len(train_rows)
 
         record = {"generation": generation, "selfplay": stats, "visits": [full, cheap],
-                  "new_rows": len(train_rows), "newest": newest}
+                  "new_rows": len(train_rows), "newest": newest,
+                  "priors": {"temperature": args.policy_temperature, "uniform": args.uniform_prior}}
         gate, check = None, None
         promoted = ""
         if state["rows_total"] >= args.min_rows and state["bucket"] >= BATCH:
