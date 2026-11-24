@@ -19,8 +19,8 @@ namespace selfplay {
 namespace {
 
 struct Slot {
-  Slot(const search::Params& params, int n, uint64_t seed)
-      : searches{search::Search(params, n, seed), search::Search(params, n, seed ^ 0x5555ULL)},
+  Slot(const search::Params& a, const search::Params& b, int n, uint64_t seed)
+      : searches{search::Search(a, n, seed), search::Search(b, n, seed ^ 0x5555ULL)},
         rng(seed ^ 0x9E3779B97F4A7C15ULL) {}
 
   std::array<search::Search, 2> searches;  // Index 0 belongs to network A.
@@ -88,7 +88,7 @@ class MatchRunner {
       std::vector<std::unique_ptr<Slot>> slots;
       for (int i = 0; i < cfg_.batch; ++i) {
         const uint64_t seed = cfg_.seed * 1000003ULL + static_cast<uint64_t>(index) * 65537ULL + i;
-        slots.push_back(std::make_unique<Slot>(cfg_.search, n_, seed));
+        slots.push_back(std::make_unique<Slot>(cfg_.search, cfg_.search_b, n_, seed));
       }
 
       std::array<std::vector<Slot*>, 2> pending;

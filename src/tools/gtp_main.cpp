@@ -25,6 +25,8 @@ const char* const kUsage =
     "  [--unsettled-extension 1]  budget multiplier while a visited move has a higher\n"
     "  mean than the most-visited one\n"
     "  [--win-weight 0]  K: maximize (margin + K * win) * C / (K + C). K > 0 needs a win head\n"
+    "  [--policy-temperature 1] [--uniform-prior 0]  priors are (1 - U) * softmax(logits / T)\n"
+    "  + U / legal moves\n"
     "  [--ponder 0]  keep searching while the opponent thinks. Needs a clock and no --visits\n"
     "  [--analysis-dir DIR]  record each game's analysis for python/tools/watch.py\n"
     "  [--send-analysis 0]  offer cgos-genmove_analyze, which publishes the analysis on CGOS\n";
@@ -96,6 +98,18 @@ int main(int argc, char** argv) {
     take("batch", [&](const std::string& v) { options.parallel.batch = std::stoi(v); });
     take("lanes", [&](const std::string& v) { options.parallel.lanes = std::stoi(v); });
     take("batch-wait-ms", [&](const std::string& v) { options.parallel.batch_wait_ms = std::stod(v); });
+    take("policy-temperature", [&](const std::string& v) {
+      options.search.policy_temperature = std::stod(v);
+      if (!(options.search.policy_temperature > 0 && options.search.policy_temperature <= 100)) {
+        throw std::invalid_argument("--policy-temperature must be in (0, 100]");
+      }
+    });
+    take("uniform-prior", [&](const std::string& v) {
+      options.search.uniform_prior = std::stod(v);
+      if (!(options.search.uniform_prior >= 0 && options.search.uniform_prior < 1)) {
+        throw std::invalid_argument("--uniform-prior must be in [0, 1)");
+      }
+    });
     take("max-tree-gb", [&](const std::string& v) {
       const double gb = std::stod(v);
       if (!(gb > 0 && gb <= 1024)) throw std::invalid_argument("--max-tree-gb must be in (0, 1024]");

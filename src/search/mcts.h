@@ -25,7 +25,14 @@ struct Params {
   double fpu_reduction = 0.5;        // In standard deviations. Zero at a noised root.
   double dirichlet_total_alpha = 10.83;
   double dirichlet_weight = 0.25;
+  // Every node's priors are (1 - uniform_prior) * softmax(logits / policy_temperature)
+  // + uniform_prior / legal moves, so that low-prior moves still get explored.
+  double policy_temperature = 1;
+  double uniform_prior = 0;
 };
+
+// The prior of each legal move from its policy logits, in place.
+void priors_from_logits(const Params& params, float* values, int count);
 
 class Search {
  public:

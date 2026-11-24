@@ -16,6 +16,22 @@ float terminal_value(const go::Game& game) {
 
 }  // namespace
 
+void priors_from_logits(const Params& params, float* values, int count) {
+  float max_logit = -std::numeric_limits<float>::infinity();
+  for (int i = 0; i < count; ++i) max_logit = std::max(max_logit, values[i]);
+  // Float arithmetic, so that temperature 1 and no mixing reproduce plain softmax exactly.
+  const float temperature = static_cast<float>(params.policy_temperature);
+  double sum = 0;
+  for (int i = 0; i < count; ++i) {
+    values[i] = std::exp((values[i] - max_logit) / temperature);
+    sum += values[i];
+  }
+  const double mix = params.uniform_prior;
+  for (int i = 0; i < count; ++i) {
+    values[i] = static_cast<float>((1 - mix) * (values[i] / sum) + mix / count);
+  }
+}
+
 Search::Search(const Params& params, int board_size, uint64_t seed)
     : params_(params),
       n_(board_size),
@@ -191,19 +207,13 @@ void Search::apply_evaluation(const float* policy, const uint16_t* symmetry, flo
   const int count = static_cast<int>(legal_.size()) + 1;  // Pass is always legal.
 
   scratch_.resize(count);
-  float max_logit = -std::numeric_limits<float>::infinity();
   for (int i = 0; i < count; ++i) {
     const go::Point move = i + 1 < count ? legal_[i] : go::kPass;
     const int index = go::point_index(move, n_);
     const int net_index = (symmetry && move != go::kPass) ? symmetry[index] : index;
     scratch_[i] = policy[net_index];
-    max_logit = std::max(max_logit, scratch_[i]);
   }
-  double sum = 0;
-  for (float& v : scratch_) {
-    v = std::exp(v - max_logit);
-    sum += v;
-  }
+  priors_from_logits(params_, scratch_.data(), count);
 
   Node& node = nodes_[id];
   node.first_edge = static_cast<uint32_t>(edges_.size());
@@ -212,7 +222,7 @@ void Search::apply_evaluation(const float* policy, const uint16_t* symmetry, flo
   for (int i = 0; i < count; ++i) {
     Edge e;
     e.move = i + 1 < count ? legal_[i] : go::kPass;
-    e.prior = static_cast<float>(scratch_[i] / sum);
+    e.prior = scratch_[i];
     edges_.push_back(e);
   }
   if (id == 0 && noise_pending_) apply_noise();

@@ -1,6 +1,7 @@
 // Usage: match --a <weights> --b <weights> [options]
 #include <cstdio>
 #include <exception>
+#include <initializer_list>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -11,7 +12,9 @@ namespace {
 
 const char* const kUsage =
     "usage: match --a FILE --b FILE [--size 9] [--pairs 100] [--visits 100] [--visits-b N]\n"
-    "  [--opening-moves 5] [--workers 4] [--batch 32] [--seed 1] [--json FILE]\n";
+    "  [--opening-moves 5] [--workers 4] [--batch 32] [--seed 1] [--json FILE]\n"
+    "  [--policy-temperature 1] [--uniform-prior 0] [--policy-temperature-b T] [--uniform-prior-b U]\n"
+    "  Settings without -b apply to both networks unless the -b form overrides them for B.\n";
 
 }  // namespace
 
@@ -50,6 +53,23 @@ int main(int argc, char** argv) {
     take_int("opening-moves", cfg.opening_moves);
     take_int("workers", cfg.workers);
     take_int("batch", cfg.batch);
+    const auto take_double = [&args](const char* name, double& value) {
+      const auto it = args.find(name);
+      if (it == args.end()) return;
+      value = std::stod(it->second);
+      args.erase(it);
+    };
+    take_double("policy-temperature", cfg.search.policy_temperature);
+    take_double("uniform-prior", cfg.search.uniform_prior);
+    cfg.search_b = cfg.search;
+    take_double("policy-temperature-b", cfg.search_b.policy_temperature);
+    take_double("uniform-prior-b", cfg.search_b.uniform_prior);
+    for (const search::Params* p : {&cfg.search, &cfg.search_b}) {
+      if (!(p->policy_temperature > 0 && p->policy_temperature <= 100) ||
+          !(p->uniform_prior >= 0 && p->uniform_prior < 1)) {
+        throw std::invalid_argument("policy temperatures must be in (0, 100] and uniform priors in [0, 1)");
+      }
+    }
     if (const auto it = args.find("seed"); it != args.end()) {
       cfg.seed = std::stoull(it->second);
       args.erase(it);

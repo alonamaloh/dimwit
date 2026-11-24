@@ -17,7 +17,8 @@ const char* const kUsage =
     "  [--temperature 0] [--opening-moves 5] [--max-moves-per-point 3] [--seed 1]\n"
     "  [--positions-per-file 50000] [--exploration 2.5] [--sigma-min 0.5]\n"
     "  [--fpu-reduction 0.5] [--variance-prior-weight 2]\n"
-    "  [--dirichlet-total-alpha 10.83] [--dirichlet-weight 0.25] [--stats FILE]\n";
+    "  [--dirichlet-total-alpha 10.83] [--dirichlet-weight 0.25] [--policy-temperature 1]\n"
+    "  [--uniform-prior 0] [--stats FILE]\n";
 
 }  // namespace
 
@@ -74,6 +75,13 @@ int main(int argc, char** argv) {
     take("variance-prior-weight", cfg.search.variance_prior_weight);
     take("dirichlet-total-alpha", cfg.search.dirichlet_total_alpha);
     take("dirichlet-weight", cfg.search.dirichlet_weight);
+    take("policy-temperature", cfg.search.policy_temperature);
+    take("uniform-prior", cfg.search.uniform_prior);
+    if (!(cfg.search.policy_temperature > 0 && cfg.search.policy_temperature <= 100) ||
+        !(cfg.search.uniform_prior >= 0 && cfg.search.uniform_prior < 1)) {
+      std::fputs("--policy-temperature must be in (0, 100] and --uniform-prior in [0, 1)\n", stderr);
+      return 2;
+    }
     if (!args.empty()) {
       std::fprintf(stderr, "unknown option --%s\n%s", args.begin()->first.c_str(), kUsage);
       return 2;

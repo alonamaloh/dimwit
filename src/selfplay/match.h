@@ -19,7 +19,8 @@ struct MatchConfig {
   int batch = 32;  // Games per worker.
   int max_moves_per_point = 3;
   uint64_t seed = 1;
-  search::Params search;
+  search::Params search;    // Network A's search.
+  search::Params search_b;  // Network B's search.
 };
 
 struct MatchResult {

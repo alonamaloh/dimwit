@@ -1,4 +1,5 @@
 // Tests the search with a fake network whose value is the current area score.
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -164,7 +165,36 @@ void test_symmetry() {
 
 }  // namespace
 
+// Temperature 1 without mixing is plain softmax. A higher temperature flattens the priors,
+// and uniform mixing gives every move at least its share.
+void test_prior_temperature_and_mixing() {
+  const std::vector<float> logits = {4.0f, 1.0f, 0.0f, -6.0f};
+  const int count = static_cast<int>(logits.size());
+  double sum = 0;
+  std::vector<double> softmax(count);
+  for (int i = 0; i < count; ++i) sum += softmax[i] = std::exp(static_cast<double>(logits[i]));
+  Params plain;
+  std::vector<float> p = logits;
+  search::priors_from_logits(plain, p.data(), count);
+  for (int i = 0; i < count; ++i) CHECK(std::fabs(p[i] - softmax[i] / sum) < 1e-6);
+
+  Params warm;
+  warm.policy_temperature = 1.4;
+  warm.uniform_prior = 0.02;
+  std::vector<float> q = logits;
+  search::priors_from_logits(warm, q.data(), count);
+  double total = 0;
+  for (int i = 0; i < count; ++i) {
+    total += q[i];
+    CHECK(q[i] >= 0.02 / count - 1e-7);
+  }
+  CHECK(std::fabs(total - 1) < 1e-5);
+  CHECK(q[0] < p[0] && q[3] > p[3]);
+  CHECK(q[0] > q[1] && q[1] > q[2] && q[2] > q[3]);
+}
+
 int main() {
+  test_prior_temperature_and_mixing();
   test_tree_invariants();
   test_takes_big_capture();
   test_ends_game_when_that_is_best();

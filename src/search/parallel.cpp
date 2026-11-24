@@ -588,17 +588,13 @@ struct ParallelSearch::Impl {
       max_logit = std::max(max_logit, w.priors[i]);
     }
     if (!std::isfinite(max_logit)) throw std::runtime_error("network returned a non-finite policy");
-    double sum = 0;
-    for (float& v : w.priors) {
-      v = std::exp(v - max_logit);
-      sum += v;
-    }
+    priors_from_logits(params, w.priors.data(), count);
 
     const uint32_t first = edges.allocate(count);
     for (int i = 0; i < count; ++i) {
       Edge& e = edges[first + i];
       e.child.store(0, std::memory_order_relaxed);
-      e.prior = static_cast<float>(w.priors[i] / sum);
+      e.prior = w.priors[i];
       e.move = i + 1 < count ? r.legal[i] : go::kPass;
     }
     Node& node = nodes[r.path.back()];
