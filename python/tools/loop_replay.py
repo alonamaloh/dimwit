@@ -27,18 +27,27 @@ import train as T  # noqa: E402
 
 
 class RecentReplay(T.Replay):
-    """Draws a fraction of each batch from the newest rows and the rest from the whole window."""
+    """Draws a fraction of each batch from recent rows and the rest uniformly from the whole window.
 
-    def __init__(self, n, capacity, fraction, recent_rows):
+    With mode "window" the recent rows are the newest recent_rows, sampled uniformly. With mode
+    "exp" a row's age in rows is drawn from an exponential distribution with mean recent_rows.
+    """
+
+    def __init__(self, n, capacity, fraction, recent_rows, mode="window"):
         super().__init__(n, capacity)
-        self.fraction, self.recent_rows = fraction, recent_rows
+        self.fraction, self.recent_rows, self.mode = fraction, recent_rows, mode
 
     def indices(self, count, window, rng):
         window = min(window, self.size)
         offsets = rng.integers(0, window, count)
         if self.fraction > 0:
             recent = rng.random(count) < self.fraction
-            offsets[recent] = rng.integers(0, min(self.recent_rows, window), int(recent.sum()))
+            chosen = int(recent.sum())
+            if self.mode == "exp":
+                ages = rng.exponential(self.recent_rows, chosen).astype(np.int64)
+                offsets[recent] = np.minimum(ages, window - 1)
+            else:
+                offsets[recent] = rng.integers(0, min(self.recent_rows, window), chosen)
         return (self.head - 1 - offsets) % self.capacity
 
     def sample(self, count, window, rng):
@@ -65,7 +74,10 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--lr", type=float, default=T.LR)
     parser.add_argument("--recent-fraction", type=float, default=0.0, help="share of each batch from the newest rows")
-    parser.add_argument("--recent-rows", type=int, default=210_000)
+    parser.add_argument("--recent-rows", type=int, default=210_000,
+                        help="size of the recent pool, or the mean age with --recent-mode exp")
+    parser.add_argument("--recent-mode", choices=("window", "exp"), default="window")
+    parser.add_argument("--ema-decay", type=float, default=T.EMA_DECAY)
     parser.add_argument("--window-scale", type=float, default=1.0, help="multiplies the ladder's window size")
     parser.add_argument("--eval-gens", type=int, default=6, help="held-out positions from the last N generations")
     parser.add_argument("--min-rows", type=int, default=100_000)
@@ -89,13 +101,14 @@ def main():
     model.load_state_dict(ckpt["ema"])
     ema = copy.deepcopy(model)
     T.LR = T.LR_START = args.lr  # train_steps reads these; warm-up is long past.
+    T.EMA_DECAY = args.ema_decay
     optimizer = torch.optim.SGD(T.param_groups(model), lr=args.lr, momentum=T.MOMENTUM, nesterov=True)
     grad_norms = deque(maxlen=1000)
     state = {"steps": 100_000, "samples_trained": 10 ** 9}
 
     data_rng = np.random.default_rng(args.data_seed)
     train_rng = np.random.default_rng(args.seed)
-    replay = RecentReplay(9, T.WINDOW_MAX, args.recent_fraction, args.recent_rows)
+    replay = RecentReplay(9, T.WINDOW_MAX, args.recent_fraction, args.recent_rows, args.recent_mode)
     holdout = T.Replay(9, T.HOLDOUT_CAPACITY)
     rows_total = rows_through[first - 1]
     loaded = T.reload_replay(args.run, replay, holdout, {"rows_total": rows_total, "generation": first},
@@ -121,6 +134,7 @@ def main():
     start_net.load_state_dict(ckpt["ema"])
     result = {"variant": variant, "init": str(args.init), "first": first, "last": args.last,
               "settings": {"lr": args.lr, "recent_fraction": args.recent_fraction, "recent_rows": args.recent_rows,
+                           "recent_mode": args.recent_mode, "ema_decay": args.ema_decay,
                            "window_scale": args.window_scale, "seed": args.seed},
               "start": T.evaluate(start_net, held, device, limit=len(held)),
               "end": T.evaluate(ema, held, device, limit=len(held)),
