@@ -427,6 +427,7 @@ def holdout_rows(holdout, rng, limit=20000):
 
 
 def main():
+    global LR
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run", required=True, type=Path)
@@ -445,7 +446,9 @@ def main():
                         help="softens the priors in self-play and matches")
     parser.add_argument("--uniform-prior", type=float, default=0.0,
                         help="share of each node's prior spread evenly over legal moves")
+    parser.add_argument("--lr", type=float, default=LR, help="learning rate after warm-up")
     args = parser.parse_args()
+    LR = args.lr  # train_steps reads it each step.
 
     run = args.run
     for sub in ("data", "nets"):
@@ -536,7 +539,8 @@ def main():
 
         record = {"generation": generation, "selfplay": stats, "visits": [full, cheap],
                   "new_rows": len(train_rows), "newest": newest,
-                  "priors": {"temperature": args.policy_temperature, "uniform": args.uniform_prior}}
+                  "priors": {"temperature": args.policy_temperature, "uniform": args.uniform_prior},
+                  "lr": LR}
         gate, check = None, None
         promoted = ""
         if state["rows_total"] >= args.min_rows and state["bucket"] >= BATCH:
