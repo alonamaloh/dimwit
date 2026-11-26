@@ -120,7 +120,8 @@ def main():
     failed = False
     for variant in ("swiglu_b8_h144", "swiglu_b8_h144_chain", "swiglu_b8_h144_chain_reply_score",
                     "swiglu_b8_c128_h192_chain_reply_score", "swiglu_b14_h144_chain_reply_score",
-                    "swiglu_b14_c128_h192_chain_reply_score", "swiglu_b20_h144_chain_reply_score"):
+                    "swiglu_b14_c128_h192_chain_reply_score", "swiglu_b20_h144_chain_reply_score",
+                    "swiglu_b14_c192_h288_chain_reply_score"):
         print(f"random {variant}:", flush=True)
         failed |= compare(randomized(variant, device), args.parity, device)
     for path in args.trained:
