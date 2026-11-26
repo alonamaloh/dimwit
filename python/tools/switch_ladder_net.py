@@ -5,7 +5,7 @@ The network first trains on the generations it has not seen, at the ladder's usu
 plays the usual gate against the ladder's best network. The run changes only if it passes. The
 previous training state stays in latest_before_<variant>.pt.
 
-  python python/tools/switch_ladder_net.py --run runs/main \
+  python python/tools/switch_ladder_net.py --run runs/main --lr 0.0125 \
       --net runs/chain_replay/swiglu_b8_h144_chain/net.pt
 """
 import argparse
@@ -41,7 +41,10 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--policy-temperature", type=float, default=1.0, help="the ladder's gate setting")
     parser.add_argument("--uniform-prior", type=float, default=0.0, help="the ladder's gate setting")
+    parser.add_argument("--lr", type=float, required=True,
+                        help="the ladder's learning rate (train.py --lr), for the catch-up training")
     args = parser.parse_args()
+    T.LR = args.lr  # train_steps reads it each step; the ladder is past warm-up.
 
     run = args.run
     if not (run / "STOP").exists():
