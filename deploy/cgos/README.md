@@ -21,9 +21,16 @@ To play a different network from this directory, name it in `NET` the first time
 keep using it. `ENGINE_FLAGS` adds engine options when the config is first written:
 
 ```
-NET=net_00375_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prior 0.02" \
-    deploy/cgos/setup.sh dimwit-375
+NET=net_00437_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prior 0.02" \
+    deploy/cgos/setup.sh dimwit-437
 ```
+
+Networks with the final-margin head, for `--win-weight 20`:
+
+- `net_00375_k20.bin` (bot dimwit-375): 14 blocks, 96 channels, trained through generation 374.
+- `net_00437_k20.bin` (bot dimwit-437): 14 blocks, 128 channels, trained through generation 435,
+  with the head the ladder trained alongside it, C = 3.383. About 20% slower per visit than
+  net_00375.
 
 - Run a given bot name on only one machine at a time.
 - Use a new name when the network or the hardware changes, because CGOS ratings assume that a

@@ -18,6 +18,7 @@ runs/
 !deploy/cgos/net_00344_k20.bin
 !deploy/cgos/net_00353_k20.bin
 !deploy/cgos/net_00375_k20.bin
+!deploy/cgos/net_00437_k20.bin
 
 # Local tool state
 .claude/
