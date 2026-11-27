@@ -1,6 +1,7 @@
 #!/usr/bin/env python
-"""Checks the engine's ladder reader (through python/gonet/ladder.py) against the Python reader
-of ladder_probe.py, code by code, on real self-play positions and on the probe's ladder shapes.
+"""Checks the engine's ladder reader (through python/gonet/ladder.py) against an independent
+Python transcription with the same rules, order and node budget, code by code, on real self-play
+positions and on ladder_probe.py's ladder shapes.
 
   python python/tools/check_ladder.py --run runs/main --generations 480 481 --limit 3000
 """
@@ -17,12 +18,86 @@ sys.path.insert(0, str(ROOT / "python" / "tools"))
 
 import train as T  # noqa: E402
 from gonet.ladder import ladder_codes  # noqa: E402
-from ladder_probe import captured, escapes, place, point, variants  # noqa: E402
-from nakade_probe import BLACK, EMPTY, N, WHITE, chain  # noqa: E402
+from ladder_probe import place, variants  # noqa: E402
+from nakade_probe import BLACK, EMPTY, N, WHITE, chain, neighbors  # noqa: E402
+
+
+BUDGET = 400  # Searched positions per question, as in src/go/ladder.cpp.
+DEPTH = 80
+
+
+def order(points):
+    """The engine's order: by row, then column."""
+    return sorted(points, key=lambda q: (q[1], q[0]))
+
+
+def legal(board, color, p):
+    """Empty and not suicide (superko ignored), like Board::is_pseudo_legal."""
+    return board[p[1]][p[0]] == EMPTY and bool(chain(place(board, color, p), *p)[1])
+
+
+class Search:
+    """A Python transcription of the engine's ladder search, node budget included."""
+
+    def __init__(self):
+        self.nodes, self.out = 0, False
+
+    def spend(self):
+        self.nodes += 1
+        if self.nodes > BUDGET:
+            self.out = True
+        return not self.out
+
+    def captures(self, board, target, depth):
+        if not self.spend() or depth == 0:
+            self.out = True
+            return False
+        _, libs = chain(board, *target)
+        if len(libs) == 1:
+            return True
+        if len(libs) > 2:
+            return False
+        attacker = 3 - board[target[1]][target[0]]
+        for lib in order(libs):
+            if not legal(board, attacker, lib):
+                continue
+            escaped = self.escapes(place(board, attacker, lib), target, depth - 1)
+            if self.out:
+                return False
+            if not escaped:
+                return True
+        return False
+
+    def escapes(self, board, target, depth):
+        if not self.spend():
+            return True
+        stones, libs = chain(board, *target)
+        if len(libs) >= 2:
+            return True
+        defender = board[target[1]][target[0]]
+        options = set(libs)
+        for sx, sy in stones:
+            for q in neighbors(sx, sy):
+                if board[q[1]][q[0]] == 3 - defender:
+                    _, attacker_libs = chain(board, *q)
+                    if len(attacker_libs) == 1:
+                        options |= attacker_libs
+        for move in order(options):
+            if not legal(board, defender, move):
+                continue
+            after = place(board, defender, move)
+            count = len(chain(after, *target)[1])
+            if count >= 3:
+                return True
+            if count == 2:
+                captured = self.captures(after, target, depth)
+                if self.out or not captured:
+                    return True
+        return False
 
 
 def reference(board, me):
-    """The same five codes from the Python reader. board[y][x]; me is the player to move."""
+    """The five codes from the Python transcription. board[y][x]; me is the player to move."""
     code = np.zeros((N, N), np.int16)
     seen = set()
     for y in range(N):
@@ -36,17 +111,19 @@ def reference(board, me):
                 continue
             mark = 0
             if len(libs) == 1:
-                if not escapes(board, (x, y), 40):
+                search = Search()
+                if not search.escapes(board, (x, y), DEPTH) and not search.out:
                     mark = 1 if c == me else 5
             elif c == me:
-                if captured(board, (x, y)):
+                search = Search()
+                if search.captures(board, (x, y), DEPTH) and not search.out:
                     mark = 3
             else:
-                for lib in libs:
-                    after = place(board, me, lib)
-                    if not chain(after, *lib)[1]:
-                        continue  # Suicide.
-                    if not escapes(after, (x, y), 40):
+                for lib in order(libs):
+                    if not legal(board, me, lib):
+                        continue
+                    search = Search()
+                    if not search.escapes(place(board, me, lib), (x, y), DEPTH) and not search.out:
                         mark = 2
                         code[lib[1], lib[0]] = 4
             for sx, sy in stones if mark else ():
