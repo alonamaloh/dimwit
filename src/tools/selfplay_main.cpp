@@ -18,7 +18,9 @@ const char* const kUsage =
     "  [--positions-per-file 50000] [--exploration 2.5] [--sigma-min 0.5]\n"
     "  [--fpu-reduction 0.5] [--variance-prior-weight 2]\n"
     "  [--dirichlet-total-alpha 10.83] [--dirichlet-weight 0.25] [--policy-temperature 1]\n"
-    "  [--uniform-prior 0] [--stats FILE]\n";
+    "  [--uniform-prior 0] [--forced-playouts 0] [--stats FILE]\n"
+    "  --forced-playouts K: full searches give each visited root move sqrt(K * prior * visits)\n"
+    "  visits, and their policy targets drop those visits again (KataGo uses 2).\n";
 
 }  // namespace
 
@@ -77,6 +79,11 @@ int main(int argc, char** argv) {
     take("dirichlet-weight", cfg.search.dirichlet_weight);
     take("policy-temperature", cfg.search.policy_temperature);
     take("uniform-prior", cfg.search.uniform_prior);
+    take("forced-playouts", cfg.search.forced_playouts);
+    if (!(cfg.search.forced_playouts >= 0 && cfg.search.forced_playouts <= 100)) {
+      std::fputs("--forced-playouts must be in [0, 100]\n", stderr);
+      return 2;
+    }
     if (!(cfg.search.policy_temperature > 0 && cfg.search.policy_temperature <= 100) ||
         !(cfg.search.uniform_prior >= 0 && cfg.search.uniform_prior < 1)) {
       std::fputs("--policy-temperature must be in (0, 100] and --uniform-prior in [0, 1)\n", stderr);

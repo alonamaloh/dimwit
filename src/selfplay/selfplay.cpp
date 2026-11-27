@@ -301,7 +301,7 @@ class Runner {
     visits.resize(area_ + 1);
     float global[nn::kNumGlobal];
     nn::encode_data(game, raw.data(), global);
-    s.search.root_visit_counts(visits.data());
+    s.search.root_visit_counts(visits.data(), /*prune=*/true);  // Raw counts unless forcing.
     std::memcpy(r + kHeaderBytes, raw.data(), raw.size() * sizeof(int16_t));
     std::memcpy(r + kHeaderBytes + raw.size() * sizeof(int16_t), visits.data(),
                 visits.size() * sizeof(uint16_t));

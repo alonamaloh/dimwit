@@ -80,7 +80,8 @@ def window_size(rows_total, base):
 
 
 class Replay:
-    """Ring buffer of training rows."""
+    """Ring buffer of training rows. Rows are sampled in proportion to their weights, which are
+    all 1 unless add() is given weights (policy surprise weighting)."""
 
     def __init__(self, n, capacity):
         self.n, self.capacity = n, capacity
@@ -89,14 +90,19 @@ class Replay:
         self.ownership = np.zeros((capacity, n, n), np.int8)
         self.prev_pass = np.zeros(capacity, np.uint8)
         self.reply = np.zeros((capacity, n * n + 1), np.uint16)
+        self.weight = np.ones(capacity, np.float32)
+        self.weighted = False
+        self._cdf_key, self._cdf = None, None
         self.head = self.size = 0
 
-    def add(self, rows, reply=None):
+    def add(self, rows, reply=None, weight=None):
         """Adds rows, with the next position's search visits if the network has a reply head."""
         count = len(rows)
         if count > self.capacity:
             rows, count = rows[-self.capacity:], self.capacity
             reply = None if reply is None else reply[-self.capacity:]
+            weight = None if weight is None else weight[-self.capacity:]
+        self.weighted = self.weighted or weight is not None
         first = min(count, self.capacity - self.head)
         for start, length, at in ((0, first, self.head), (first, count - first, 0)):
             if length == 0:
@@ -106,19 +112,33 @@ class Replay:
             self.visits[at:at + length] = part["visits"]
             self.ownership[at:at + length] = part["ownership"]
             self.prev_pass[at:at + length] = part["prev_pass"]
+            self.weight[at:at + length] = 1.0 if weight is None else weight[start:start + length]
             if reply is not None:
                 self.reply[at:at + length] = reply[start:start + length]
         self.head = (self.head + count) % self.capacity
         self.size = min(self.size + count, self.capacity)
+        self._cdf_key = None
+
+    def indices(self, count, window, rng):
+        span = min(window, self.size)
+        if not self.weighted:
+            offsets = rng.integers(0, span, count)
+        else:
+            # Cumulative weights from the newest row back; the buffer changes once per generation.
+            if self._cdf_key != (self.head, span):
+                order = (self.head - 1 - np.arange(span)) % self.capacity
+                self._cdf = np.cumsum(self.weight[order], dtype=np.float64)
+                self._cdf_key = (self.head, span)
+            offsets = np.minimum(np.searchsorted(self._cdf, rng.random(count) * self._cdf[-1], side="right"),
+                                 span - 1)
+        return (self.head - 1 - offsets) % self.capacity
 
     def sample(self, count, window, rng):
-        offsets = rng.integers(0, min(window, self.size), count)
-        index = (self.head - 1 - offsets) % self.capacity
+        index = self.indices(count, window, rng)
         return self.raw[index], self.visits[index], self.ownership[index], self.prev_pass[index]
 
     def sample_with_reply(self, count, window, rng):
-        offsets = rng.integers(0, min(window, self.size), count)
-        index = (self.head - 1 - offsets) % self.capacity
+        index = self.indices(count, window, rng)
         return self.raw[index], self.visits[index], self.ownership[index], self.prev_pass[index], self.reply[index]
 
 
@@ -249,6 +269,30 @@ def evaluate(model, rows, device, limit=20000):
     total = len(rows)
     return {"policy_kl": kl / total, "ownership_ce": ce / total,
             "score_rmse": math.sqrt(sq / total), "score_bias": bias / total, "rows": total}
+
+
+@torch.no_grad()
+def policy_surprise(model, rows, device):
+    """KL(search policy target || network policy) of each row, in nats."""
+    model.eval()
+    out = np.zeros(len(rows), np.float32)
+    for start in range(0, len(rows), 2048):
+        part = rows[start:start + 2048]
+        raw, glob, policy, _ = to_batch(np.array(part["raw"]), part["visits"], part["ownership"],
+                                        part["prev_pass"], device, False)
+        logp = F.log_softmax(model(raw, glob)[0].float(), 1)
+        kl = (policy * (policy.clamp_min(1e-12).log() - logp)).sum(1)
+        out[start:start + len(part)] = kl.cpu().numpy()
+    return out
+
+
+def surprise_weights(kl, fraction):
+    """KataGo's policy surprise weighting, per generation: 1 - fraction of the weight spread evenly
+    and fraction in proportion to the surprise. The mean weight stays 1."""
+    mean = float(kl.mean()) if len(kl) else 0.0
+    if fraction <= 0 or not mean > 0:
+        return np.ones(len(kl), np.float32)
+    return ((1 - fraction) + fraction * kl / mean).astype(np.float32)
 
 
 def build_model(variant):
@@ -392,8 +436,9 @@ def save_state(run, model, ema, optimizer, state, grad_norms=()):
     (run / "state.json").write_text(json.dumps(state, indent=1) + "\n")
 
 
-def reload_replay(run, replay, holdout, state, base, rng):
-    """Rebuilds the replay buffers from the newest generations on disk."""
+def reload_replay(run, replay, holdout, state, base, rng, weigh=None):
+    """Rebuilds the replay buffers from the newest generations on disk. weigh(rows), if given,
+    returns the rows' sampling weights."""
     wanted = window_size(state["rows_total"], base)
     parts, count = [], 0
     for generation in range(state["generation"] - 1, -1, -1):
@@ -406,7 +451,7 @@ def reload_replay(run, replay, holdout, state, base, rng):
         if count >= wanted:
             break
     for train_rows, held_rows, reply in reversed(parts):
-        replay.add(train_rows, reply)
+        replay.add(train_rows, reply, None if weigh is None else weigh(train_rows))
         holdout.add(held_rows)
     return count
 
@@ -447,6 +492,10 @@ def main():
     parser.add_argument("--uniform-prior", type=float, default=0.0,
                         help="share of each node's prior spread evenly over legal moves")
     parser.add_argument("--lr", type=float, default=LR, help="learning rate after warm-up")
+    parser.add_argument("--forced-playouts", type=float, default=0.0,
+                        help="k for KataGo's forced playouts and policy target pruning in self-play (0: off)")
+    parser.add_argument("--surprise-weight", type=float, default=0.0,
+                        help="fraction of each generation's training weight given by policy surprise (0: off)")
     args = parser.parse_args()
     LR = args.lr  # train_steps reads it each step.
 
@@ -495,8 +544,12 @@ def main():
     rng = np.random.default_rng(args.seed + 1000 * state["generation"])
     replay = Replay(args.size, WINDOW_MAX)
     holdout = Replay(args.size, HOLDOUT_CAPACITY)
+    weigh = None
+    if args.surprise_weight > 0:
+        def weigh(rows):
+            return surprise_weights(policy_surprise(ema, rows, device), args.surprise_weight)
     if state["generation"] > 0:
-        print(f"reloaded {reload_replay(run, replay, holdout, state, args.min_rows, rng)} rows",
+        print(f"reloaded {reload_replay(run, replay, holdout, state, args.min_rows, rng, weigh)} rows",
               flush=True)
 
     stop = {"flag": False}
@@ -525,14 +578,17 @@ def main():
         run_logged([ROOT / "build" / "selfplay", "--weights", state["best"], "--out", tmp,
                     "--size", args.size, "--games", args.games_per_gen, "--workers", args.workers,
                     "--batch", args.batch, "--full-visits", full, "--cheap-visits", cheap,
-                    "--seed", args.seed * 100000 + generation, *search_flags(args), "--stats", stats_path],
+                    "--seed", args.seed * 100000 + generation, *search_flags(args),
+                    *(["--forced-playouts", args.forced_playouts] if args.forced_playouts > 0 else []),
+                    "--stats", stats_path],
                    run / "selfplay.log")
         os.replace(tmp, final)
         stats = json.loads(stats_path.read_text())
 
         train_rows, held_rows = load_generation(final, generation, rng)
         newest = evaluate(ema, train_rows, device) if state["net_version"] > 0 else None
-        replay.add(train_rows, next_visits(final, train_rows))
+        weights = None if weigh is None else weigh(train_rows)
+        replay.add(train_rows, next_visits(final, train_rows), weights)
         holdout.add(held_rows)
         state["rows_total"] += len(train_rows)
         state["bucket"] += TRAIN_SAMPLES_PER_ROW * len(train_rows)
@@ -540,7 +596,10 @@ def main():
         record = {"generation": generation, "selfplay": stats, "visits": [full, cheap],
                   "new_rows": len(train_rows), "newest": newest,
                   "priors": {"temperature": args.policy_temperature, "uniform": args.uniform_prior},
-                  "lr": LR}
+                  "lr": LR, "forced_playouts": args.forced_playouts, "surprise_weight": args.surprise_weight}
+        if weights is not None:
+            record["weights"] = {"max": float(weights.max()), "top_decile_share":
+                                 float(np.sort(weights)[-max(1, len(weights) // 10):].sum() / weights.sum())}
         gate, check = None, None
         promoted = ""
         if state["rows_total"] >= args.min_rows and state["bucket"] >= BATCH:

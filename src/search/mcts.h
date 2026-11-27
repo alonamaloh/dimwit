@@ -7,6 +7,12 @@
 //   sigma_eff = sqrt(sigma^2 + sigma_min^2)
 //   score(a) = Q(a) + k * sigma_eff * P(a) * sqrt(N + 0.01) / (1 + N(a))
 //
+// Forced playouts (KataGo): during a noised search, every root move that has been visited gets at
+// least sqrt(k_f * P(a) * N) visits, so moves the network underrates are still read. The policy
+// target then removes those forced visits again (policy target pruning): each move other than the
+// most visited one loses up to its forced visits, as long as its score stays at or below the most
+// visited move's, and moves left with one visit or none are dropped.
+//
 // Each Search serves one game from one thread and has one descent in flight.
 #pragma once
 
@@ -29,6 +35,7 @@ struct Params {
   // + uniform_prior / legal moves, so that low-prior moves still get explored.
   double policy_temperature = 1;
   double uniform_prior = 0;
+  double forced_playouts = 0;  // k_f; 0 turns forced playouts off. KataGo uses 2.
 };
 
 // The prior of each legal move from its policy logits, in place.
@@ -56,8 +63,9 @@ class Search {
   const go::Game& root_game() const { return root_game_; }
   int root_visits() const { return static_cast<int>(nodes_[0].visits); }
   double root_value() const { return nodes_[0].q; }
-  // out: [n*n+1], pass last. Counts saturate at 65535.
-  void root_visit_counts(uint16_t* out) const;
+  // out: [n*n+1], pass last. Counts saturate at 65535. With prune, a noised search with forced
+  // playouts gives its pruned policy target instead of the raw counts.
+  void root_visit_counts(uint16_t* out, bool prune = false) const;
   // Samples proportionally to visits^(1/temperature); temperature <= 0 takes the most visited.
   go::Point choose_move(double temperature);
 
@@ -82,6 +90,9 @@ class Search {
   };
 
   uint32_t select_edge(const Node& node, double sigma_prior, bool is_root, double& sigma);
+  // k * sigma_eff * sqrt(N - 1 + 0.01) for a node, as select_edge computes it.
+  double exploration_term(const Node& node, double sigma_prior, double* sigma = nullptr) const;
+  bool forcing() const { return noise_active_ && params_.forced_playouts > 0; }
   void backup(double value);
   void apply_noise();
   void reset_tree();

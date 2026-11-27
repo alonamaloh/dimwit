@@ -8,6 +8,9 @@
 namespace search {
 namespace {
 
+// Added to the score of a root move owed forced playouts. Scores are in points, far below this.
+constexpr double kForcedBonus = 1e12;
+
 // Exact final score for the player to move at a finished position.
 float terminal_value(const go::Game& game) {
   const double black = game.final_score();
@@ -119,10 +122,18 @@ void Search::apply_noise() {
   }
 }
 
-uint32_t Search::select_edge(const Node& node, double sigma_prior, bool is_root, double& sigma) {
+double Search::exploration_term(const Node& node, double sigma_prior, double* sigma) const {
   const double w0 = params_.variance_prior_weight;
   const double variance = (w0 * sigma_prior * sigma_prior + node.m2) / (w0 + node.visits);
-  sigma = std::sqrt(variance);
+  if (sigma) *sigma = std::sqrt(variance);
+  const double sigma_eff = std::sqrt(variance + params_.sigma_min * params_.sigma_min);
+  return params_.exploration * sigma_eff * std::sqrt(static_cast<double>(node.visits - 1) + 0.01);
+}
+
+uint32_t Search::select_edge(const Node& node, double sigma_prior, bool is_root, double& sigma) {
+  const double explore = exploration_term(node, sigma_prior, &sigma);
+  const double w0 = params_.variance_prior_weight;
+  const double variance = (w0 * sigma_prior * sigma_prior + node.m2) / (w0 + node.visits);
   const double sigma_eff = std::sqrt(variance + params_.sigma_min * params_.sigma_min);
 
   const Edge* edges = edges_.data() + node.first_edge;
@@ -134,8 +145,9 @@ uint32_t Search::select_edge(const Node& node, double sigma_prior, bool is_root,
   const double reduction = (is_root && noise_active_) ? 0.0 : params_.fpu_reduction;
   const double fpu = parent_weight * node.q + (1 - parent_weight) * node.net_value -
                      reduction * sigma_eff * std::sqrt(visited_prior);
-  const double explore =
-      params_.exploration * sigma_eff * std::sqrt(static_cast<double>(node.visits - 1) + 0.01);
+  // Forced playouts: a visited root move below its minimum is chosen before any other move.
+  const bool force = is_root && forcing();
+  const double force_total = params_.forced_playouts * static_cast<double>(node.visits - 1);
 
   uint32_t best = 0, ties = 0;
   double best_score = -std::numeric_limits<double>::infinity();
@@ -147,7 +159,8 @@ uint32_t Search::select_edge(const Node& node, double sigma_prior, bool is_root,
       q = -child.q;
       child_visits = child.visits;
     }
-    const double score = q + explore * e.prior / (1 + child_visits);
+    double score = q + explore * e.prior / (1 + child_visits);
+    if (force && e.child != 0 && child_visits < std::sqrt(force_total * e.prior)) score += kForcedBonus;
     if (score > best_score) {
       best_score = score;
       best = i;
@@ -240,15 +253,39 @@ void Search::backup(double value) {
   }
 }
 
-void Search::root_visit_counts(uint16_t* out) const {
+void Search::root_visit_counts(uint16_t* out, bool prune) const {
   std::fill_n(out, n_ * n_ + 1, uint16_t{0});
   const Node& root = nodes_[0];
-  for (uint32_t i = 0; i < root.num_edges; ++i) {
-    const Edge& e = edges_[root.first_edge + i];
-    if (e.child != 0) {
-      out[go::point_index(e.move, n_)] =
-          static_cast<uint16_t>(std::min<uint32_t>(nodes_[e.child].visits, 65535));
+  const Edge* edges = edges_.data() + root.first_edge;
+  prune = prune && forcing() && root.visits > 1;
+  uint32_t best = root.num_edges;
+  double explore = 0, best_score = 0;
+  if (prune) {
+    for (uint32_t i = 0; i < root.num_edges; ++i) {
+      if (edges[i].child == 0) continue;
+      if (best == root.num_edges || nodes_[edges[i].child].visits > nodes_[edges[best].child].visits) best = i;
     }
+    explore = exploration_term(root, root_sigma_prior_);
+    const Node& b = nodes_[edges[best].child];
+    best_score = -b.q + explore * edges[best].prior / (1.0 + b.visits);
+  }
+  const double force_total = params_.forced_playouts * static_cast<double>(root.visits - 1);
+  for (uint32_t i = 0; i < root.num_edges; ++i) {
+    const Edge& e = edges[i];
+    if (e.child == 0) continue;
+    const Node& child = nodes_[e.child];
+    double visits = child.visits;
+    if (prune && i != best) {
+      // The fewest visits, down to visits - forced, at which this move would still not be chosen
+      // over the most visited one.
+      const double floor = visits - std::sqrt(force_total * e.prior);
+      const double q = -child.q;
+      double needed = visits;
+      if (q < best_score) needed = explore * e.prior / (best_score - q) - 1.0;
+      visits = std::min(visits, std::ceil(std::max(floor, needed)));
+      if (visits <= 1) visits = 0;
+    }
+    out[go::point_index(e.move, n_)] = static_cast<uint16_t>(std::min(visits, 65535.0));
   }
 }
 

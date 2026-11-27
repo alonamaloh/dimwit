@@ -193,6 +193,55 @@ void test_prior_temperature_and_mixing() {
   CHECK(q[0] > q[1] && q[1] > q[2] && q[2] > q[3]);
 }
 
+// The center is both the policy's favourite and best: 20 for Black once Black holds it, 18 otherwise.
+// Root noise gives a few other moves a first visit; after that, only forced playouts read them.
+void peaked_search(Search& s, int n, int visits) {
+  const Point center = make_point(n / 2, n / 2);
+  std::vector<float> logits(n * n + 1, 0.0f);
+  logits[point_index(center, n)] = 6.0f;
+  s.begin(visits, true);
+  while (s.next_leaf()) {
+    const Game& g = s.leaf_game();
+    const double black = g.board().color(center) == kBlack ? 20.0 : 18.0;
+    s.apply_evaluation(logits.data(), nullptr, static_cast<float>(g.to_move() == kBlack ? black : -black));
+  }
+}
+
+void test_forced_playouts() {
+  const int n = 7, visits = 800;
+  Params forced;
+  forced.forced_playouts = 2;
+  Search s(forced, n, 11), plain(Params{}, n, 11);
+  s.set_root(Game(n, 0.5));
+  plain.set_root(Game(n, 0.5));
+  peaked_search(s, n, visits);
+  peaked_search(plain, n, visits);
+  CHECK(s.validate() && plain.validate());
+
+  std::vector<uint16_t> raw(n * n + 1), pruned(n * n + 1), plain_raw(n * n + 1), plain_pruned(n * n + 1);
+  s.root_visit_counts(raw.data());
+  s.root_visit_counts(pruned.data(), true);
+  plain.root_visit_counts(plain_raw.data());
+  plain.root_visit_counts(plain_pruned.data(), true);
+  CHECK(plain_raw == plain_pruned);  // Nothing to prune without forced playouts.
+
+  int best = 0, read = 0, plain_read = 0;
+  long raw_sum = 0, pruned_sum = 0;
+  for (int i = 0; i <= n * n; ++i) {
+    if (raw[i] > raw[best]) best = i;
+    CHECK(pruned[i] <= raw[i] && pruned[i] != 1);
+    raw_sum += raw[i];
+    pruned_sum += pruned[i];
+    read += raw[i] >= 2;
+    plain_read += plain_raw[i] >= 2;
+  }
+  CHECK(pruned[best] == raw[best]);
+  CHECK(pruned_sum < raw_sum);
+  CHECK(read > plain_read);  // Forcing reads more of the underrated moves.
+  std::printf("forced playouts: %d moves with 2+ visits (%d without), target keeps %ld of %ld visits\n",
+              read, plain_read, pruned_sum, raw_sum);
+}
+
 int main() {
   test_prior_temperature_and_mixing();
   test_tree_invariants();
@@ -201,6 +250,7 @@ int main() {
   test_does_not_concede_by_passing();
   test_score_shift_invariance();
   test_symmetry();
+  test_forced_playouts();
   std::puts("all search tests passed");
   return 0;
 }
