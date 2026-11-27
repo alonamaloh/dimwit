@@ -52,7 +52,7 @@ def read_dump(path):
             return
         n, batch = int(n), int(batch)
         area = n * n
-        raw = take(np.int16, batch * 4 * area).reshape(batch, 4, n, n)
+        raw = take(np.int16, batch * 5 * area).reshape(batch, 5, n, n)[:, :4]  # nn::kRawPlanes is 5.
         glob = take(np.float32, batch * NUM_GLOBAL).reshape(batch, NUM_GLOBAL)
         policy = take(np.float32, batch * (area + 1)).reshape(batch, area + 1)
         ownership = take(np.float32, batch * area).reshape(batch, area)

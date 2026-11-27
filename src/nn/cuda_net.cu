@@ -214,7 +214,7 @@ __global__ void win_extra_kernel(const short* raw, const float* score, const flo
                                  float size_term) {
   const size_t b = thread_index();
   if (b >= static_cast<size_t>(batch)) return;
-  const short* stones = raw + b * 4 * area;
+  const short* stones = raw + b * kRawPlanes * area;
   int occupied = 0;
   for (int p = 0; p < area; ++p) occupied += stones[p] != 0;
   float* f = features + b * inputs + 2 * channels;

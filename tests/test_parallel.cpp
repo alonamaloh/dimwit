@@ -936,9 +936,9 @@ void test_ramp_limits_inflight() {
   class CountingLane final : public InferenceLane {
    public:
     CountingLane(int n, int batch, std::atomic<int>& largest)
-        : n_(n), largest_(largest), raw_(static_cast<size_t>(batch) * 4 * n * n), global_(batch),
+        : n_(n), largest_(largest), raw_(static_cast<size_t>(batch) * nn::kRawPlanes * n * n), global_(batch),
           policy_(static_cast<size_t>(batch) * (n * n + 1)), score_(batch) {}
-    int16_t* spatial(int i) override { return raw_.data() + i * 4 * n_ * n_; }
+    int16_t* spatial(int i) override { return raw_.data() + i * nn::kRawPlanes * n_ * n_; }
     float* global(int i) override { return global_.data() + i; }
     void forward(int batch) override {
       int seen = largest_.load();
@@ -983,9 +983,9 @@ void test_non_finite_network_output() {
   class BadLane final : public InferenceLane {
    public:
     BadLane(int n, int batch, int mode)
-        : n_(n), mode_(mode), raw_(static_cast<size_t>(batch) * 4 * n * n), global_(batch),
+        : n_(n), mode_(mode), raw_(static_cast<size_t>(batch) * nn::kRawPlanes * n * n), global_(batch),
           policy_(static_cast<size_t>(batch) * (n * n + 1)), score_(batch) {}
-    int16_t* spatial(int i) override { return raw_.data() + i * 4 * n_ * n_; }
+    int16_t* spatial(int i) override { return raw_.data() + i * nn::kRawPlanes * n_ * n_; }
     float* global(int i) override { return global_.data() + i; }
     void forward(int batch) override {
       for (int i = 0; i < batch; ++i) {
@@ -1037,9 +1037,9 @@ void test_symmetry_mapping() {
   class SpikeLane final : public InferenceLane {
    public:
     SpikeLane(int n, int batch)
-        : n_(n), raw_(static_cast<size_t>(batch) * 4 * n * n), global_(batch),
+        : n_(n), raw_(static_cast<size_t>(batch) * nn::kRawPlanes * n * n), global_(batch),
           policy_(static_cast<size_t>(batch) * (n * n + 1)), score_(batch) {}
-    int16_t* spatial(int i) override { return raw_.data() + i * 4 * n_ * n_; }
+    int16_t* spatial(int i) override { return raw_.data() + i * nn::kRawPlanes * n_ * n_; }
     float* global(int i) override { return global_.data() + i; }
     void forward(int batch) override {
       const nn::Symmetries symmetries(n_);
