@@ -637,7 +637,8 @@ std::vector<float> Engine::black_ownership() const {
   go::PointMask ko;
   game_.superko_mask(ko);
   for (int s = 0; s < nn::kNumSymmetries; ++s) {
-    nn::encode_raw(game_, ko, symmetries.get(s), lane->spatial(s), lane->global(s));
+    nn::encode_raw(game_, ko, symmetries.get(s), lane->spatial(s), lane->global(s),
+                   backend_.ladder_inputs());
   }
   lane->forward(nn::kNumSymmetries);
   const float sign = game_.to_move() == go::kBlack ? 1.0f : -1.0f;

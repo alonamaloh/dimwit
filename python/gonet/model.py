@@ -36,7 +36,7 @@ def encode(raw):
     Liberties and chain size are one-hot for small counts, plus sqrt(count)/8,
     which keeps every exact count distinct while staying below 2.4 on 19x19.
     """
-    stone, libs, size, ko = raw.unbind(1)
+    stone, libs, size, ko = raw[:, 0], raw[:, 1], raw[:, 2], raw[:, 3]  # A fifth plane may follow.
     planes = [
         torch.ones_like(stone),  # Zero padding turns this into an edge detector.
         stone == 1,

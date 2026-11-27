@@ -20,7 +20,8 @@
 namespace nn {
 namespace {
 
-constexpr int kFeatures = 21;
+constexpr int kBaseFeatures = 21;
+constexpr int kLadderFeatures = kBaseFeatures + go::kLadderCodes;  // One-hot ladder codes 1..5.
 constexpr int kWinExtras = 4;
 constexpr int kThreads = 256;
 constexpr float kRmsEps = 1e-6f;
@@ -47,15 +48,20 @@ __device__ inline size_t thread_index() {
 
 __device__ inline float relu(float v) { return v > 0.0f ? v : 0.0f; }
 
-// raw: [batch][4][area] -> feat: [batch][area][kFeatures]
-__global__ void encode_kernel(const short* raw, __half* feat, int batch, int area) {
+// raw: [batch][kRawPlanes][area] -> feat: [batch][area][features], with features kBaseFeatures,
+// or kLadderFeatures to add the ladder codes.
+__global__ void encode_kernel(const short* raw, __half* feat, int batch, int area, int features) {
   const size_t i = thread_index();
   if (i >= static_cast<size_t>(batch) * area) return;
   const int p = static_cast<int>(i % area);
-  const short* r = raw + (i / area) * 4 * area;
+  const short* r = raw + (i / area) * kRawPlanes * area;
   const int stone = r[p], libs = r[area + p], size = r[2 * area + p], ko = r[3 * area + p];
-  __half* f = feat + i * kFeatures;
-  for (int j = 0; j < kFeatures; ++j) f[j] = __float2half(0.0f);
+  __half* f = feat + i * features;
+  for (int j = 0; j < features; ++j) f[j] = __float2half(0.0f);
+  if (features == kLadderFeatures) {
+    const int code = r[4 * area + p];
+    if (code >= 1 && code <= go::kLadderCodes) f[kBaseFeatures - 1 + code] = __float2half(1.0f);
+  }
   f[0] = __float2half(1.0f);
   f[1] = __float2half(stone == 1 ? 1.0f : 0.0f);
   f[2] = __float2half(stone == 2 ? 1.0f : 0.0f);
@@ -573,12 +579,22 @@ struct GatedBlock {
   DeviceArray<float> pool_norm, pool;  // Empty without global pooling.
 };
 
+int checked_features(const Weights& ws) {
+  const int f = ws.input_features();
+  if (f != kBaseFeatures && f != kLadderFeatures) {
+    throw std::runtime_error("CudaNet: the stem has " + std::to_string(f) + " input planes, expected " +
+                             std::to_string(kBaseFeatures) + " or " + std::to_string(kLadderFeatures));
+  }
+  return f;
+}
+
 }  // namespace
 
 struct CudaNet::Impl {
   int n, area, max_batch;
   int c, cg, cp, co, head_channels;
   float pool_scale;
+  int features;  // Input feature planes of the stem.
 
   cudaStream_t stream = nullptr;
   cublasHandle_t blas = nullptr;
@@ -625,7 +641,8 @@ struct CudaNet::Impl {
         c(ws.channels), cg(ws.gpool_channels), cp(ws.policy_channels),
         co(ws.ownership_channels), head_channels(2 * cp + co),
         pool_scale((n - 14) / 10.0f),
-        stem(ws, "stem", kFeatures, c, 3),
+        features(checked_features(ws)),
+        stem(ws, "stem", features, c, 3),
         head(ws, "head", c, head_channels, 1),
         stem_global(ws.get("stem.global.w", {c, kNumGlobal}).data),
         policy_global_w(ws.get("policy.global.w", {cp + 1, 3 * cp}).data),
@@ -647,12 +664,12 @@ struct CudaNet::Impl {
         policy(static_cast<size_t>(max_batch) * (area + 1)),
         ownership(static_cast<size_t>(max_batch) * area),
         score(max_batch),
-        feat(static_cast<size_t>(max_batch) * area * kFeatures),
+        feat(static_cast<size_t>(max_batch) * area * features),
         x(static_cast<size_t>(max_batch) * area * c),
         y(static_cast<size_t>(max_batch) * area * c),
         h(static_cast<size_t>(max_batch) * area * c),
         head_out(static_cast<size_t>(max_batch) * area * head_channels),
-        cols(static_cast<size_t>(max_batch) * area * 9 * std::max(c, kFeatures)) {
+        cols(static_cast<size_t>(max_batch) * area * 9 * std::max(c, features)) {
     check(cudaStreamCreate(&stream), "cudaStreamCreate");
     check(cublasCreate(&blas), "cublasCreate");
     check(cublasSetStream(blas, stream), "cublasSetStream");
@@ -838,7 +855,7 @@ struct CudaNet::Impl {
     check(cudaMemcpyAsync(global.get(), host_global.get(), batch * kNumGlobal * sizeof(float),
                           cudaMemcpyHostToDevice, stream), "input upload");
 
-    encode_kernel<<<blocks_for(rows), kThreads, 0, stream>>>(raw.get(), feat.get(), batch, area);
+    encode_kernel<<<blocks_for(rows), kThreads, 0, stream>>>(raw.get(), feat.get(), batch, area, features);
     linear(global.get(), stem_global, nullptr, per_batch.get(), batch, kNumGlobal, c);
     conv(stem, feat.get(), x.get(), batch, nullptr, per_batch.get());  // The inputs are not negative.
     if (has_chains) {
@@ -957,7 +974,7 @@ struct CudaNet::Impl {
     check(cudaMemcpyAsync(global.get(), host_global.get(), batch * kNumGlobal * sizeof(float),
                           cudaMemcpyHostToDevice, stream), "input upload");
 
-    encode_kernel<<<blocks_for(rows), kThreads, 0, stream>>>(raw.get(), feat.get(), batch, area);
+    encode_kernel<<<blocks_for(rows), kThreads, 0, stream>>>(raw.get(), feat.get(), batch, area, features);
     linear(global.get(), stem_global, nullptr, per_batch.get(), batch, kNumGlobal, c);
     conv(stem, feat.get(), x.get(), batch, nullptr, per_batch.get());
 
@@ -1020,6 +1037,7 @@ const float* CudaNet::ownership(int i) const {
 }
 float CudaNet::score(int i) const { return impl_->host_score.get()[i]; }
 bool CudaNet::has_win() const { return impl_->has_win; }
+bool CudaNet::ladder_inputs() const { return impl_->features == kLadderFeatures; }
 void CudaNet::set_komi(int i, float komi_for_mover) {
   if (!impl_->has_win) throw std::logic_error("CudaNet: these weights have no win head");
   impl_->host_komi->get()[i] = komi_for_mover;

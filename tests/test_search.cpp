@@ -131,19 +131,19 @@ void test_symmetry() {
   const int n = 7;
   const nn::Symmetries symmetries(n);
   const Game g = game_from(n, 0.0, {make_point(1, 0), make_point(4, 2), make_point(6, 5)});
-  std::vector<int16_t> base(4 * n * n), transformed(4 * n * n);
+  std::vector<int16_t> base(nn::kRawPlanes * n * n), transformed(nn::kRawPlanes * n * n);
   float global[1];
   PointMask ko;
   g.superko_mask(ko);
-  nn::encode_raw(g, ko, nullptr, base.data(), global);
+  nn::encode_raw(g, ko, nullptr, base.data(), global, true);
   for (int s = 0; s < nn::kNumSymmetries; ++s) {
     const uint16_t* map = symmetries.get(s);
     std::vector<int> hits(n * n, 0);
     for (int i = 0; i < n * n; ++i) hits[map[i]]++;
     for (int h : hits) CHECK(h == 1);
 
-    nn::encode_raw(g, ko, map, transformed.data(), global);
-    for (int plane = 0; plane < 4; ++plane) {
+    nn::encode_raw(g, ko, map, transformed.data(), global, true);
+    for (int plane = 0; plane < nn::kRawPlanes; ++plane) {
       for (int i = 0; i < n * n; ++i) {
         CHECK(transformed[plane * n * n + map[i]] == base[plane * n * n + i]);
       }

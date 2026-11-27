@@ -37,6 +37,11 @@ struct Weights {
   }
   // A final-margin head predicts the whole margin distribution, so it can read any komi.
   bool win_any_komi() const { return has("margin.out.w"); }
+  // Input feature planes of the stem: 21, or 26 with the ladder codes (version 2 only).
+  int input_features() const {
+    return version == 2 && has("stem.w") ? tensors.at("stem.w").shape.back() : 21;
+  }
+  bool ladder_inputs() const { return input_features() > 21; }
 };
 
 }  // namespace nn

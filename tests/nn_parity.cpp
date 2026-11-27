@@ -28,7 +28,7 @@ void fill_batch(nn::CudaNet& net, int batch, std::mt19937_64& rng) {
     Game game(n, 0.0);
     while (!game.is_over() && game.move_count() < 3 * n * n && filled < batch) {
       if (rng() % 4 == 0) {
-        nn::encode_raw(game, net.spatial(filled), net.global(filled));
+        nn::encode_raw(game, net.spatial(filled), net.global(filled), net.ladder_inputs());
         ++filled;
       }
       legal.clear();

@@ -1,14 +1,19 @@
-// Raw network input. Must match python/gonet/model.py.
+// Raw network input. Must match python/gonet/model.py and python/gonet/arch.py.
 #pragma once
 
 #include <array>
 #include <cstdint>
 
 #include "go/board.h"
+#include "go/ladder.h"
 
 namespace nn {
 
-inline constexpr int kRawPlanes = 4;  // stone (0/1 own/2 opponent), liberties, chain size, superko
+// Self-play records hold the first four planes: stone (0 empty, 1 own, 2 opponent), liberties,
+// chain size and superko. The network input adds the ladder codes of go/ladder.h, which stay zero
+// for networks that do not read them.
+inline constexpr int kDataPlanes = 4;
+inline constexpr int kRawPlanes = 5;
 inline constexpr int kNumGlobal = 1;  // previous move was a pass
 inline constexpr int kNumSymmetries = 8;
 
@@ -34,10 +39,10 @@ class Symmetries {
   std::array<std::array<uint16_t, go::kMaxSize * go::kMaxSize>, kNumSymmetries> maps_{};
 };
 
-// spatial: [kRawPlanes][n*n], row-major. global: [kNumGlobal].
+// The four data planes into spatial: [kDataPlanes][n*n], row-major. global: [kNumGlobal].
 // If symmetry is given, the value for canonical point i is written at symmetry[i].
-inline void encode_raw(const go::Game& game, const go::PointMask& ko, const uint16_t* symmetry,
-                       int16_t* spatial, float* global) {
+inline void encode_data_planes(const go::Game& game, const go::PointMask& ko, const uint16_t* symmetry,
+                               int16_t* spatial, float* global) {
   const go::Board& b = game.board();
   const int n = b.size(), area = n * n;
   const go::Color me = game.to_move();
@@ -56,10 +61,30 @@ inline void encode_raw(const go::Game& game, const go::PointMask& ko, const uint
   global[0] = game.previous_was_pass() ? 1.0f : 0.0f;
 }
 
-inline void encode_raw(const go::Game& game, int16_t* spatial, float* global) {
+// Network input: spatial is [kRawPlanes][n*n]. The ladder plane is filled only if ladder is set.
+inline void encode_raw(const go::Game& game, const go::PointMask& ko, const uint16_t* symmetry,
+                       int16_t* spatial, float* global, bool ladder = false) {
+  encode_data_planes(game, ko, symmetry, spatial, global);
+  const int area = game.board().size() * game.board().size();
+  int16_t* codes = spatial + kDataPlanes * area;
+  if (ladder) {
+    go::ladder_plane(game.board(), game.to_move(), codes, symmetry);
+  } else {
+    for (int i = 0; i < area; ++i) codes[i] = 0;
+  }
+}
+
+inline void encode_raw(const go::Game& game, int16_t* spatial, float* global, bool ladder = false) {
   go::PointMask ko;
   game.superko_mask(ko);
-  encode_raw(game, ko, nullptr, spatial, global);
+  encode_raw(game, ko, nullptr, spatial, global, ladder);
+}
+
+// A self-play record's planes: [kDataPlanes][n*n].
+inline void encode_data(const go::Game& game, int16_t* spatial, float* global) {
+  go::PointMask ko;
+  game.superko_mask(ko);
+  encode_data_planes(game, ko, nullptr, spatial, global);
 }
 
 }  // namespace nn

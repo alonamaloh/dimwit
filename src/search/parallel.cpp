@@ -275,7 +275,8 @@ struct ParallelSearch::Impl {
         symmetries(board_size),
         root_game(board_size, 0.0),
         analysis(board_size * board_size),
-        spare_analysis(board_size * board_size) {
+        spare_analysis(board_size * board_size),
+        ladder_inputs(b.ladder_inputs()) {
     if (cfg.threads < 1 || cfg.inflight < 1 || cfg.batch < 1 || cfg.lanes < 1 ||
         cfg.batch_wait_ms < 0 || cfg.max_tree_bytes == 0) {
       throw std::invalid_argument("invalid parallel search configuration");
@@ -935,7 +936,7 @@ struct ParallelSearch::Impl {
     w.game.classify_moves(r->legal, w.superko);
     r->symmetry =
         cfg.random_symmetry ? symmetries.get(static_cast<int>(w.rng() % nn::kNumSymmetries)) : nullptr;
-    nn::encode_raw(w.game, w.superko, r->symmetry, r->raw.data(), r->global);
+    nn::encode_raw(w.game, w.superko, r->symmetry, r->raw.data(), r->global, ladder_inputs);
     r->komi_for_mover = static_cast<float>(komi_for(w.game.to_move()));
     r->mover = w.game.to_move();
     r->path.swap(w.path);
@@ -1202,6 +1203,7 @@ struct ParallelSearch::Impl {
   Pool<Node> nodes, spare_nodes;
   Pool<Edge> edges, spare_edges;
   AnalysisPool analysis, spare_analysis;
+  bool ladder_inputs;  // The network reads the ladder plane.
   std::vector<int64_t> root_owner_sum;  // Rounded ownership over the root's subtree.
   int64_t root_owner_weight = 0;
   mutable std::mutex backup_mutex;

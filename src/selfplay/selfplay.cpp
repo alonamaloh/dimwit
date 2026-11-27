@@ -39,7 +39,7 @@ constexpr size_t kCappedOffset = 10;
 
 size_t record_bytes(int n) {
   const size_t area = static_cast<size_t>(n) * n;
-  return kHeaderBytes + nn::kRawPlanes * area * sizeof(int16_t) + (area + 1) * sizeof(uint16_t) +
+  return kHeaderBytes + nn::kDataPlanes * area * sizeof(int16_t) + (area + 1) * sizeof(uint16_t) +
          area;
 }
 
@@ -220,7 +220,8 @@ class Runner {
           const int b = static_cast<int>(active.size());
           slot->symmetry = static_cast<int>(slot->rng() % nn::kNumSymmetries);
           nn::encode_raw(slot->search.leaf_game(), slot->search.leaf_superko(),
-                         symmetries.get(slot->symmetry), net.spatial(b), net.global(b));
+                         symmetries.get(slot->symmetry), net.spatial(b), net.global(b),
+                         net.ladder_inputs());
           active.push_back(slot.get());
         }
         if (active.empty()) break;
@@ -296,10 +297,10 @@ class Runner {
 
     std::vector<int16_t>& raw = raw_scratch();
     std::vector<uint16_t>& visits = visits_scratch();
-    raw.resize(nn::kRawPlanes * area_);
+    raw.resize(nn::kDataPlanes * area_);
     visits.resize(area_ + 1);
     float global[nn::kNumGlobal];
-    nn::encode_raw(game, raw.data(), global);
+    nn::encode_data(game, raw.data(), global);
     s.search.root_visit_counts(visits.data());
     std::memcpy(r + kHeaderBytes, raw.data(), raw.size() * sizeof(int16_t));
     std::memcpy(r + kHeaderBytes + raw.size() * sizeof(int16_t), visits.data(),

@@ -102,7 +102,8 @@ class MatchRunner {
           slot->symmetry = static_cast<int>(slot->rng() % nn::kNumSymmetries);
           const search::Search& s = slot->searches[slot->side];
           nn::encode_raw(s.leaf_game(), s.leaf_superko(), symmetries.get(slot->symmetry),
-                         nets[slot->side]->spatial(b), nets[slot->side]->global(b));
+                         nets[slot->side]->spatial(b), nets[slot->side]->global(b),
+                         nets[slot->side]->ladder_inputs());
           list.push_back(slot.get());
         }
         if (pending[0].empty() && pending[1].empty()) break;

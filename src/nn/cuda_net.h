@@ -33,6 +33,7 @@ class CudaNet {
   const float* ownership(int i) const;  // [n*n] logits; tanh gives the owner, +1 is the mover.
   float score(int i) const;  // Expected score margin for the mover: sum of tanh(ownership).
   bool has_win() const;
+  bool ladder_inputs() const;  // The network reads the ladder plane of the inputs.
   float win(int i) const;  // Win prediction for the mover in [-1, 1]. Needs a win head.
 
  private:

@@ -5,13 +5,15 @@ outputs as gonet.model.Net. Normalization uses no batch statistics, so a network
 behaves identically in training and inference and at any batch size.
 """
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from gonet.chain import chain_graph, q_eyeish
+from gonet.ladder import CODES as LADDER_CODES
+from gonet.ladder import ladder_codes
 from gonet.model import NUM_FEATURES, NUM_GLOBAL, encode, pool
 
 RMS_EPS = 1e-6
@@ -31,6 +33,7 @@ class ArchConfig:
     chain_blocks: tuple = ()  # Blocks followed by a chain layer.
     chain_channels: int = 32
     eyeish: bool = False  # Adds the two q_eyeish input planes.
+    ladder: bool = False  # Adds the one-hot ladder codes of gonet.ladder (src/go/ladder.h).
     reply_head: bool = False  # Predicts the search distribution of the opponent's next move.
     score_head: bool = False  # Predicts the distribution of the final area margin.
     max_margin: int = 81
@@ -40,7 +43,7 @@ class ArchConfig:
 
     @property
     def num_features(self):
-        return NUM_FEATURES + 2 * self.eyeish
+        return NUM_FEATURES + 2 * self.eyeish + LADDER_CODES * self.ladder
 
     @property
     def activation(self):
@@ -187,6 +190,16 @@ class ChainPool(nn.Module):
         return x + update.reshape(b, n, n, c).permute(0, 3, 1, 2)
 
 
+def ladder_features(raw):
+    """[B, LADDER_CODES, N, N] one-hot ladder codes 1..5: raw's fifth plane, as the engine sends it,
+    or computed from the stones with the engine's reader when only the four data planes are given."""
+    if raw.shape[1] > 4:
+        codes = raw[:, 4].long()
+    else:
+        codes = torch.from_numpy(ladder_codes(raw[:, :1].cpu().numpy())).to(raw.device).long()
+    return torch.stack([codes == k for k in range(1, LADDER_CODES + 1)], 1)
+
+
 class ArchNet(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -218,6 +231,8 @@ class ArchNet(nn.Module):
         features = encode(raw)
         if self.cfg.eyeish:
             features = torch.cat([features, q_eyeish(stone).to(features.dtype)], 1)
+        if self.cfg.ladder:
+            features = torch.cat([features, ladder_features(raw).to(features.dtype)], 1)
         graph = chain_graph(stone) if self.chains else None
         x = self.stem(features) + self.stem_global(glob)[:, :, None, None]
         for i, block in enumerate(self.blocks):
@@ -417,3 +432,7 @@ VARIANTS = {
     "swiglu_b6_h288": ArchConfig(block="swiglu", blocks=6, hidden=288),
     "reglu_b6_h288": ArchConfig(block="reglu", blocks=6, hidden=288),
 }
+# Each SwiGLU network with both auxiliary heads also comes with the ladder plane.
+for _name, _cfg in list(VARIANTS.items()):
+    if _cfg.block == "swiglu" and _cfg.reply_head and _cfg.score_head:
+        VARIANTS[_name + "_ladder"] = replace(_cfg, ladder=True)

@@ -48,6 +48,8 @@ class InferenceBackend {
   virtual int win_board_size() const { return 0; }
   // True if the win prediction is valid at any komi, not only at win_komi().
   virtual bool win_any_komi() const { return false; }
+  // True if the network reads the ladder plane, so the inputs must include it.
+  virtual bool ladder_inputs() const { return false; }
 };
 
 // What the search maximizes, for the player to move:
