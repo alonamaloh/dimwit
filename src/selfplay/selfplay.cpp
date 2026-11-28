@@ -43,6 +43,42 @@ size_t record_bytes(int n) {
          area;
 }
 
+struct StartPosition {
+  std::vector<int8_t> stones;  // 0 empty, 1 the player to move, 2 the opponent.
+  bool prev_pass = false;
+};
+
+std::vector<StartPosition> load_start_positions(const std::string& path, int n) {
+  std::vector<StartPosition> out;
+  std::ifstream in(path);
+  if (!in) throw std::runtime_error("cannot read " + path);
+  std::string board;
+  int prev_pass = 0;
+  while (in >> board >> prev_pass) {
+    if (static_cast<int>(board.size()) != n * n) throw std::runtime_error("bad start position in " + path);
+    StartPosition p;
+    p.prev_pass = prev_pass != 0;
+    for (char c : board) p.stones.push_back(static_cast<int8_t>(c == 'X' ? 1 : c == 'O' ? 2 : 0));
+    out.push_back(std::move(p));
+  }
+  return out;
+}
+
+// The player to move becomes Black. False if the stones do not form a legal position.
+bool build_start(const StartPosition& p, int n, go::Game& game) {
+  for (int i = 0; i < n * n; ++i) {
+    if (!p.stones[i]) continue;
+    game.set_to_move(p.stones[i] == 1 ? go::kBlack : go::kWhite);
+    if (!game.play(go::make_point(i % n, i / n))) return false;
+  }
+  if (p.prev_pass) {
+    game.set_to_move(go::kWhite);
+    if (!game.play(go::kPass)) return false;
+  }
+  game.set_to_move(go::kBlack);
+  return true;
+}
+
 // A single-point eye that the opponent cannot falsify. Used only for statistics.
 bool is_true_eye(const go::Board& b, go::Point p, go::Color c) {
   for (int d : {-go::kStride, -1, 1, go::kStride}) {
@@ -152,7 +188,11 @@ class Runner {
         area_(cfg.board_size * cfg.board_size),
         record_bytes_(record_bytes(cfg.board_size)),
         max_moves_(cfg.max_moves_per_point * area_),
-        writer_(cfg) {}
+        writer_(cfg) {
+    if (!cfg.start_positions.empty() && cfg.start_fraction > 0) {
+      starts_ = load_start_positions(cfg.start_positions, n_);
+    }
+  }
 
   Summary run() {
     const auto start = std::chrono::steady_clock::now();
@@ -189,6 +229,7 @@ class Runner {
     s.final_neutral = final_neutral_;
     s.final_atari_stones = final_atari_stones_;
     s.final_boards_with_atari = final_boards_with_atari_;
+    s.branched = branched_;
     s.seconds = seconds();
     return s;
   }
@@ -262,11 +303,20 @@ class Runner {
     s.movers.clear();
 
     go::Game game(n_, 0.0);
-    go::PointMask superko;
-    for (int i = 0; i < cfg_.opening_moves; ++i) {
-      game.classify_moves(s.legal, superko);
-      if (s.legal.empty()) break;
-      game.play(s.legal[s.rng() % s.legal.size()]);
+    bool branched = false;
+    if (!starts_.empty() && std::uniform_real_distribution<double>(0, 1)(s.rng) < cfg_.start_fraction) {
+      branched = build_start(starts_[s.rng() % starts_.size()], n_, game);
+      if (!branched) game = go::Game(n_, 0.0);
+    }
+    if (branched) {
+      ++branched_;
+    } else {
+      go::PointMask superko;
+      for (int i = 0; i < cfg_.opening_moves; ++i) {
+        game.classify_moves(s.legal, superko);
+        if (s.legal.empty()) break;
+        game.play(s.legal[s.rng() % s.legal.size()]);
+      }
     }
     s.search.set_root(game);
     s.in_game = true;
@@ -390,7 +440,8 @@ class Runner {
   std::atomic<long> next_game_{0}, games_{0}, moves_{0}, positions_{0}, policy_positions_{0};
   std::atomic<long> capped_{0}, evals_{0}, black_margin_sum_{0}, abs_margin_sum_{0};
   std::atomic<long> eye_fills_{0}, atari_eye_fills_{0}, final_neutral_{0};
-  std::atomic<long> final_atari_stones_{0}, final_boards_with_atari_{0};
+  std::atomic<long> final_atari_stones_{0}, final_boards_with_atari_{0}, branched_{0};
+  std::vector<StartPosition> starts_;
   std::atomic<int> running_{0};
   std::atomic<bool> stop_{false};
   std::mutex error_mutex_;

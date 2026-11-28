@@ -297,6 +297,64 @@ def surprise_weights(kl, fraction):
     return ((1 - fraction) + fraction * kl / mean).astype(np.float32)
 
 
+class Shadow:
+    """A second network, usually larger, trained on exactly the ladder's batches (KataGo trains
+    bigger networks this way before they take over self-play). It never plays in the ladder; its
+    weight average is exported every few generations for equal-time matches against the ladder's."""
+
+    def __init__(self, run, variant, init, device):
+        self.path, self.variant, self.device = run / "shadow.pt", variant, device
+        self.model = build_model(variant).to(device)
+        if self.path.exists():
+            ckpt = torch.load(self.path, map_location=device, weights_only=False)
+            if ckpt["variant"] != variant:
+                raise SystemExit(f"{self.path} holds {ckpt['variant']}, not {variant}")
+            self.model.load_state_dict(ckpt["model"])
+            self.ema = copy.deepcopy(self.model)
+            self.ema.load_state_dict(ckpt["ema"])
+            self.state, grad_norms = ckpt["state"], ckpt["grad_norms"]
+        else:
+            weights = torch.load(init, map_location=device, weights_only=False)["ema"]
+            stem = self.model.stem.weight
+            if weights["stem.weight"].shape[1] < stem.shape[1]:  # Graft missing input planes at zero.
+                old = weights["stem.weight"]
+                weights["stem.weight"] = torch.cat([old, old.new_zeros(old.shape[0], stem.shape[1] - old.shape[1],
+                                                                       *old.shape[2:])], 1)
+            missing, unexpected = self.model.load_state_dict(weights, strict=False)
+            if unexpected or any(not m.startswith(("soft_out.", "soft_pass.")) for m in missing):
+                raise SystemExit(f"{init} does not fit {variant}: missing {missing}, unexpected {unexpected}")
+            self.ema = copy.deepcopy(self.model)
+            self.state, grad_norms = {"steps": 100_000, "samples_trained": 10 ** 9, "init": str(init)}, []
+        self.ema.eval()
+        self.optimizer = torch.optim.SGD(param_groups(self.model), lr=LR, momentum=MOMENTUM, nesterov=True)
+        if self.path.exists():
+            self.optimizer.load_state_dict(ckpt["optimizer"])
+        self.grad_norms = deque(grad_norms, maxlen=1000)
+
+    def train(self, replay, window, steps, rng):
+        return train_steps(self.model, self.ema, self.optimizer, replay, window, steps, self.state,
+                           self.grad_norms, rng, self.device)
+
+    def save(self, generation):
+        self.state["generation"] = generation
+        tmp = self.path.with_suffix(".tmp")
+        torch.save({"variant": self.variant, "model": self.model.state_dict(), "ema": self.ema.state_dict(),
+                    "optimizer": self.optimizer.state_dict(), "state": self.state,
+                    "grad_norms": list(self.grad_norms)}, tmp)
+        os.replace(tmp, self.path)
+
+
+def write_start_positions(path, rows, kl, share):
+    """The most surprising positions of a generation, for self-play to start games from
+    (selfplay --start-positions): the stones from the mover's side and the previous-pass flag."""
+    count = max(1, int(share * len(rows)))
+    top = np.argsort(kl)[-count:]
+    lines = ["".join(".XO"[v] for v in rows["raw"][i, 0].reshape(-1)) + f" {int(rows['prev_pass'][i])}" for i in top]
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+
+
 def build_model(variant):
     """The ladder's network: a named variant, or the original batch-norm network."""
     return ArchNet(VARIANTS[variant]) if variant else Net(Config())
@@ -433,7 +491,7 @@ def search_flags(args):
 
 def play_match(run, a, b, args, seed):
     out = run / "match.json"
-    run_logged([ROOT / "build" / "match", "--a", a, "--b", b, "--size", args.size,
+    run_logged([Path(getattr(args, "engine_dir", ROOT / "build")) / "match", "--a", a, "--b", b, "--size", args.size,
                 "--pairs", args.match_pairs, "--visits", args.match_visits, "--seed", seed,
                 *search_flags(args), "--json", out], run / "match.log")
     return json.loads(out.read_text())
@@ -506,6 +564,14 @@ def main():
     parser.add_argument("--lr", type=float, default=LR, help="learning rate after warm-up")
     parser.add_argument("--forced-playouts", type=float, default=0.0,
                         help="k for KataGo's forced playouts and policy target pruning in self-play (0: off)")
+    parser.add_argument("--engine-dir", type=Path, default=ROOT / "build", help="folder with selfplay and match")
+    parser.add_argument("--shadow-variant", default="", help="also train this network on the same batches")
+    parser.add_argument("--shadow-init", type=Path, help="net.pt to start the shadow from (first run only)")
+    parser.add_argument("--shadow-export-every", type=int, default=10, help="generations between shadow exports")
+    parser.add_argument("--branch-fraction", type=float, default=0.0,
+                        help="share of self-play games started from the last generation's most surprising positions")
+    parser.add_argument("--branch-share", type=float, default=0.02,
+                        help="share of a generation's rows kept as start positions, by surprise")
     parser.add_argument("--surprise-weight", type=float, default=0.0,
                         help="fraction of each generation's training weight given by policy surprise (0: off)")
     args = parser.parse_args()
@@ -556,6 +622,7 @@ def main():
     rng = np.random.default_rng(args.seed + 1000 * state["generation"])
     replay = Replay(args.size, WINDOW_MAX)
     holdout = Replay(args.size, HOLDOUT_CAPACITY)
+    shadow = Shadow(run, args.shadow_variant, args.shadow_init, device) if args.shadow_variant else None
     weigh = None
     if args.surprise_weight > 0:
         def weigh(rows):
@@ -587,11 +654,14 @@ def main():
         final = run / "data" / f"gen_{generation:05d}"
         tmp = final.with_name(final.name + ".tmp")
         stats_path = run / "selfplay_stats.json"
-        run_logged([ROOT / "build" / "selfplay", "--weights", state["best"], "--out", tmp,
+        starts = run / "branch_positions.txt"
+        run_logged([args.engine_dir / "selfplay", "--weights", state["best"], "--out", tmp,
                     "--size", args.size, "--games", args.games_per_gen, "--workers", args.workers,
                     "--batch", args.batch, "--full-visits", full, "--cheap-visits", cheap,
                     "--seed", args.seed * 100000 + generation, *search_flags(args),
                     *(["--forced-playouts", args.forced_playouts] if args.forced_playouts > 0 else []),
+                    *(["--start-positions", starts, "--start-fraction", args.branch_fraction]
+                      if args.branch_fraction > 0 and starts.exists() else []),
                     "--stats", stats_path],
                    run / "selfplay.log")
         os.replace(tmp, final)
@@ -599,7 +669,10 @@ def main():
 
         train_rows, held_rows = load_generation(final, generation, rng)
         newest = evaluate(ema, train_rows, device) if state["net_version"] > 0 else None
-        weights = None if weigh is None else weigh(train_rows)
+        kl = policy_surprise(ema, train_rows, device) if weigh is not None or args.branch_fraction > 0 else None
+        weights = None if weigh is None else surprise_weights(kl, args.surprise_weight)
+        if args.branch_fraction > 0:
+            write_start_positions(starts, train_rows, kl, args.branch_share)
         replay.add(train_rows, next_visits(final, train_rows), weights)
         holdout.add(held_rows)
         state["rows_total"] += len(train_rows)
@@ -608,7 +681,8 @@ def main():
         record = {"generation": generation, "selfplay": stats, "visits": [full, cheap],
                   "new_rows": len(train_rows), "newest": newest,
                   "priors": {"temperature": args.policy_temperature, "uniform": args.uniform_prior},
-                  "lr": LR, "forced_playouts": args.forced_playouts, "surprise_weight": args.surprise_weight}
+                  "lr": LR, "forced_playouts": args.forced_playouts, "surprise_weight": args.surprise_weight,
+                  "branch_fraction": args.branch_fraction}
         if weights is not None:
             record["weights"] = {"max": float(weights.max()), "top_decile_share":
                                  float(np.sort(weights)[-max(1, len(weights) // 10):].sum() / weights.sum())}
@@ -618,11 +692,21 @@ def main():
             window = window_size(state["rows_total"], args.min_rows)
             steps = state["bucket"] // BATCH
             state["bucket"] -= steps * BATCH
+            shadow_rng = copy.deepcopy(rng)  # The shadow trains on the same batches.
             record["train"] = train_steps(model, ema, optimizer, replay, window, steps, state,
                                           grad_norms, rng, device)
+            if shadow is not None:
+                record["shadow_train"] = shadow.train(replay, window, steps, shadow_rng)
             record["train"].update(window=window, steps=steps)
             reestimate_batch_norm(ema, replay, window, rng, device)
-            record["holdout"] = evaluate(ema, holdout_rows(holdout, rng), device)
+            held = holdout_rows(holdout, rng)
+            record["holdout"] = evaluate(ema, held, device)
+            if shadow is not None:
+                record["shadow_holdout"] = evaluate(shadow.ema, held, device)
+                shadow.save(generation)
+                if generation % args.shadow_export_every == 0:
+                    (run / "shadow_nets").mkdir(exist_ok=True)
+                    export_net(shadow.ema, run / "shadow_nets" / f"shadow_{generation:05d}.bin")
 
             state["candidate"] += 1
             candidate = run / "nets" / f"net_{state['candidate']:05d}.bin"

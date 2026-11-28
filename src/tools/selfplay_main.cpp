@@ -18,9 +18,12 @@ const char* const kUsage =
     "  [--positions-per-file 50000] [--exploration 2.5] [--sigma-min 0.5]\n"
     "  [--fpu-reduction 0.5] [--variance-prior-weight 2]\n"
     "  [--dirichlet-total-alpha 10.83] [--dirichlet-weight 0.25] [--policy-temperature 1]\n"
-    "  [--uniform-prior 0] [--forced-playouts 0] [--stats FILE]\n"
+    "  [--uniform-prior 0] [--forced-playouts 0] [--start-positions FILE] [--start-fraction 0]\n"
+    "  [--stats FILE]\n"
     "  --forced-playouts K: full searches give each visited root move sqrt(K * prior * visits)\n"
-    "  visits, and their policy targets drop those visits again (KataGo uses 2).\n";
+    "  visits, and their policy targets drop those visits again (KataGo uses 2).\n"
+    "  --start-positions: one position per line, n*n characters (X to move, O opponent, . empty)\n"
+    "  and 1 if the opponent just passed; --start-fraction of the games start from one of them.\n";
 
 }  // namespace
 
@@ -59,6 +62,10 @@ int main(int argc, char** argv) {
     args.erase("weights");
     args.erase("out");
     args.erase("stats");
+    if (args.count("start-positions")) {
+      cfg.start_positions = args["start-positions"];
+      args.erase("start-positions");
+    }
     take("size", cfg.board_size);
     take("games", cfg.games);
     take("workers", cfg.workers);
@@ -80,6 +87,7 @@ int main(int argc, char** argv) {
     take("policy-temperature", cfg.search.policy_temperature);
     take("uniform-prior", cfg.search.uniform_prior);
     take("forced-playouts", cfg.search.forced_playouts);
+    take("start-fraction", cfg.start_fraction);
     if (!(cfg.search.forced_playouts >= 0 && cfg.search.forced_playouts <= 100)) {
       std::fputs("--forced-playouts must be in [0, 100]\n", stderr);
       return 2;
@@ -111,10 +119,10 @@ int main(int argc, char** argv) {
                    "\"policy_positions\": %ld, \"capped\": %ld, \"evals\": %ld, "
                    "\"seconds\": %.3f, \"black_margin_sum\": %ld, \"abs_margin_sum\": %ld, "
                    "\"eye_fills\": %ld, \"atari_eye_fills\": %ld, \"final_neutral\": %ld, "
-                   "\"final_atari_stones\": %ld, \"final_boards_with_atari\": %ld}\n",
+                   "\"final_atari_stones\": %ld, \"final_boards_with_atari\": %ld, \"branched\": %ld}\n",
                    s.games, s.moves, s.positions, s.policy_positions, s.capped, s.evals, s.seconds,
                    s.black_margin_sum, s.abs_margin_sum, s.eye_fills, s.atari_eye_fills,
-                   s.final_neutral, s.final_atari_stones, s.final_boards_with_atari);
+                   s.final_neutral, s.final_atari_stones, s.final_boards_with_atari, s.branched);
       if (std::fclose(f) != 0) throw std::runtime_error("cannot write " + stats_path);
     }
   } catch (const std::exception& e) {

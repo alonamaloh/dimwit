@@ -24,6 +24,11 @@ struct Config {
   uint64_t seed = 1;
   int positions_per_file = 50000;
   std::string out_dir;
+  // Start positions (one per line: n*n characters, X the player to move, O the opponent, . empty,
+  // then 1 if the opponent just passed). start_fraction of the games start from a random one of
+  // them instead of the random opening.
+  std::string start_positions;
+  double start_fraction = 0;
   search::Params search;
 };
 
@@ -33,6 +38,7 @@ struct Summary {
   // Measurements only: none of these influence play.
   long eye_fills = 0, atari_eye_fills = 0;  // Moves into own true eye; those leaving one liberty.
   long final_neutral = 0, final_atari_stones = 0, final_boards_with_atari = 0;  // Finished games.
+  long branched = 0;  // Games started from a start position.
   double seconds = 0;
 };
 
