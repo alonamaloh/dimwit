@@ -46,6 +46,8 @@ WEIGHT_DECAY = 3e-5
 OWNERSHIP_WEIGHT = 1.5
 REPLY_WEIGHT = 0.15
 SCORE_WEIGHT = 0.02
+SOFT_POLICY_WEIGHT = 1.0  # Networks with a soft-policy head (KataGo's auxiliary soft policy target).
+SOFT_POLICY_POWER = 0.25
 EMA_DECAY = 0.999
 TRAIN_SAMPLES_PER_ROW = 4
 MAX_ROWS_PER_GAME = 64
@@ -311,7 +313,7 @@ def has_aux_heads(model):
 def param_groups(model):
     """Weight decay on weights only: not norms, biases, or the output layers."""
     output_layers = {model.policy_out, model.ownership_out}
-    for name in ("reply_out", "reply_pass", "score_out"):
+    for name in ("reply_out", "reply_pass", "score_out", "soft_out", "soft_pass"):
         if hasattr(model, name):
             output_layers.add(getattr(model, name))
     decay, no_decay = [], []
@@ -354,7 +356,8 @@ def reestimate_batch_norm(model, replay, window, rng, device):
 def train_steps(model, ema, optimizer, replay, window, steps, state, grad_norms, rng, device):
     model.train()
     aux = has_aux_heads(model)
-    totals = np.zeros(4)
+    soft = isinstance(model, ArchNet) and model.cfg.soft_policy
+    totals = np.zeros(5)
     clipped = 0
     params = list(model.parameters())
     for _ in range(steps):
@@ -367,7 +370,8 @@ def train_steps(model, ema, optimizer, replay, window, steps, state, grad_norms,
         if aux:
             raw, glob, policy, own, reply, has_reply = to_aux_batch(
                 *replay.sample_with_reply(BATCH, window, rng), device, True)
-            policy_logits, own_logits, reply_logits, score_logits = model.training_outputs(model.trunk(raw, glob))
+            outputs = model.training_outputs(model.trunk(raw, glob), soft=soft)
+            policy_logits, own_logits, reply_logits, score_logits = outputs[:4]
         else:
             raw, glob, policy, own = to_batch(*replay.sample(BATCH, window, rng), device, True)
             policy_logits, own_logits = model(raw, glob)
@@ -380,6 +384,12 @@ def train_steps(model, ema, optimizer, replay, window, steps, state, grad_norms,
         if score_logits is not None:
             score_nll = threshold_loss(score_logits, own.sum(1))
             loss = loss + SCORE_WEIGHT * score_nll
+        soft_ce = torch.zeros((), device=device)
+        if soft:
+            target = policy.pow(SOFT_POLICY_POWER)
+            target = target / target.sum(1, keepdim=True)
+            soft_ce = -(target * F.log_softmax(outputs[4], 1)).sum(1).mean()
+            loss = loss + SOFT_POLICY_WEIGHT * soft_ce
         if not torch.isfinite(loss):
             raise RuntimeError(f"non-finite loss at step {state['steps']}")
 
@@ -394,11 +404,13 @@ def train_steps(model, ema, optimizer, replay, window, steps, state, grad_norms,
 
         state["steps"] += 1
         state["samples_trained"] += BATCH
-        totals += (policy_ce.item(), own_ce.item(), reply_ce.item(), score_nll.item())
+        totals += (policy_ce.item(), own_ce.item(), reply_ce.item(), score_nll.item(), soft_ce.item())
     result = {"train_policy_ce": totals[0] / steps, "train_ownership_ce": totals[1] / steps,
               "clip_rate": clipped / steps, "grad_norm": float(np.median(grad_norms))}
     if aux:
         result.update(train_reply_ce=totals[2] / steps, train_score_nll=totals[3] / steps)
+    if soft:
+        result.update(train_soft_policy_ce=totals[4] / steps)
     return result
 
 

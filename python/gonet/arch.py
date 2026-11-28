@@ -35,6 +35,7 @@ class ArchConfig:
     eyeish: bool = False  # Adds the two q_eyeish input planes.
     ladder: bool = False  # Adds the one-hot ladder codes of gonet.ladder (src/go/ladder.h).
     reply_head: bool = False  # Predicts the search distribution of the opponent's next move.
+    soft_policy: bool = False  # Training-only head for the search distribution flattened to the power 1/4.
     score_head: bool = False  # Predicts the distribution of the final area margin.
     max_margin: int = 81
     score_channels: int = 32
@@ -219,6 +220,9 @@ class ArchNet(nn.Module):
         if cfg.reply_head:
             self.reply_out = nn.Conv2d(cp, 1, 1)
             self.reply_pass = nn.Linear(cp + 1, 1)
+        if cfg.soft_policy:
+            self.soft_out = nn.Conv2d(cp, 1, 1)
+            self.soft_pass = nn.Linear(cp + 1, 1)
         if cfg.score_head:
             self.score_conv = nn.Conv2d(c, cfg.score_channels, 1)
             self.score_hidden = nn.Linear(3 * cfg.score_channels + 1, cfg.score_hidden)
@@ -255,8 +259,9 @@ class ArchNet(nn.Module):
     def outputs(self, z):
         return self.head_features(z)[:2]
 
-    def training_outputs(self, z):
-        """(policy, ownership, reply logits or None, final-margin logits or None)."""
+    def training_outputs(self, z, soft=False):
+        """(policy, ownership, reply logits or None, final-margin logits or None), and with soft the
+        soft-policy logits as a fifth element."""
         policy, ownership, p, pg = self.head_features(z)
         reply = score = None
         if self.cfg.reply_head:
@@ -265,6 +270,8 @@ class ArchNet(nn.Module):
             margin = torch.tanh(ownership).mean(1, keepdim=True)
             pooled = pool(F.relu(self.score_conv(z)))
             score = self.score_out(F.silu(self.score_hidden(torch.cat([pooled, margin], 1))))
+        if soft:
+            return policy, ownership, reply, score, torch.cat([self.soft_out(p).flatten(1), self.soft_pass(pg)], 1)
         return policy, ownership, reply, score
 
     def forward(self, raw, glob):
@@ -436,3 +443,4 @@ VARIANTS = {
 for _name, _cfg in list(VARIANTS.items()):
     if _cfg.block == "swiglu" and _cfg.reply_head and _cfg.score_head:
         VARIANTS[_name + "_ladder"] = replace(_cfg, ladder=True)
+        VARIANTS[_name + "_ladder_soft"] = replace(_cfg, ladder=True, soft_policy=True)
