@@ -102,6 +102,8 @@ def main():
     parser.add_argument("--checkpoint-every", type=int, default=25)
     parser.add_argument("--export-every", type=int, default=50)
     parser.add_argument("--resume", action="store_true", help="continue from out/checkpoint.pt")
+    parser.add_argument("--eval-every", type=int, default=10,
+                        help="every N generations, held-out metrics next to the ladder's logged ones")
     parser.add_argument("--last", type=int, required=True, help="last generation to train on")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--lr", type=float, default=T.LR)
@@ -133,10 +135,11 @@ def main():
     device = "cuda"
     torch.manual_seed(args.seed)
 
-    rows_through, schedule = {}, {}
+    rows_through, schedule, ladder_holdout = {}, {}, {}
     total = 0
     for line in (args.run / "metrics.jsonl").read_text().splitlines():
         record = json.loads(line)
+        ladder_holdout[record["generation"]] = record.get("holdout")
         total += record.get("new_rows", 0)
         rows_through[record["generation"]] = total
         lr = record.get("lr")
@@ -193,10 +196,11 @@ def main():
         weighting = args.surprise_weight > 0 and saved["through"] >= args.surprise_from
         for g in range(back, start_at):
             path = args.run / "data" / f"gen_{g:05d}"
-            rows, _ = T.load_generation(path, g, data_rng)
+            rows, held_rows = T.load_generation(path, g, data_rng)
             weights = (T.surprise_weights(T.policy_surprise(ema, rows, device), args.surprise_weight)
                        if weighting else None)
             replay.add(rows, T.next_visits(path, rows), weights)
+            holdout.add(held_rows)
         print(f"resumed after generation {saved['through']}: window refilled from generations {back}-{start_at - 1} "
               f"({replay.size:,} rows)", flush=True)
     elif fresh:
@@ -210,11 +214,14 @@ def main():
         print(f"{variant} from {args.init}: loaded {loaded:,} rows through generation {first - 1}", flush=True)
 
     started = time.time()
+    eval_rng = np.random.default_rng(args.seed + 1000)
+    diagnostics = args.out / "diagnostics.jsonl"
     for generation in range(start_at, args.last + 1):
         if args.ladder_schedule:
             T.LR = schedule[generation][0]
         path = args.run / "data" / f"gen_{generation:05d}"
-        rows, _ = T.load_generation(path, generation, data_rng)
+        rows, held_rows = T.load_generation(path, generation, data_rng)
+        holdout.add(held_rows)  # As the ladder's own held-out pool, by the same game hash.
         if args.surprise_weight > 0 and generation >= args.surprise_from and not weighting:
             weight_window(replay, ema, args.surprise_weight, device)
             weighting = True
@@ -228,6 +235,20 @@ def main():
         print(f"generation {generation}: {steps} steps, window {window:,}, lr {T.LR:g}, policy CE "
               f"{info['train_policy_ce']:.4f}, clip rate {info['clip_rate']:.3f}, "
               f"{(time.time() - started) / 60:.1f} min", flush=True)
+        if args.eval_every and (generation % args.eval_every == 0 or generation == args.last):
+            # A 20,000-row sample of the held-out pool, as the ladder logged for its network then.
+            mine = T.evaluate(ema, T.holdout_rows(holdout, eval_rng), device)
+            ladder = ladder_holdout.get(generation)
+            entry = {"generation": generation, "replay": mine, "ladder": ladder}
+            with open(diagnostics, "a") as f:
+                f.write(json.dumps(entry) + "\n")
+            log[-1]["holdout"] = mine
+            text = (f"  held-out at {generation}: policy KL {mine['policy_kl']:.4f}, ownership CE "
+                    f"{mine['ownership_ce']:.4f}, score RMSE {mine['score_rmse']:.3f}")
+            if ladder:
+                text += (f" | ladder's network then: {ladder['policy_kl']:.4f}, {ladder['ownership_ce']:.4f}, "
+                         f"{ladder['score_rmse']:.3f}")
+            print(text, flush=True)
         if args.export_every and generation % args.export_every == 0:
             (args.out / "nets").mkdir(exist_ok=True)
             T.export_net(ema, args.out / "nets" / f"net_{generation:05d}.bin")
