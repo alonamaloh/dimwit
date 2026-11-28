@@ -66,6 +66,16 @@ class Search {
   // out: [n*n+1], pass last. Counts saturate at 65535. With prune, a noised search with forced
   // playouts gives its pruned policy target instead of the raw counts.
   void root_visit_counts(uint16_t* out, bool prune = false) const;
+  // The root's moves, for diagnostics: prior (after noise), visits, and value for the root's mover.
+  struct RootChild {
+    go::Point move;
+    float prior;
+    uint32_t visits;
+    double q;  // Mean value of the move for the root's mover; 0 if unvisited.
+    bool terminal;
+  };
+  std::vector<RootChild> root_children() const;
+  float root_net_value() const { return nodes_[0].net_value; }
   // Samples proportionally to visits^(1/temperature); temperature <= 0 takes the most visited.
   go::Point choose_move(double temperature);
 

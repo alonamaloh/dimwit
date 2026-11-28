@@ -56,6 +56,9 @@ target_link_libraries(go_gtp PUBLIC go_search)
 add_executable(gtp src/tools/gtp_main.cpp)
 target_link_libraries(gtp PRIVATE go_gtp go_nn)
 
+add_executable(explain_search src/tools/explain_search.cpp)
+target_link_libraries(explain_search PRIVATE go_search go_nn)
+
 add_executable(search_bench src/tools/search_bench.cpp)
 target_link_libraries(search_bench PRIVATE go_search go_nn)
 

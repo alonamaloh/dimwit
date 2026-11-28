@@ -289,6 +289,23 @@ void Search::root_visit_counts(uint16_t* out, bool prune) const {
   }
 }
 
+std::vector<Search::RootChild> Search::root_children() const {
+  std::vector<RootChild> out;
+  const Node& root = nodes_[0];
+  for (uint32_t i = 0; i < root.num_edges; ++i) {
+    const Edge& e = edges_[root.first_edge + i];
+    RootChild c{e.move, e.prior, 0, 0.0, false};
+    if (e.child != 0) {
+      const Node& child = nodes_[e.child];
+      c.visits = child.visits;
+      c.q = -child.q;
+      c.terminal = child.terminal;
+    }
+    out.push_back(c);
+  }
+  return out;
+}
+
 go::Point Search::choose_move(double temperature) {
   const Node& root = nodes_[0];
   if (root.num_edges == 0) throw std::logic_error("Search::choose_move: root not expanded");
