@@ -44,6 +44,8 @@ def main():
     parser.add_argument("--batch", type=int, default=64)
     parser.add_argument("--policy-temperature", type=float, default=1.4)
     parser.add_argument("--uniform-prior", type=float, default=0.02)
+    parser.add_argument("--fpu-reduction", type=float, help="engine default (0.5) if not given")
+    parser.add_argument("--fpu-reduction-b", type=float, help="default: the same as --fpu-reduction")
     parser.add_argument("--match", type=Path, default=ROOT / "build-play" / "match")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -62,6 +64,10 @@ def main():
                        "--batch", args.batch, "--seed", args.seed + k,
                        "--policy-temperature", args.policy_temperature, "--uniform-prior", args.uniform_prior,
                        "--json", tmp]
+            if args.fpu_reduction is not None:
+                command += ["--fpu-reduction", args.fpu_reduction]
+            if args.fpu_reduction_b is not None:
+                command += ["--fpu-reduction-b", args.fpu_reduction_b]
             with open(args.out / f"chunk_{k:02d}.log", "w") as log:
                 subprocess.run(list(map(str, command)), cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
             os.replace(tmp, path)

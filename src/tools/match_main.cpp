@@ -14,6 +14,7 @@ const char* const kUsage =
     "usage: match --a FILE --b FILE [--size 9] [--pairs 100] [--visits 100] [--visits-b N]\n"
     "  [--opening-moves 5] [--workers 4] [--batch 32] [--seed 1] [--json FILE]\n"
     "  [--policy-temperature 1] [--uniform-prior 0] [--policy-temperature-b T] [--uniform-prior-b U]\n"
+    "  [--fpu-reduction 0.5] [--fpu-reduction-b R]\n"
     "  Settings without -b apply to both networks unless the -b form overrides them for B.\n";
 
 }  // namespace
@@ -61,13 +62,18 @@ int main(int argc, char** argv) {
     };
     take_double("policy-temperature", cfg.search.policy_temperature);
     take_double("uniform-prior", cfg.search.uniform_prior);
+    take_double("fpu-reduction", cfg.search.fpu_reduction);
     cfg.search_b = cfg.search;
     take_double("policy-temperature-b", cfg.search_b.policy_temperature);
     take_double("uniform-prior-b", cfg.search_b.uniform_prior);
+    take_double("fpu-reduction-b", cfg.search_b.fpu_reduction);
     for (const search::Params* p : {&cfg.search, &cfg.search_b}) {
       if (!(p->policy_temperature > 0 && p->policy_temperature <= 100) ||
           !(p->uniform_prior >= 0 && p->uniform_prior < 1)) {
         throw std::invalid_argument("policy temperatures must be in (0, 100] and uniform priors in [0, 1)");
+      }
+      if (!(p->fpu_reduction >= 0 && p->fpu_reduction <= 10)) {
+        throw std::invalid_argument("FPU reductions must be in [0, 10]");
       }
     }
     if (const auto it = args.find("seed"); it != args.end()) {
