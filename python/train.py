@@ -57,6 +57,8 @@ WINDOW_BETA = 0.4
 WINDOW_MAX = 4_000_000
 HOLDOUT_CAPACITY = 200_000
 LADDER_CHECK_EVERY = 5
+AMP_DTYPE = None  # e.g. torch.bfloat16: train_steps runs the forward pass and losses under autocast.
+_SCALER = None  # The gradient scaler for float16 autocast, created on first use.
 
 LADDER_FIELDS = [
     "generation", "net", "games", "mean_moves", "capped_pct", "eye_fills_per_game",
@@ -428,11 +430,21 @@ def train_steps(model, ema, optimizer, replay, window, steps, state, grad_norms,
         if aux:
             raw, glob, policy, own, reply, has_reply = to_aux_batch(
                 *replay.sample_with_reply(BATCH, window, rng), device, True)
-            outputs = model.training_outputs(model.trunk(raw, glob), soft=soft)
-            policy_logits, own_logits, reply_logits, score_logits = outputs[:4]
         else:
             raw, glob, policy, own = to_batch(*replay.sample(BATCH, window, rng), device, True)
-            policy_logits, own_logits = model(raw, glob)
+        with torch.autocast("cuda", dtype=AMP_DTYPE or torch.bfloat16, enabled=AMP_DTYPE is not None):
+            if aux:
+                outputs = model.training_outputs(model.trunk(raw, glob), soft=soft)
+                policy_logits, own_logits, reply_logits, score_logits = outputs[:4]
+            else:
+                policy_logits, own_logits = model(raw, glob)
+        if AMP_DTYPE is not None:  # The losses in float32.
+            policy_logits, own_logits = policy_logits.float(), own_logits.float()
+            reply_logits = None if reply_logits is None else reply_logits.float()
+            score_logits = None if score_logits is None else score_logits.float()
+            if soft:
+                outputs = list(outputs)
+                outputs[4] = outputs[4].float()
         policy_ce, own_ce = losses(policy_logits, own_logits, policy, own)
         loss = policy_ce + OWNERSHIP_WEIGHT * own_ce
         reply_ce = score_nll = torch.zeros((), device=device)
@@ -452,12 +464,25 @@ def train_steps(model, ema, optimizer, replay, window, steps, state, grad_norms,
             raise RuntimeError(f"non-finite loss at step {state['steps']}")
 
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
         limit = 4 * float(np.median(grad_norms)) if len(grad_norms) >= 100 else float("inf")
-        norm = float(nn.utils.clip_grad_norm_(params, limit))
-        clipped += norm > limit
-        grad_norms.append(norm)
-        optimizer.step()
+        if AMP_DTYPE == torch.float16:  # Loss scaling, so that small gradients do not underflow.
+            global _SCALER
+            if _SCALER is None:
+                _SCALER = torch.amp.GradScaler("cuda")
+            _SCALER.scale(loss).backward()
+            _SCALER.unscale_(optimizer)
+            norm = float(nn.utils.clip_grad_norm_(params, limit))
+            if np.isfinite(norm):  # Otherwise the scaler skips this step and lowers its scale.
+                clipped += norm > limit
+                grad_norms.append(norm)
+            _SCALER.step(optimizer)
+            _SCALER.update()
+        else:
+            loss.backward()
+            norm = float(nn.utils.clip_grad_norm_(params, limit))
+            clipped += norm > limit
+            grad_norms.append(norm)
+            optimizer.step()
         update_ema(ema, model, state["steps"])
 
         state["steps"] += 1
