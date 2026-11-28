@@ -82,6 +82,25 @@ void dump_size(const nn::Weights& weights, int n, int batch, std::ofstream& out,
     first_win = wins[0];
   }
 
+  // With DIMWIT_CUDA_GRAPHS=1, a replayed CUDA graph (the second forward records it, the third
+  // replays) must give exactly the
+  // outputs of the direct forward above.
+  {
+    std::vector<float> policy(net.policy(0), net.policy(0) + static_cast<size_t>(batch) * (area + 1));
+    std::vector<float> ownership(net.ownership(0), net.ownership(0) + static_cast<size_t>(batch) * area);
+    std::vector<float> wins;
+    for (int i = 0; net.has_win() && i < batch; ++i) wins.push_back(net.win(i));
+    double worst = 0;
+    for (int round = 0; round < 2; ++round) {
+      for (int i = 0; net.has_win() && i < batch; ++i) net.set_komi(i, komi[i]);
+      net.forward(batch);
+      for (size_t i = 0; i < policy.size(); ++i) worst = std::max<double>(worst, std::fabs(net.policy(0)[i] - policy[i]));
+      for (size_t i = 0; i < ownership.size(); ++i) worst = std::max<double>(worst, std::fabs(net.ownership(0)[i] - ownership[i]));
+      for (int i = 0; net.has_win() && i < batch; ++i) worst = std::max<double>(worst, std::fabs(net.win(i) - wins[i]));
+    }
+    std::printf("%2dx%-2d graph replay vs direct forward: max difference %.2e\n", n, n, worst);
+  }
+
   // A position must evaluate the same alone as inside a full batch.
   std::vector<float> full_policy(net.policy(0), net.policy(0) + (area + 1));
   std::vector<float> full_ownership(net.ownership(0), net.ownership(0) + area);
@@ -125,7 +144,7 @@ int main(int argc, char** argv) {
     write(out, end, 3);
     out.close();
     if (!out) throw std::runtime_error("failed to write dump");
-    for (int batch : {64, 256, 1024}) bench(weights, 9, batch, rng);
+    for (int batch : {8, 16, 32, 64, 256, 1024}) bench(weights, 9, batch, rng);
     bench(weights, 19, 256, rng);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());

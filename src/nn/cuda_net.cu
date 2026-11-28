@@ -9,6 +9,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -26,6 +29,7 @@ constexpr int kWinExtras = 4;
 constexpr int kThreads = 256;
 constexpr float kRmsEps = 1e-6f;
 constexpr int kChainSummaries = 5;  // Per channel: stone sum, mean, max; liberty sum, max.
+constexpr size_t kBlasWorkspaceBytes = 32u << 20;
 
 void check(cudaError_t e, const char* what) {
   if (e != cudaSuccess) {
@@ -47,6 +51,25 @@ __device__ inline size_t thread_index() {
 }
 
 __device__ inline float relu(float v) { return v > 0.0f ? v : 0.0f; }
+
+// Row kernels run one warp per row of channels, so neighboring lanes read neighboring values.
+constexpr int kWarp = 32;
+unsigned warp_blocks_for(size_t rows) { return blocks_for(rows * kWarp); }
+
+__device__ inline float warp_sum(float v) {
+  for (int offset = kWarp / 2; offset > 0; offset /= 2) v += __shfl_xor_sync(0xffffffffu, v, offset);
+  return v;
+}
+
+// 1 / rms of row x[0 .. channels), computed by the whole warp.
+__device__ inline float warp_inverse_rms(const __half* x, int channels, int lane, float eps) {
+  float total = 0.0f;
+  for (int c = lane; c < channels; c += kWarp) {
+    const float v = __half2float(x[c]);
+    total += v * v;
+  }
+  return 1.0f / sqrtf(warp_sum(total) / channels + eps);
+}
 
 // raw: [batch][kRawPlanes][area] -> feat: [batch][area][features], with features kBaseFeatures,
 // or kLadderFeatures to add the ladder codes.
@@ -139,14 +162,16 @@ __global__ void pool_kernel(const __half* in, float* out, int batch, int area, i
 // out[b][o] = bias[o] + sum_i w[o][i] * in[b][i]; bias optional.
 __global__ void linear_kernel(const float* in, const float* w, const float* bias, float* out,
                               int batch, int nin, int nout) {
-  const size_t idx = thread_index();
+  const size_t idx = thread_index() / kWarp;  // A warp per output.
+  const int lane = static_cast<int>(threadIdx.x % kWarp);
   if (idx >= static_cast<size_t>(batch) * nout) return;
   const int o = static_cast<int>(idx % nout);
   const float* x = in + idx / nout * nin;
   const float* wr = w + static_cast<size_t>(o) * nin;
-  float acc = bias ? bias[o] : 0.0f;
-  for (int i = 0; i < nin; ++i) acc += wr[i] * x[i];
-  out[idx] = acc;
+  float acc = 0.0f;
+  for (int i = lane; i < nin; i += kWarp) acc += wr[i] * x[i];
+  acc = warp_sum(acc);
+  if (lane == 0) out[idx] = acc + (bias ? bias[o] : 0.0f);
 }
 
 // head: [batch][area][channels] with policy channels first. pg: [batch][cp+1], whose
@@ -243,17 +268,13 @@ __device__ inline float silu(float v) { return v / (1.0f + expf(-v)); }
 // out[b][p][j] = in[b][p][j] * w[j] / rms(in[b][p]) for j < out_channels, optionally with SiLU.
 __global__ void rms_kernel(const __half* in, const float* w, __half* out, int batch, int area,
                            int channels, int out_channels, bool apply_silu) {
-  const size_t i = thread_index();
+  const size_t i = thread_index() / kWarp;
+  const int lane = static_cast<int>(threadIdx.x % kWarp);
   if (i >= static_cast<size_t>(batch) * area) return;
   const __half* x = in + i * channels;
-  float total = 0.0f;
-  for (int c = 0; c < channels; ++c) {
-    const float v = __half2float(x[c]);
-    total += v * v;
-  }
-  const float scale = 1.0f / sqrtf(total / channels + kRmsEps);
+  const float scale = warp_inverse_rms(x, channels, lane, kRmsEps);
   __half* o = out + i * out_channels;
-  for (int j = 0; j < out_channels; ++j) {
+  for (int j = lane; j < out_channels; j += kWarp) {
     const float v = __half2float(x[j]) * scale * w[j];
     o[j] = __float2half(apply_silu ? silu(v) : v);
   }
@@ -272,6 +293,24 @@ __global__ void im2col_raw_kernel(const __half* in, __half* cols, int batch, int
   const int y = p / n + tap / k - k / 2, x = p % n + tap % k - k / 2;
   cols[idx] = (x >= 0 && y >= 0 && x < n && y < n) ? in[(row - p + y * n + x) * cin + c]
                                                    : __float2half(0.0f);
+}
+
+// The same with 8 channels per thread, for cin a multiple of 8.
+__global__ void im2col_raw8_kernel(const __half* in, __half* cols, int batch, int n, int cin, int k) {
+  const size_t idx = thread_index();
+  const int area = n * n, taps = k * k, groups = cin / 8;
+  if (idx >= static_cast<size_t>(batch) * area * taps * groups) return;
+  const int g = static_cast<int>(idx % groups);
+  const size_t rest = idx / groups;
+  const int tap = static_cast<int>(rest % taps);
+  const size_t row = rest / taps;
+  const int p = static_cast<int>(row % area);
+  const int y = p / n + tap / k - k / 2, x = p % n + tap % k - k / 2;
+  uint4 v = make_uint4(0, 0, 0, 0);
+  if (x >= 0 && y >= 0 && x < n && y < n) {
+    v = reinterpret_cast<const uint4*>(in + (row - p + y * n + x) * cin)[g];
+  }
+  reinterpret_cast<uint4*>(cols)[idx] = v;
 }
 
 // x[b][p][c] += bias[c]
@@ -343,38 +382,78 @@ __global__ void margin_win_kernel(const float* logits, const float* komi, float*
   win[b] = value > 1.0f ? 1.0f : value < -1.0f ? -1.0f : value;
 }
 
-// labels[b][p] = the lowest point of p's chain, or -1 on an empty point.
-__global__ void chain_labels_kernel(const short* raw, short* labels, int batch, int n) {
-  const size_t b = thread_index();
-  if (b >= static_cast<size_t>(batch)) return;
+// One block per position, in shared memory: labels[b][p] = the lowest point of p's chain, or -1 on
+// an empty point, and each chain root r's members at members[b][offsets[b][r] .. offsets[b][r + 1]):
+// its stones as p and its liberties as -1 - p, in increasing p. (This replaced two kernels with a
+// thread per position, giving byte-identical network outputs.)
+__global__ void chain_setup_kernel(const short* raw, short* labels, short* offsets, short* members, int n) {
+  extern __shared__ short shared[];
   const int area = n * n;
-  const short* s = raw + b * kRawPlanes * area;
-  short* l = labels + b * area;
-  for (int p = 0; p < area; ++p) l[p] = s[p] != 0 ? static_cast<short>(p) : static_cast<short>(-1);
-  bool changed = true;
-  while (changed) {
-    changed = false;
-    for (int p = 0; p < area; ++p) {
+  short* s = shared;
+  short* l = shared + area;
+  short* off = shared + 2 * area;  // area + 1 entries
+  const size_t b = blockIdx.x;
+  const short* stones = raw + b * kRawPlanes * area;
+  for (int p = threadIdx.x; p < area; p += blockDim.x) {
+    s[p] = stones[p];
+    l[p] = s[p] != 0 ? static_cast<short>(p) : static_cast<short>(-1);
+  }
+  __syncthreads();
+  // Each stone takes the lowest label among its own, its same-colored neighbors' and its label's
+  // label, until nothing changes. Labels only decrease and stay within the chain, so this ends
+  // with every chain labeled by its lowest point.
+  int changed;
+  do {
+    changed = 0;
+    for (int p = threadIdx.x; p < area; p += blockDim.x) {
       if (s[p] == 0) continue;
       short best = l[p];
       if (p % n > 0 && s[p - 1] == s[p] && l[p - 1] < best) best = l[p - 1];
+      if (p % n < n - 1 && s[p + 1] == s[p] && l[p + 1] < best) best = l[p + 1];
       if (p >= n && s[p - n] == s[p] && l[p - n] < best) best = l[p - n];
-      if (best != l[p]) {
+      if (p < area - n && s[p + n] == s[p] && l[p + n] < best) best = l[p + n];
+      if (l[best] < best) best = l[best];
+      if (best < l[p]) {
         l[p] = best;
-        changed = true;
+        changed = 1;
       }
     }
-    for (int p = area - 1; p >= 0; --p) {
-      if (s[p] == 0) continue;
-      short best = l[p];
-      if (p % n < n - 1 && s[p + 1] == s[p] && l[p + 1] < best) best = l[p + 1];
-      if (p < area - n && s[p + n] == s[p] && l[p + n] < best) best = l[p + n];
-      if (best != l[p]) {
-        l[p] = best;
-        changed = true;
+  } while (__syncthreads_or(changed));
+
+  short* out_labels = labels + b * area;
+  for (int p = threadIdx.x; p < area; p += blockDim.x) out_labels[p] = l[p];
+  // Root r's entries, in increasing p: its stones, and the empty points next to it.
+  auto touches = [&](int p, int r) {
+    return (p >= n && l[p - n] == r) || (p < area - n && l[p + n] == r) || (p % n > 0 && l[p - 1] == r) ||
+           (p % n < n - 1 && l[p + 1] == r);
+  };
+  for (int r = threadIdx.x; r < area; r += blockDim.x) {
+    int count = 0;
+    if (l[r] == r) {
+      for (int p = 0; p < area; ++p) count += l[p] == r || (l[p] < 0 && touches(p, r));
+    }
+    off[r + 1] = static_cast<short>(count);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    off[0] = 0;
+    for (int r = 0; r < area; ++r) off[r + 1] += off[r];
+  }
+  __syncthreads();
+  short* m = members + b * 4 * area;
+  for (int r = threadIdx.x; r < area; r += blockDim.x) {
+    if (l[r] != r) continue;
+    int i = off[r];
+    for (int p = 0; p < area; ++p) {
+      if (l[p] == r) {
+        m[i++] = static_cast<short>(p);
+      } else if (l[p] < 0 && touches(p, r)) {
+        m[i++] = static_cast<short>(-1 - p);
       }
     }
   }
+  short* out_offsets = offsets + b * (area + 1);
+  for (int r = threadIdx.x; r <= area; r += blockDim.x) out_offsets[r] = off[r];
 }
 
 // The distinct chains next to point p, so a chain touching it twice counts once.
@@ -396,50 +475,13 @@ __device__ inline int adjacent_chains(const short* label, int p, int n, short* o
 // values[b][p][j] = relu(in[b][p][j] * w[j] / rms(in[b][p])) for j < count.
 __global__ void chain_values_kernel(const __half* in, const float* w, float* values, int batch,
                                     int area, int channels, int count) {
-  const size_t i = thread_index();
+  const size_t i = thread_index() / kWarp;
+  const int lane = static_cast<int>(threadIdx.x % kWarp);
   if (i >= static_cast<size_t>(batch) * area) return;
   const __half* x = in + i * channels;
-  float total = 0.0f;
-  for (int c = 0; c < channels; ++c) {
-    const float v = __half2float(x[c]);
-    total += v * v;
-  }
-  const float scale = 1.0f / sqrtf(total / channels + kRmsEps);
+  const float scale = warp_inverse_rms(x, channels, lane, kRmsEps);
   float* o = values + i * count;
-  for (int j = 0; j < count; ++j) o[j] = relu(__half2float(x[j]) * scale * w[j]);
-}
-
-// Lists each chain's members once per position, so the chain layers need not rescan the board.
-// members[b][offsets[b][r] .. offsets[b][r + 1]) holds root r's stones as p and liberties as -1 - p.
-__global__ void chain_lists_kernel(const short* labels, short* offsets, short* members, int batch,
-                                   int n) {
-  const size_t b = thread_index();
-  if (b >= static_cast<size_t>(batch)) return;
-  const int area = n * n;
-  const short* l = labels + b * area;
-  short* off = offsets + b * (area + 1);
-  short* m = members + b * 4 * area;
-  for (int r = 0; r <= area; ++r) off[r] = 0;
-  short chains[4];
-  for (int p = 0; p < area; ++p) {
-    if (l[p] >= 0) {
-      ++off[l[p] + 1];
-    } else {
-      const int adjacent = adjacent_chains(l, p, n, chains);
-      for (int e = 0; e < adjacent; ++e) ++off[chains[e] + 1];
-    }
-  }
-  for (int r = 0; r < area; ++r) off[r + 1] += off[r];
-  for (int p = 0; p < area; ++p) {  // Each offset advances to the start of the next chain.
-    if (l[p] >= 0) {
-      m[off[l[p]]++] = static_cast<short>(p);
-    } else {
-      const int adjacent = adjacent_chains(l, p, n, chains);
-      for (int e = 0; e < adjacent; ++e) m[off[chains[e]]++] = static_cast<short>(-1 - p);
-    }
-  }
-  for (int r = area; r > 0; --r) off[r] = off[r - 1];
-  off[0] = 0;
+  for (int j = lane; j < count; j += kWarp) o[j] = relu(__half2float(x[j]) * scale * w[j]);
 }
 
 // summary[b][root][k*count + j], for k = log1p(stone sum), stone mean, stone max,
@@ -487,7 +529,8 @@ __global__ void chain_summary_kernel(const short* raw, const short* labels, cons
 // empty point adds the second half of each distinct chain around it.
 __global__ void chain_apply_kernel(__half* x, const short* labels, const __half* messages, int batch,
                                    int n, int channels) {
-  const size_t row = thread_index();
+  const size_t row = thread_index() / kWarp;
+  const int lane = static_cast<int>(threadIdx.x % kWarp);
   const int area = n * n;
   if (row >= static_cast<size_t>(batch) * area) return;
   const int p = static_cast<int>(row % area);
@@ -496,7 +539,7 @@ __global__ void chain_apply_kernel(__half* x, const short* labels, const __half*
   __half* out = x + row * channels;
   if (l[p] >= 0) {
     const __half* m = messages + (base + l[p]) * 2 * channels;
-    for (int c = 0; c < channels; ++c) {
+    for (int c = lane; c < channels; c += kWarp) {
       out[c] = __float2half(__half2float(out[c]) + __half2float(m[c]));
     }
     return;
@@ -505,7 +548,7 @@ __global__ void chain_apply_kernel(__half* x, const short* labels, const __half*
   const int adjacent = adjacent_chains(l, p, n, chains);
   for (int e = 0; e < adjacent; ++e) {
     const __half* m = messages + (base + chains[e]) * 2 * channels + channels;
-    for (int c = 0; c < channels; ++c) {
+    for (int c = lane; c < channels; c += kWarp) {
       out[c] = __float2half(__half2float(out[c]) + __half2float(m[c]));
     }
   }
@@ -613,6 +656,17 @@ struct CudaNet::Impl {
 
   // Present only when the weights include a win head.
   bool has_win = false;
+  // CUDA graphs per (batch size, win head), with DIMWIT_CUDA_GRAPHS=1. Measured on 2026-11-28 after
+  // the kernel rewrite, they gave 2-6% on the network alone at small batches but nothing in search or
+  // self-play (self-play 65.1k evals/s with, 66.9k without), so they are off by default.
+  struct Graph {
+    int uses = 0;
+    cudaGraphExec_t exec = nullptr;
+  };
+  std::map<int, Graph> graphs;
+  bool use_graphs = false;
+  DeviceArray<uint8_t> blas_workspace;  // Fixed, so recording a graph never allocates.
+
   bool win_requested = false;  // Komi was set since the last forward, so compute the head.
   bool win_ready = false;      // The last forward computed the head.
   int win_inputs = 0, win_hidden = 0;
@@ -673,6 +727,10 @@ struct CudaNet::Impl {
     check(cudaStreamCreate(&stream), "cudaStreamCreate");
     check(cublasCreate(&blas), "cublasCreate");
     check(cublasSetStream(blas, stream), "cublasSetStream");
+    blas_workspace = DeviceArray<uint8_t>(kBlasWorkspaceBytes);
+    check(cublasSetWorkspace(blas, blas_workspace.get(), kBlasWorkspaceBytes), "cublasSetWorkspace");
+    const char* graphs_env = std::getenv("DIMWIT_CUDA_GRAPHS");
+    use_graphs = graphs_env && std::string(graphs_env) == "1";
 
     if (ws.version == 2) {
       if (ws.has("win.hidden.w")) throw std::runtime_error("version 2 weights have no win head yet");
@@ -715,6 +773,9 @@ struct CudaNet::Impl {
   }
 
   ~Impl() {
+    for (auto& [key, g] : graphs) {
+      if (g.exec) cudaGraphExecDestroy(g.exec);
+    }
     if (blas) cublasDestroy(blas);
     if (stream) cudaStreamDestroy(stream);
   }
@@ -831,20 +892,20 @@ struct CudaNet::Impl {
 
   void rms(const __half* in, const DeviceArray<float>& w, __half* out, int batch, int out_channels,
            bool apply_silu) {
-    rms_kernel<<<blocks_for(static_cast<size_t>(batch) * area), kThreads, 0, stream>>>(
+    rms_kernel<<<warp_blocks_for(static_cast<size_t>(batch) * area), kThreads, 0, stream>>>(
         in, w.get(), out, batch, area, c, out_channels, apply_silu);
   }
 
   void chain_layer(const GatedBlock& block, int batch) {
     const size_t rows = static_cast<size_t>(batch) * area;
     const int summaries = kChainSummaries * chain_channels;
-    chain_values_kernel<<<blocks_for(rows), kThreads, 0, stream>>>(
+    chain_values_kernel<<<warp_blocks_for(rows), kThreads, 0, stream>>>(
         x.get(), block.chain_norm.get(), chain_values.get(), batch, area, c, chain_channels);
     chain_summary_kernel<<<blocks_for(rows * chain_channels), kThreads, 0, stream>>>(
         raw.get(), chain_labels.get(), chain_offsets.get(), chain_members.get(), chain_values.get(),
         chain_summary.get(), batch, n, chain_channels);
     gemm(block.chain_w.get(), 2 * c, summaries, chain_summary.get(), chain_messages.get(), batch, false);
-    chain_apply_kernel<<<blocks_for(rows), kThreads, 0, stream>>>(
+    chain_apply_kernel<<<warp_blocks_for(rows), kThreads, 0, stream>>>(
         x.get(), chain_labels.get(), chain_messages.get(), batch, n, c);
   }
 
@@ -859,17 +920,20 @@ struct CudaNet::Impl {
     linear(global.get(), stem_global, nullptr, per_batch.get(), batch, kNumGlobal, c);
     conv(stem, feat.get(), x.get(), batch, nullptr, per_batch.get());  // The inputs are not negative.
     if (has_chains) {
-      chain_labels_kernel<<<blocks_for(batch), kThreads, 0, stream>>>(raw.get(), chain_labels.get(),
-                                                                      batch, n);
-      chain_lists_kernel<<<blocks_for(batch), kThreads, 0, stream>>>(
-          chain_labels.get(), chain_offsets.get(), chain_members.get(), batch, n);
+      chain_setup_kernel<<<batch, 128, (3 * area + 1) * sizeof(short), stream>>>(
+          raw.get(), chain_labels.get(), chain_offsets.get(), chain_members.get(), n);
     }
 
     for (const GatedBlock& block : gated_blocks) {
       // x += conv(silu(norm1(x)))
       rms(x.get(), block.norm1, h.get(), batch, c, true);
-      im2col_raw_kernel<<<blocks_for(rows * 9 * c), kThreads, 0, stream>>>(h.get(), cols.get(), batch,
-                                                                           n, c, 3);
+      if (c % 8 == 0) {
+        im2col_raw8_kernel<<<blocks_for(rows * 9 * c / 8), kThreads, 0, stream>>>(h.get(), cols.get(), batch,
+                                                                                n, c, 3);
+      } else {
+        im2col_raw_kernel<<<blocks_for(rows * 9 * c), kThreads, 0, stream>>>(h.get(), cols.get(), batch,
+                                                                             n, c, 3);
+      }
       add_bias_kernel<<<blocks_for(rows * c), kThreads, 0, stream>>>(x.get(), block.conv.b.get(),
                                                                      batch, area, c);
       gemm(block.conv.w.get(), c, 9 * c, cols.get(), x.get(), batch, true);
@@ -899,8 +963,6 @@ struct CudaNet::Impl {
     gemm(head.w.get(), head_channels, c, h.get(), head_out.get(), batch, true);
 
     head_outputs(batch);
-    win_ready = has_win && win_requested;
-    win_requested = false;
     if (win_ready) margin_win(batch);
     download_outputs(batch);
   }
@@ -930,7 +992,7 @@ struct CudaNet::Impl {
 
   void linear(const float* in, const DeviceArray<float>& w, const float* bias, float* out,
               int batch, int nin, int nout) {
-    linear_kernel<<<blocks_for(static_cast<size_t>(batch) * nout), kThreads, 0, stream>>>(
+    linear_kernel<<<warp_blocks_for(static_cast<size_t>(batch) * nout), kThreads, 0, stream>>>(
         in, w.get(), bias, out, batch, nin, nout);
   }
 
@@ -959,11 +1021,59 @@ struct CudaNet::Impl {
                           cudaMemcpyDeviceToHost, stream), "output download");
     check(cudaMemcpyAsync(host_score.get(), score.get(), batch * sizeof(float),
                           cudaMemcpyDeviceToHost, stream), "output download");
+  }
+
+  // Runs a forward pass: uploads, network and downloads, all queued on the stream. The first
+  // use of a batch size (and win head) runs directly; the second records a CUDA graph, which
+  // later uses replay, saving most of the per-kernel launch cost.
+  void forward(int batch) {
+    if (batch <= 0 || batch > max_batch) throw std::runtime_error("CudaNet: bad batch size");
+    win_ready = has_win && win_requested;
+    win_requested = false;
+    if (use_graphs) {
+      Graph& g = graphs[2 * batch + (win_ready ? 1 : 0)];
+      if (g.exec) {
+        check(cudaGraphLaunch(g.exec, stream), "graph launch");
+      } else if (g.uses++ == 0) {
+        enqueue(batch);
+      } else if (!record(batch, g)) {
+        use_graphs = false;  // Recording failed: run without graphs from now on.
+        std::fprintf(stderr, "CudaNet: recording a CUDA graph failed; running without graphs\n");
+        enqueue(batch);
+      }
+    } else {
+      enqueue(batch);
+    }
     check(cudaStreamSynchronize(stream), "forward");
   }
 
-  void forward(int batch) {
-    if (batch <= 0 || batch > max_batch) throw std::runtime_error("CudaNet: bad batch size");
+  bool record(int batch, Graph& g) {
+    cudaGraph_t graph = nullptr;
+    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    try {
+      enqueue(batch);
+    } catch (const std::exception&) {
+      cudaStreamEndCapture(stream, &graph);
+      if (graph) cudaGraphDestroy(graph);
+      cudaGetLastError();
+      return false;
+    }
+    const bool captured = cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph;
+    const bool ready = captured && cudaGraphInstantiate(&g.exec, graph, 0) == cudaSuccess;
+    if (graph) cudaGraphDestroy(graph);
+    if (!ready) {
+      g.exec = nullptr;
+      cudaGetLastError();
+      return false;
+    }
+    check(cudaGraphLaunch(g.exec, stream), "graph launch");
+    return true;
+  }
+
+  void enqueue(int batch) {
     if (gated) {
       forward_gated(batch);
       return;
@@ -996,8 +1106,6 @@ struct CudaNet::Impl {
     conv(head, cur, head_out.get(), batch, nullptr, nullptr);
     head_outputs(batch);
 
-    win_ready = has_win && win_requested;
-    win_requested = false;
     if (win_ready) {
       check(cudaMemcpyAsync(komi.get(), host_komi->get(), batch * sizeof(float),
                             cudaMemcpyHostToDevice, stream), "komi upload");
