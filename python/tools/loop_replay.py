@@ -66,6 +66,20 @@ def held_out_rows(run, first, last, seed):
     return np.concatenate(parts)
 
 
+def weight_window(replay, ema, fraction, device):
+    """Surprise weights for every row already in the buffer, normalized over the whole buffer."""
+    count = replay.size
+    index = (replay.head - count + np.arange(count)) % replay.capacity
+    rows = np.zeros(count, dtype=[("raw", "<i2", (4, 9, 9)), ("visits", "<u2", (82,)),
+                                  ("ownership", "i1", (9, 9)), ("prev_pass", "u1")])
+    for name in ("raw", "visits", "ownership", "prev_pass"):
+        rows[name] = getattr(replay, name)[index]
+    replay.weight[index] = T.surprise_weights(T.policy_surprise(ema, rows, device), fraction)
+    replay.weighted = True
+    replay._cdf_key = None
+    print(f"weighted the {count:,} rows already in the window", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run", type=Path, default=ROOT / "runs" / "main")
@@ -83,6 +97,11 @@ def main():
     parser.add_argument("--min-rows", type=int, default=100_000)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--data-seed", type=int, default=7)
+    parser.add_argument("--surprise-weight", type=float, default=0.0,
+                        help="policy surprise weighting as in train.py, from --surprise-from on")
+    parser.add_argument("--surprise-from", type=int, default=0,
+                        help="first generation with surprise weights; the whole window is weighted then, "
+                             "as the ladder did when it switched")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     device = "cuda"
@@ -108,7 +127,9 @@ def main():
 
     data_rng = np.random.default_rng(args.data_seed)
     train_rng = np.random.default_rng(args.seed)
-    replay = RecentReplay(9, T.WINDOW_MAX, args.recent_fraction, args.recent_rows, args.recent_mode)
+    replay = (RecentReplay(9, T.WINDOW_MAX, args.recent_fraction, args.recent_rows, args.recent_mode)
+              if args.recent_fraction > 0 else T.Replay(9, T.WINDOW_MAX))
+    weighting = False
     holdout = T.Replay(9, T.HOLDOUT_CAPACITY)
     rows_total = rows_through[first - 1]
     loaded = T.reload_replay(args.run, replay, holdout, {"rows_total": rows_total, "generation": first},
@@ -120,7 +141,11 @@ def main():
     for generation in range(first, args.last + 1):
         path = args.run / "data" / f"gen_{generation:05d}"
         rows, _ = T.load_generation(path, generation, data_rng)
-        replay.add(rows, T.next_visits(path, rows))
+        if args.surprise_weight > 0 and generation >= args.surprise_from and not weighting:
+            weight_window(replay, ema, args.surprise_weight, device)
+            weighting = True
+        weights = T.surprise_weights(T.policy_surprise(ema, rows, device), args.surprise_weight) if weighting else None
+        replay.add(rows, T.next_visits(path, rows), weights)
         rows_total += len(rows)
         window = min(int(T.window_size(rows_total, args.min_rows) * args.window_scale), T.WINDOW_MAX)
         steps = T.TRAIN_SAMPLES_PER_ROW * len(rows) // T.BATCH
@@ -135,7 +160,8 @@ def main():
     result = {"variant": variant, "init": str(args.init), "first": first, "last": args.last,
               "settings": {"lr": args.lr, "recent_fraction": args.recent_fraction, "recent_rows": args.recent_rows,
                            "recent_mode": args.recent_mode, "ema_decay": args.ema_decay,
-                           "window_scale": args.window_scale, "seed": args.seed},
+                           "window_scale": args.window_scale, "seed": args.seed,
+                           "surprise_weight": args.surprise_weight, "surprise_from": args.surprise_from},
               "start": T.evaluate(start_net, held, device, limit=len(held)),
               "end": T.evaluate(ema, held, device, limit=len(held)),
               "minutes": (time.time() - started) / 60, "log": log}
