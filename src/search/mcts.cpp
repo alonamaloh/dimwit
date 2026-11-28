@@ -11,7 +11,8 @@ namespace {
 // Added to the score of a root move owed forced playouts. Scores are in points, far below this.
 constexpr double kForcedBonus = 1e12;
 
-// Exact final score for the player to move at a finished position.
+// Exact final score for the player to move at a finished position; for an unfinished one, the score
+// if the game ended now.
 float terminal_value(const go::Game& game) {
   const double black = game.final_score();
   return static_cast<float>(game.to_move() == go::kBlack ? black : -black);
@@ -227,6 +228,10 @@ void Search::apply_evaluation(const float* policy, const uint16_t* symmetry, flo
     scratch_[i] = policy[net_index];
   }
   priors_from_logits(params_, scratch_.data(), count);
+
+  // Right after a pass, the player to move can end the game by passing at its exact score, so the
+  // position is worth at least that much to them.
+  if (leaf_game_.previous_was_pass()) score = std::max(score, terminal_value(leaf_game_));
 
   Node& node = nodes_[id];
   node.first_edge = static_cast<uint32_t>(edges_.size());

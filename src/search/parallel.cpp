@@ -242,6 +242,8 @@ struct Request {
   float score = 0;
   float win = 0;
   float komi_for_mover = 0;
+  // Right after a pass, the utility of ending the game by passing now: a floor on the value.
+  float pass_value = -std::numeric_limits<float>::infinity();
   go::Color mover = go::kBlack;
   std::vector<go::Point> legal;
   std::vector<uint32_t> path;
@@ -601,7 +603,9 @@ struct ParallelSearch::Impl {
     Node& node = nodes[r.path.back()];
     node.first_edge = first;
     node.num_edges = static_cast<uint16_t>(count);
-    const float value = utility_value(r.score, r.win);
+    // After a pass the mover can end the game at its exact result, so that is a floor. Analysis
+    // keeps the network's margin and ownership for the node either way.
+    const float value = std::max(utility_value(r.score, r.win), r.pass_value);
     node.net_value = value;
     if (!cfg.track_analysis) {
       backup(r.path, value);
@@ -938,6 +942,7 @@ struct ParallelSearch::Impl {
         cfg.random_symmetry ? symmetries.get(static_cast<int>(w.rng() % nn::kNumSymmetries)) : nullptr;
     nn::encode_raw(w.game, w.superko, r->symmetry, r->raw.data(), r->global, ladder_inputs);
     r->komi_for_mover = static_cast<float>(komi_for(w.game.to_move()));
+    r->pass_value = w.game.previous_was_pass() ? terminal_value(w.game) : -std::numeric_limits<float>::infinity();
     r->mover = w.game.to_move();
     r->path.swap(w.path);
     {

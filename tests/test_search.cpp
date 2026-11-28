@@ -101,6 +101,19 @@ void test_ends_game_when_that_is_best() {
   CHECK(s.validate());
 }
 
+void test_pass_floor() {
+  // White just passed, so Black can end the game at the exact score of +9. The fake network rates
+  // the position 5 points lower; its value must be raised to the floor. Without the pass it is not.
+  Search after_pass(Params{}, 3, 4);
+  after_pass.set_root(game_from(3, 0.0, {make_point(0, 0), kPass}));
+  run_search(after_pass, 3, 1, false, -5.0);
+  CHECK(std::fabs(after_pass.root_net_value() - 9.0f) < 1e-6);
+  Search no_pass(Params{}, 3, 4);
+  no_pass.set_root(game_from(3, 0.0, {make_point(0, 0), make_point(2, 2)}));
+  run_search(no_pass, 3, 1, false, -5.0);
+  CHECK(no_pass.root_net_value() < 1.0f);
+}
+
 void test_does_not_concede_by_passing() {
   // Black has no stones and is losing 9 points if the game ends now.
   Search s(Params{}, 3, 3);
@@ -247,6 +260,7 @@ int main() {
   test_tree_invariants();
   test_takes_big_capture();
   test_ends_game_when_that_is_best();
+  test_pass_floor();
   test_does_not_concede_by_passing();
   test_score_shift_invariance();
   test_symmetry();

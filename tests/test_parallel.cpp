@@ -1169,8 +1169,10 @@ void test_win_utility() {
 
     s.set_utility({20, 10, 6.5});
     s.run(SearchLimits{2});
-    // Root (3 + 20 * 0.5) / 3 = 13/3. Reply (3 - 20 * 0.5) / 3 = -7/3, so +7/3 for Black.
-    CHECK(near(s.root_value(), (13.0 / 3 + 7.0 / 3) / 2));
+    // Root (3 + 20 * 0.5) / 3 = 13/3. The second visit goes to Black's pass. White could then end
+    // the game and win on komi, (0 + 20 * 1) / 3 = 20/3, which beats the network's
+    // (3 - 20 * 0.5) / 3 = -7/3, so the reply is worth -20/3 to Black.
+    CHECK(near(s.root_value(), (13.0 / 3 - 20.0 / 3) / 2));
     CHECK(s.validate());
   }
 
@@ -1192,7 +1194,9 @@ void test_win_utility() {
     s.set_root(game);
     s.run(SearchLimits{2});
     CHECK(s.choose_move() == kPass);
-    CHECK(near(s.root_value(), -c.white_value / 2));  // The root's own evaluation is 0.
+    // The root follows White's pass, so its own evaluation (0 from the network) is at least the
+    // exact result of Black passing, -white_value.
+    CHECK(near(s.root_value(), (std::max(0.0, -c.white_value) - c.white_value) / 2));
     CHECK(s.validate());
   }
 
