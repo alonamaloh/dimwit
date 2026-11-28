@@ -77,6 +77,8 @@ int main(int argc, char** argv) {
   params.forced_playouts = get("forced-playouts", 2);
   params.policy_temperature = get("policy-temperature", 1.4);
   params.uniform_prior = get("uniform-prior", 0.02);
+  params.root_fpu_net = get("root-fpu-net", 0) != 0;
+  const int show = static_cast<int>(get("show", 8));
   std::mt19937_64 rng(static_cast<uint64_t>(get("seed", 1)));
 
   const nn::Weights weights = nn::Weights::load(args["weights"]);
@@ -111,11 +113,14 @@ int main(int argc, char** argv) {
       std::sort(children.begin(), children.end(), [](const auto& a, const auto& b) { return a.visits > b.visits; });
       std::printf("  run %d: root value %+.2f, network value %+.2f; chosen %s\n", r + 1, s.root_value(),
                   s.root_net_value(), vertex(children[0].move, n).c_str());
+      std::vector<uint16_t> target(n * n + 1);
+      s.root_visit_counts(target.data(), true);  // The self-play policy target: pruned visits.
       int shown = 0;
       for (const auto& c : children) {
-        if (shown < 8 || c.move == go::kPass) {
-          std::printf("    %-5s prior %.3f visits %4u value %+7.2f%s\n", vertex(c.move, n).c_str(), c.prior,
-                      c.visits, c.q, c.terminal ? " (game over)" : "");
+        if (shown < show || c.move == go::kPass) {
+          const int index = c.move == go::kPass ? n * n : go::point_index(c.move, n);
+          std::printf("    %-5s prior %.3f visits %4u value %+7.2f target %4u%s\n", vertex(c.move, n).c_str(),
+                      c.prior, c.visits, c.q, target[index], c.terminal ? " (game over)" : "");
         }
         ++shown;
       }

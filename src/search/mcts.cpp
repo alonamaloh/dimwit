@@ -142,8 +142,10 @@ uint32_t Search::select_edge(const Node& node, double sigma_prior, bool is_root,
   for (uint32_t i = 0; i < node.num_edges; ++i) {
     if (edges[i].child != 0) visited_prior += edges[i].prior;
   }
-  const double parent_weight = std::min(1.0, visited_prior * visited_prior);
-  const double reduction = (is_root && noise_active_) ? 0.0 : params_.fpu_reduction;
+  const bool noised_root = is_root && noise_active_;
+  const double parent_weight =
+      noised_root && params_.root_fpu_net ? 0.0 : std::min(1.0, visited_prior * visited_prior);
+  const double reduction = noised_root ? 0.0 : params_.fpu_reduction;
   const double fpu = parent_weight * node.q + (1 - parent_weight) * node.net_value -
                      reduction * sigma_eff * std::sqrt(visited_prior);
   // Forced playouts: a visited root move below its minimum is chosen before any other move.

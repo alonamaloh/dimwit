@@ -29,6 +29,11 @@ struct Params {
   double variance_prior_weight = 2;  // w0, in visits.
   double sigma_min = 0.5;            // Floor on the value stdev, in points.
   double fpu_reduction = 0.5;        // In standard deviations. Zero at a noised root.
+  // At a noised root, take the first-play value from the network's evaluation of the root alone,
+  // instead of blending in the searched value of the moves tried so far. Otherwise a confident
+  // favorite that searches badly drags the first-play value down with it, and untried moves stay
+  // untried.
+  bool root_fpu_net = false;
   double dirichlet_total_alpha = 10.83;
   double dirichlet_weight = 0.25;
   // Every node's priors are (1 - uniform_prior) * softmax(logits / policy_temperature)

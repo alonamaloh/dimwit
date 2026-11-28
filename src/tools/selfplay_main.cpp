@@ -16,7 +16,7 @@ const char* const kUsage =
     "  [--batch 128] [--full-visits 400] [--cheap-visits 64] [--full-prob 0.25]\n"
     "  [--temperature 0] [--opening-moves 5] [--max-moves-per-point 3] [--seed 1]\n"
     "  [--positions-per-file 50000] [--exploration 2.5] [--sigma-min 0.5]\n"
-    "  [--fpu-reduction 0.5] [--variance-prior-weight 2]\n"
+    "  [--fpu-reduction 0.5] [--root-fpu-net 0] [--variance-prior-weight 2]\n"
     "  [--dirichlet-total-alpha 10.83] [--dirichlet-weight 0.25] [--policy-temperature 1]\n"
     "  [--uniform-prior 0] [--forced-playouts 0] [--start-positions FILE] [--start-fraction 0]\n"
     "  [--stats FILE]\n"
@@ -81,6 +81,9 @@ int main(int argc, char** argv) {
     take("exploration", cfg.search.exploration);
     take("sigma-min", cfg.search.sigma_min);
     take("fpu-reduction", cfg.search.fpu_reduction);
+    double root_fpu_net = 0;
+    take("root-fpu-net", root_fpu_net);
+    cfg.search.root_fpu_net = root_fpu_net != 0;
     take("variance-prior-weight", cfg.search.variance_prior_weight);
     take("dirichlet-total-alpha", cfg.search.dirichlet_total_alpha);
     take("dirichlet-weight", cfg.search.dirichlet_weight);
