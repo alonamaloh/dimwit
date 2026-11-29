@@ -21,8 +21,8 @@ To play a different network from this directory, name it in `NET` the first time
 keep using it. `ENGINE_FLAGS` adds engine options when the config is first written:
 
 ```
-NET=net_00437_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prior 0.02" \
-    deploy/cgos/setup.sh dimwit-437
+NET=net_c192_00693_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prior 0.02" \
+    deploy/cgos/setup.sh dimwit-693
 ```
 
 Networks with the final-margin head, for `--win-weight 20`:
@@ -31,6 +31,13 @@ Networks with the final-margin head, for `--win-weight 20`:
 - `net_00437_k20.bin` (bot dimwit-437): 14 blocks, 128 channels, trained through generation 435,
   with the head the ladder trained alongside it, C = 3.383. About 20% slower per visit than
   net_00375.
+- `net_c192_00693_k20.bin` (suggested bot dimwit-693): 14 blocks, 192 channels. Retrained on the
+  ladder's games of generations 50-693 with the ladder's recipe, starting from the shadow network,
+  with the head trained alongside it, C = 3.395 (komi 7 win log loss 0.119, against 0.138 for
+  net_00437). It beat the ladder's 128-channel net_00677 by +1.03 +/- 0.41 points per game at equal
+  time (400 games; +0.61 +/- 0.37 at equal visits). About 1.3x slower per visit than the
+  128-channel networks. It needs the current engine, so pull before running setup.sh; the engine
+  is also about 4x faster per visit than before the kernel rewrite of 2026-11-28.
 
 - Run a given bot name on only one machine at a time.
 - Use a new name when the network or the hardware changes, because CGOS ratings assume that a
