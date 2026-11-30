@@ -19,7 +19,8 @@ int main(int argc, char** argv) {
   for (int i = 1; i + 1 < argc; i += 2) args[std::string(argv[i]).substr(2)] = argv[i + 1];
   if (!args.count("weights")) {
     std::fputs("usage: search_bench --weights FILE [--visits N] [--positions N] [--threads N]\n"
-               "  [--inflight N] [--batch N] [--lanes N] [--batch-wait-ms X]\n", stderr);
+               "  [--inflight N] [--batch N] [--lanes N] [--batch-wait-ms X]\n"
+               "  [--win-weight 0] [--komi 7] [--policy-temperature 1] [--uniform-prior 0]\n", stderr);
     return 2;
   }
   const auto integer = [&args](const char* name, int fallback) {
@@ -39,7 +40,14 @@ int main(int argc, char** argv) {
 
     const nn::Weights weights = nn::Weights::load(args["weights"]);
     nn::CudaBackend backend(weights);
-    search::ParallelSearch search(search::Params{}, cfg, 9, backend);
+    const auto real = [&args](const char* name, double fallback) {
+      return args.count(name) ? std::stod(args[name]) : fallback;
+    };
+    search::Params params;
+    params.policy_temperature = real("policy-temperature", params.policy_temperature);
+    params.uniform_prior = real("uniform-prior", params.uniform_prior);
+    search::ParallelSearch search(params, cfg, 9, backend);
+    search.set_utility({real("win-weight", 0), backend.win_scale(), real("komi", 7)});
 
     std::mt19937_64 rng(2024);
     long new_visits = 0, evaluations = 0, batches = 0, blocked = 0, collisions = 0;

@@ -1,4 +1,5 @@
 // Usage: match --a <weights> --b <weights> [options]
+#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <initializer_list>
@@ -15,6 +16,7 @@ const char* const kUsage =
     "  [--opening-moves 5] [--workers 4] [--batch 32] [--seed 1] [--json FILE]\n"
     "  [--policy-temperature 1] [--uniform-prior 0] [--policy-temperature-b T] [--uniform-prior-b U]\n"
     "  [--fpu-reduction 0.5] [--fpu-reduction-b R]\n"
+    "  [--win-weight 0] [--komi 0]  K and komi, as in gtp. K > 0 needs win heads; komi decides wins\n"
     "  Settings without -b apply to both networks unless the -b form overrides them for B.\n";
 
 }  // namespace
@@ -63,6 +65,8 @@ int main(int argc, char** argv) {
     take_double("policy-temperature", cfg.search.policy_temperature);
     take_double("uniform-prior", cfg.search.uniform_prior);
     take_double("fpu-reduction", cfg.search.fpu_reduction);
+    take_double("win-weight", cfg.win_weight);
+    take_double("komi", cfg.komi);
     cfg.search_b = cfg.search;
     take_double("policy-temperature-b", cfg.search_b.policy_temperature);
     take_double("uniform-prior-b", cfg.search_b.uniform_prior);
@@ -87,6 +91,16 @@ int main(int argc, char** argv) {
 
     const nn::Weights a = nn::Weights::load(path_a);
     const nn::Weights b = nn::Weights::load(path_b);
+    if (!std::isfinite(cfg.komi) || !std::isfinite(cfg.win_weight) || cfg.win_weight < 0) {
+      throw std::invalid_argument("--win-weight must be at least 0, and --komi finite");
+    }
+    for (const nn::Weights* w : {&a, &b}) {
+      if (cfg.win_weight == 0) break;
+      if (!(w->win_scale() > 0)) throw std::invalid_argument("--win-weight needs win heads in both networks");
+      if (!w->win_any_komi() && w->win_komi() != cfg.komi) {
+        throw std::invalid_argument("a win head is not valid at this komi");
+      }
+    }
     const selfplay::MatchResult r = selfplay::play_match(a, b, cfg);
     std::printf("A vs B: %+.2f +/- %.2f points per game, W-L-D %d-%d-%d, %d games, "
                 "mean moves %.1f, capped %d, %.1fs\n",
@@ -98,9 +112,9 @@ int main(int argc, char** argv) {
       std::fprintf(f,
                    "{\"games\": %d, \"mean_margin_a\": %.6f, \"standard_error\": %.6f, "
                    "\"wins_a\": %d, \"wins_b\": %d, \"draws\": %d, \"capped\": %d, "
-                   "\"mean_moves\": %.3f, \"seconds\": %.3f}\n",
+                   "\"win_rate_a\": %.6f, \"win_rate_error\": %.6f, \"mean_moves\": %.3f, \"seconds\": %.3f}\n",
                    r.games, r.mean_margin_a, r.standard_error, r.wins_a, r.wins_b, r.draws,
-                   r.capped, r.mean_moves, r.seconds);
+                   r.capped, r.win_rate_a, r.win_rate_error, r.mean_moves, r.seconds);
       if (std::fclose(f) != 0) throw std::runtime_error("cannot write " + json_path);
     }
   } catch (const std::exception& e) {

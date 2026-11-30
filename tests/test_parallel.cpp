@@ -40,6 +40,9 @@ using search::SearchLimits;
 
 namespace {
 
+// A win prediction that depends on the position (through the score) and on komi.
+float fake_win(float score, float komi_for_mover) { return std::tanh((score - komi_for_mover) / 3.0f); }
+
 // A deterministic function of the encoded position, with no exact ties.
 void fake_eval(const int16_t* raw, const float* global, int n, float* policy, float& score) {
   const int area = n * n;
@@ -67,12 +70,14 @@ class FakeLane final : public InferenceLane {
   void forward(int batch) override;
   const float* policy(int i) const override { return policy_.data() + i * (n_ * n_ + 1); }
   float score(int i) const override { return score_[i]; }
+  void set_komi(int i, float komi_for_mover) override { komi_[i] = komi_for_mover; }
+  float win(int i) const override { return fake_win(score_[i], komi_[i]); }
 
  private:
   FakeBackend& owner_;
   int n_;
   std::vector<int16_t> raw_;
-  std::vector<float> global_, policy_, score_;
+  std::vector<float> global_, policy_, score_, komi_;
   std::mt19937 rng_{std::random_device{}()};
 };
 
@@ -94,7 +99,8 @@ FakeLane::FakeLane(FakeBackend& owner, int n, int batch)
       raw_(static_cast<size_t>(batch) * nn::kRawPlanes * n * n),
       global_(static_cast<size_t>(batch) * nn::kNumGlobal),
       policy_(static_cast<size_t>(batch) * (n * n + 1)),
-      score_(batch) {}
+      score_(batch),
+      komi_(batch) {}
 
 void FakeLane::forward(int batch) {
   const long done = owner_.evaluations.fetch_add(batch);
@@ -134,11 +140,12 @@ void run_reference(Search& s, int n, int visits) {
     float score = 0;
     nn::encode_raw(s.leaf_game(), s.leaf_superko(), nullptr, raw.data(), global);
     fake_eval(raw.data(), global, n, policy.data(), score);
-    s.apply_evaluation(policy.data(), nullptr, score);
+    const float komi = static_cast<float>(s.utility().komi_for(s.leaf_game().to_move()));
+    s.apply_evaluation(policy.data(), nullptr, score, fake_win(score, komi));
   }
 }
 
-void test_matches_sequential_reference() {
+void test_matches_sequential_reference(const search::Utility& utility) {
   long compared = 0;
   std::mt19937_64 rng(17);
   for (int n : {2, 3, 5, 7, 9}) {
@@ -146,6 +153,8 @@ void test_matches_sequential_reference() {
       FakeBackend backend;
       ParallelSearch parallel(Params{}, sequential_config(), n, backend);
       Search reference(Params{}, n, 3);
+      parallel.set_utility(utility);
+      reference.set_utility(utility);
       const Game start(n, 0.0);
       parallel.set_root(start);
       reference.set_root(start);
@@ -154,6 +163,7 @@ void test_matches_sequential_reference() {
         run_reference(reference, n, visits);
         parallel.run(SearchLimits{visits});
         CHECK(parallel.validate());
+        CHECK(reference.validate());
         CHECK(parallel.root_visits() == reference.root_visits());
         CHECK(std::abs(parallel.root_value() - reference.root_value()) < 1e-6);
 
@@ -170,7 +180,8 @@ void test_matches_sequential_reference() {
       }
     }
   }
-  std::printf("sequential reference: identical visit counts over %ld searches\n", compared);
+  std::printf("sequential reference, K=%g komi %g: identical visit counts over %ld searches\n",
+              utility.win_weight, utility.komi, compared);
 }
 
 void test_concurrency_invariants() {
@@ -1273,7 +1284,9 @@ void test_win_utility() {
 
 int main() {
   test_win_utility();
-  test_matches_sequential_reference();
+  test_matches_sequential_reference({});
+  test_matches_sequential_reference({20, 3.4, 7});    // The bots' settings; draws are possible.
+  test_matches_sequential_reference({20, 3.4, 0.5});
   test_concurrency_invariants();
   test_batches_form();
   test_time_limit();

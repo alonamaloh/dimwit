@@ -21,12 +21,18 @@ struct MatchConfig {
   uint64_t seed = 1;
   search::Params search;    // Network A's search.
   search::Params search_b;  // Network B's search.
+  // Both searches maximize (margin + K * win) * C / (K + C), as the GTP engine does, with each
+  // network's own C. K > 0 needs win heads. Komi also decides the wins that are counted.
+  double win_weight = 0;
+  double komi = 0;
 };
 
 struct MatchResult {
   int games = 0, capped = 0;
-  int wins_a = 0, wins_b = 0, draws = 0;
-  double mean_margin_a = 0;  // Points per game for network A.
+  int wins_a = 0, wins_b = 0, draws = 0;  // After komi.
+  double win_rate_a = 0;      // Wins plus half the draws.
+  double win_rate_error = 0;  // Standard error over color-swapped pairs.
+  double mean_margin_a = 0;   // Points per game for network A. Komi cancels over a pair.
   double standard_error = 0;  // Over color-swapped pairs.
   double mean_moves = 0;
   double seconds = 0;

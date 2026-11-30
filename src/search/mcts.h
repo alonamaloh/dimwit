@@ -24,6 +24,33 @@
 
 namespace search {
 
+// What the search maximizes, for the player to move:
+//
+//   utility = (margin + K * win) * C / (K + C)
+//
+// win is in [-1, 1] and C is the inverse slope of win against margin near an even game,
+// so near an even game one point of margin is worth one point of utility whatever K is,
+// and the search constants need no change. K = 0 is the pure score search. The margin
+// here is raw area: komi only moves it by a constant, but it decides who wins.
+struct Utility {
+  double win_weight = 0;  // K
+  double scale = 0;       // C. Must be positive when K is.
+  double komi = 0;
+
+  bool values_wins() const { return win_weight > 0; }
+  // Komi for the player to move: positive when they give it.
+  double komi_for(go::Color mover) const { return mover == go::kBlack ? komi : -komi; }
+  // With K = 0 the margin passes through unchanged.
+  float value(double margin, double win) const {
+    if (!values_wins()) return static_cast<float>(margin);
+    return static_cast<float>((margin + win_weight * win) * scale / (win_weight + scale));
+  }
+  // The exact result from the side to move: of a finished game, or if the game ended now.
+  float terminal(const go::Game& game) const;
+  // Throws std::invalid_argument unless K, C and komi make sense.
+  void check() const;
+};
+
 struct Params {
   double exploration = 2.5;          // k, per standard deviation of value.
   double variance_prior_weight = 2;  // w0, in visits.
@@ -52,6 +79,9 @@ class Search {
 
   // Starts a new tree at this position.
   void set_root(const go::Game& game);
+  // Sets what the search maximizes (the default is pure margin) and drops the tree.
+  void set_utility(const Utility& utility);
+  const Utility& utility() const { return utility_; }
   // Plays a legal move at the root and keeps its subtree.
   void advance(go::Point move);
   // Prepares a search that stops once the root has target_visits visits.
@@ -62,8 +92,9 @@ class Search {
   const go::Game& leaf_game() const { return leaf_game_; }
   const go::PointMask& leaf_superko() const { return superko_; }
   // policy: [n*n+1] logits, pass last. symmetry maps a canonical index to the
-  // network's index (nullptr for identity). score is from the leaf mover's side.
-  void apply_evaluation(const float* policy, const uint16_t* symmetry, float score);
+  // network's index (nullptr for identity). score and win are from the leaf mover's side; win, in
+  // [-1, 1], is used only when the utility values wins.
+  void apply_evaluation(const float* policy, const uint16_t* symmetry, float score, float win = 0);
 
   const go::Game& root_game() const { return root_game_; }
   int root_visits() const { return static_cast<int>(nodes_[0].visits); }
@@ -115,6 +146,7 @@ class Search {
   bool validate_node(uint32_t id, const go::Game& game, double& sum_squares) const;
 
   Params params_;
+  Utility utility_;
   int n_;
   double root_sigma_prior_;
   go::Game root_game_;

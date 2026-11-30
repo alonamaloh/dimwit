@@ -296,26 +296,10 @@ struct ParallelSearch::Impl {
 
   // ---- Values ----
 
-  bool values_wins() const { return utility.win_weight > 0; }
-
-  double komi_for(go::Color mover) const {
-    return mover == go::kBlack ? utility.komi : -utility.komi;
-  }
-
-  // With K = 0 the margin passes through unchanged.
-  float utility_value(double margin, double win) const {
-    if (!values_wins()) return static_cast<float>(margin);
-    const double k = utility.win_weight, c = utility.scale;
-    return static_cast<float>((margin + k * win) * c / (k + c));
-  }
-
-  // The exact result of a finished game, from the side to move.
-  float terminal_value(const go::Game& game) const {
-    const double black = game.final_score();
-    const double margin = game.to_move() == go::kBlack ? black : -black;
-    const double after_komi = margin - komi_for(game.to_move());
-    return utility_value(margin, after_komi > 0 ? 1.0 : after_komi < 0 ? -1.0 : 0.0);
-  }
+  bool values_wins() const { return utility.values_wins(); }
+  double komi_for(go::Color mover) const { return utility.komi_for(mover); }
+  float utility_value(double margin, double win) const { return utility.value(margin, win); }
+  float terminal_value(const go::Game& game) const { return utility.terminal(game); }
 
   // ---- Tree ----
 
@@ -1269,11 +1253,7 @@ void ParallelSearch::advance(go::Point move) {
 }
 
 void ParallelSearch::set_utility(const Utility& utility) {
-  if (!(utility.win_weight >= 0) || !std::isfinite(utility.win_weight) ||
-      !std::isfinite(utility.komi) ||
-      (utility.win_weight > 0 && !(utility.scale > 0 && std::isfinite(utility.scale)))) {
-    throw std::invalid_argument("invalid search utility");
-  }
+  utility.check();
   impl_->utility = utility;
   impl_->reset_tree();
 }

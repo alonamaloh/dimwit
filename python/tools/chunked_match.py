@@ -25,7 +25,11 @@ def pooled(results, visits, visits_b):
     error = math.sqrt(sum((r["games"] * r["standard_error"]) ** 2 for r in results)) / games
     moves = sum(r["games"] * r["mean_moves"] for r in results)
     seconds = sum(r["seconds"] for r in results)
-    return {"games": games, "mean_margin_a": mean, "standard_error": error,
+    extra = {}
+    if all("win_rate_a" in r for r in results):  # Draws count as half a win.
+        extra = {"win_rate_a": sum(r["games"] * r["win_rate_a"] for r in results) / games,
+                 "win_rate_error": math.sqrt(sum((r["games"] * r["win_rate_error"]) ** 2 for r in results)) / games}
+    return {**extra, "games": games, "mean_margin_a": mean, "standard_error": error,
             "wins_a": sum(r["wins_a"] for r in results), "wins_b": sum(r["wins_b"] for r in results),
             "draws": sum(r["draws"] for r in results), "capped": sum(r["capped"] for r in results),
             "seconds": seconds, "visits_per_second": moves * (visits + visits_b) / 2 / seconds}
@@ -46,6 +50,8 @@ def main():
     parser.add_argument("--uniform-prior", type=float, default=0.02)
     parser.add_argument("--fpu-reduction", type=float, help="engine default (0.5) if not given")
     parser.add_argument("--fpu-reduction-b", type=float, help="default: the same as --fpu-reduction")
+    parser.add_argument("--win-weight", type=float, help="K, as in gtp; needs win heads and a match binary with the flag")
+    parser.add_argument("--komi", type=float, help="decides the wins; used by the search when K > 0")
     parser.add_argument("--match", type=Path, default=ROOT / "build-play" / "match")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -66,6 +72,9 @@ def main():
                        "--json", tmp]
             if args.fpu_reduction is not None:
                 command += ["--fpu-reduction", args.fpu_reduction]
+            for flag, value in (("--win-weight", args.win_weight), ("--komi", args.komi)):
+                if value is not None:
+                    command += [flag, value]
             if args.fpu_reduction_b is not None:
                 command += ["--fpu-reduction-b", args.fpu_reduction_b]
             with open(args.out / f"chunk_{k:02d}.log", "w") as log:

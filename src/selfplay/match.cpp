@@ -43,6 +43,7 @@ class MatchRunner {
         max_moves_(cfg.max_moves_per_point * cfg.board_size * cfg.board_size),
         total_games_(2 * cfg.pairs),
         margins_(total_games_, 0),
+        results_(total_games_, 0),
         moves_(total_games_, 0),
         capped_(total_games_, 0) {}
 
@@ -60,20 +61,25 @@ class MatchRunner {
       sum += margins_[g];
       total_moves += moves_[g];
       r.capped += capped_[g];
-      r.wins_a += margins_[g] > 0;
-      r.wins_b += margins_[g] < 0;
-      r.draws += margins_[g] == 0;
+      r.wins_a += results_[g] > 0;
+      r.wins_b += results_[g] < 0;
+      r.draws += results_[g] == 0;
     }
     r.mean_margin_a = sum / total_games_;
     r.mean_moves = total_moves / total_games_;
 
-    double squares = 0;
+    r.win_rate_a = (r.wins_a + 0.5 * r.draws) / total_games_;
+
+    double squares = 0, win_squares = 0;
     for (int p = 0; p < cfg_.pairs; ++p) {
       const double pair = (margins_[2 * p] + margins_[2 * p + 1]) / 2.0;
       squares += (pair - r.mean_margin_a) * (pair - r.mean_margin_a);
+      const double wins = 0.5 + (results_[2 * p] + results_[2 * p + 1]) / 4.0;
+      win_squares += (wins - r.win_rate_a) * (wins - r.win_rate_a);
     }
     if (cfg_.pairs > 1) {
       r.standard_error = std::sqrt(squares / (cfg_.pairs - 1) / cfg_.pairs);
+      r.win_rate_error = std::sqrt(win_squares / (cfg_.pairs - 1) / cfg_.pairs);
     }
     r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return r;
@@ -89,6 +95,8 @@ class MatchRunner {
       for (int i = 0; i < cfg_.batch; ++i) {
         const uint64_t seed = cfg_.seed * 1000003ULL + static_cast<uint64_t>(index) * 65537ULL + i;
         slots.push_back(std::make_unique<Slot>(cfg_.search, cfg_.search_b, n_, seed));
+        slots.back()->searches[0].set_utility({cfg_.win_weight, a_.win_scale(), cfg_.komi});
+        slots.back()->searches[1].set_utility({cfg_.win_weight, b_.win_scale(), cfg_.komi});
       }
 
       std::array<std::vector<Slot*>, 2> pending;
@@ -104,6 +112,10 @@ class MatchRunner {
           nn::encode_raw(s.leaf_game(), s.leaf_superko(), symmetries.get(slot->symmetry),
                          nets[slot->side]->spatial(b), nets[slot->side]->global(b),
                          nets[slot->side]->ladder_inputs());
+          if (cfg_.win_weight > 0) {
+            nets[slot->side]->set_komi(
+                b, static_cast<float>(s.utility().komi_for(s.leaf_game().to_move())));
+          }
           list.push_back(slot.get());
         }
         if (pending[0].empty() && pending[1].empty()) break;
@@ -114,7 +126,8 @@ class MatchRunner {
           for (int b = 0; b < batch; ++b) {
             Slot* slot = pending[side][b];
             slot->searches[side].apply_evaluation(
-                nets[side]->policy(b), symmetries.get(slot->symmetry), nets[side]->score(b));
+                nets[side]->policy(b), symmetries.get(slot->symmetry), nets[side]->score(b),
+                cfg_.win_weight > 0 ? nets[side]->win(b) : 0.0f);
           }
         }
       }
@@ -174,6 +187,8 @@ class MatchRunner {
     if (game.is_over() || game.move_count() >= max_moves_) {
       const int black = game.board().area_score();
       margins_[s.game] = s.a_is_black ? black : -black;
+      const double after_komi = s.a_is_black ? black - cfg_.komi : cfg_.komi - black;
+      results_[s.game] = after_komi > 0 ? 1 : after_komi < 0 ? -1 : 0;
       moves_[s.game] = game.move_count();
       capped_[s.game] = game.is_over() ? 0 : 1;
       s.in_game = false;
@@ -187,7 +202,7 @@ class MatchRunner {
   const MatchConfig& cfg_;
   const int n_, max_moves_, total_games_;
   // Each game index is written by exactly one thread.
-  std::vector<int> margins_, moves_, capped_;
+  std::vector<int> margins_, results_, moves_, capped_;  // results_: 1, 0 or -1 for A.
   std::atomic<int> next_game_{0};
   std::atomic<bool> stop_{false};
   std::mutex error_mutex_;

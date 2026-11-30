@@ -11,14 +11,22 @@ namespace {
 // Added to the score of a root move owed forced playouts. Scores are in points, far below this.
 constexpr double kForcedBonus = 1e12;
 
-// Exact final score for the player to move at a finished position; for an unfinished one, the score
-// if the game ended now.
-float terminal_value(const go::Game& game) {
-  const double black = game.final_score();
-  return static_cast<float>(game.to_move() == go::kBlack ? black : -black);
-}
 
 }  // namespace
+
+float Utility::terminal(const go::Game& game) const {
+  const double black = game.final_score();
+  const double margin = game.to_move() == go::kBlack ? black : -black;
+  const double after_komi = margin - komi_for(game.to_move());
+  return value(margin, after_komi > 0 ? 1.0 : after_komi < 0 ? -1.0 : 0.0);
+}
+
+void Utility::check() const {
+  if (!(win_weight >= 0) || !std::isfinite(win_weight) || !std::isfinite(komi) ||
+      (win_weight > 0 && !(scale > 0 && std::isfinite(scale)))) {
+    throw std::invalid_argument("invalid search utility");
+  }
+}
 
 void priors_from_logits(const Params& params, float* values, int count) {
   float max_logit = -std::numeric_limits<float>::infinity();
@@ -54,6 +62,12 @@ void Search::reset_tree() {
 
 void Search::set_root(const go::Game& game) {
   root_game_ = game;
+  reset_tree();
+}
+
+void Search::set_utility(const Utility& utility) {
+  utility.check();
+  utility_ = utility;
   reset_tree();
 }
 
@@ -194,7 +208,7 @@ bool Search::next_leaf() {
       if (node.num_edges == 0) {
         if (leaf_game_.is_over()) {
           node.terminal = true;
-          node.net_value = terminal_value(leaf_game_);
+          node.net_value = utility_.terminal(leaf_game_);
           reached_terminal = true;
           break;
         }
@@ -218,7 +232,7 @@ bool Search::next_leaf() {
   return false;
 }
 
-void Search::apply_evaluation(const float* policy, const uint16_t* symmetry, float score) {
+void Search::apply_evaluation(const float* policy, const uint16_t* symmetry, float score, float win) {
   const uint32_t id = path_.back();
   const int count = static_cast<int>(legal_.size()) + 1;  // Pass is always legal.
 
@@ -231,14 +245,15 @@ void Search::apply_evaluation(const float* policy, const uint16_t* symmetry, flo
   }
   priors_from_logits(params_, scratch_.data(), count);
 
-  // Right after a pass, the player to move can end the game by passing at its exact score, so the
+  // Right after a pass, the player to move can end the game by passing at its exact result, so the
   // position is worth at least that much to them.
-  if (leaf_game_.previous_was_pass()) score = std::max(score, terminal_value(leaf_game_));
+  float value = utility_.value(score, win);
+  if (leaf_game_.previous_was_pass()) value = std::max(value, utility_.terminal(leaf_game_));
 
   Node& node = nodes_[id];
   node.first_edge = static_cast<uint32_t>(edges_.size());
   node.num_edges = static_cast<uint16_t>(count);
-  node.net_value = score;
+  node.net_value = value;
   for (int i = 0; i < count; ++i) {
     Edge e;
     e.move = i + 1 < count ? legal_[i] : go::kPass;
@@ -246,7 +261,7 @@ void Search::apply_evaluation(const float* policy, const uint16_t* symmetry, flo
     edges_.push_back(e);
   }
   if (id == 0 && noise_pending_) apply_noise();
-  backup(score);
+  backup(value);
 }
 
 void Search::backup(double value) {
@@ -363,7 +378,7 @@ bool Search::validate_node(uint32_t id, const go::Game& game, double& sum_square
   if (node.visits == 0) return false;
   double total = 0;
   if (node.terminal) {
-    if (!game.is_over() || node.net_value != terminal_value(game)) return false;
+    if (!game.is_over() || node.net_value != utility_.terminal(game)) return false;
     total = static_cast<double>(node.visits) * node.net_value;
     sum_squares = static_cast<double>(node.visits) * node.net_value * node.net_value;
   } else {

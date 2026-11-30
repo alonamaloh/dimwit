@@ -52,20 +52,6 @@ class InferenceBackend {
   virtual bool ladder_inputs() const { return false; }
 };
 
-// What the search maximizes, for the player to move:
-//
-//   utility = (margin + K * win) * C / (K + C)
-//
-// win is in [-1, 1] and C is the inverse slope of win against margin near an even game,
-// so near an even game one point of margin is worth one point of utility whatever K is,
-// and the search constants need no change. K = 0 is the pure score search. The margin
-// here is raw area: komi only moves it by a constant, but it decides who wins.
-struct Utility {
-  double win_weight = 0;  // K
-  double scale = 0;       // C. Must be positive when K is.
-  double komi = 0;
-};
-
 struct ParallelConfig {
   int threads = 8;
   int inflight = 128;  // Maximum leaves outstanding at once.
