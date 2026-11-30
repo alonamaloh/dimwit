@@ -25,6 +25,9 @@ struct MatchConfig {
   // network's own C. K > 0 needs win heads. Komi also decides the wins that are counted.
   double win_weight = 0;
   double komi = 0;
+  // Prints the score of the first N, 2N, ... games to stdout, each once all of those games are over,
+  // so short games don't count early. Even; 0 prints nothing. It never changes the games.
+  int progress = 0;
 };
 
 struct MatchResult {

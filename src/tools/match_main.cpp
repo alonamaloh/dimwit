@@ -16,6 +16,7 @@ const char* const kUsage =
     "  [--opening-moves 5] [--workers 4] [--batch 32] [--seed 1] [--json FILE]\n"
     "  [--policy-temperature 1] [--uniform-prior 0] [--policy-temperature-b T] [--uniform-prior-b U]\n"
     "  [--fpu-reduction 0.5] [--fpu-reduction-b R] [--exploration 2.5] [--exploration-b K]\n"
+    "  [--progress 0]  prints the score of the first N, 2N, ... games as they finish (N even)\n"
     "  [--win-weight 0] [--komi 0]  K and komi, as in gtp. K > 0 needs win heads; komi decides wins\n"
     "  Settings without -b apply to both networks unless the -b form overrides them for B.\n";
 
@@ -56,6 +57,10 @@ int main(int argc, char** argv) {
     take_int("opening-moves", cfg.opening_moves);
     take_int("workers", cfg.workers);
     take_int("batch", cfg.batch);
+    take_int("progress", cfg.progress);
+    if (cfg.progress < 0 || cfg.progress % 2 != 0) {
+      throw std::invalid_argument("--progress must be even and not negative");
+    }
     const auto take_double = [&args](const char* name, double& value) {
       const auto it = args.find(name);
       if (it == args.end()) return;

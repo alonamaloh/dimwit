@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -45,7 +46,8 @@ class MatchRunner {
         margins_(total_games_, 0),
         results_(total_games_, 0),
         moves_(total_games_, 0),
-        capped_(total_games_, 0) {}
+        capped_(total_games_, 0),
+        done_(total_games_, 0) {}
 
   MatchResult run() {
     const auto start = std::chrono::steady_clock::now();
@@ -54,10 +56,19 @@ class MatchRunner {
     for (auto& t : threads) t.join();
     if (error_) std::rethrow_exception(error_);
 
+    MatchResult r = summarize(total_games_);
+    r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    return r;
+  }
+
+ private:
+  // The result of the first `games` games (an even number), which must all be over.
+  MatchResult summarize(int games) const {
+    const int pairs = games / 2;
     MatchResult r;
-    r.games = total_games_;
+    r.games = games;
     double sum = 0, total_moves = 0;
-    for (int g = 0; g < total_games_; ++g) {
+    for (int g = 0; g < games; ++g) {
       sum += margins_[g];
       total_moves += moves_[g];
       r.capped += capped_[g];
@@ -65,27 +76,39 @@ class MatchRunner {
       r.wins_b += results_[g] < 0;
       r.draws += results_[g] == 0;
     }
-    r.mean_margin_a = sum / total_games_;
-    r.mean_moves = total_moves / total_games_;
+    r.mean_margin_a = sum / games;
+    r.mean_moves = total_moves / games;
 
-    r.win_rate_a = (r.wins_a + 0.5 * r.draws) / total_games_;
+    r.win_rate_a = (r.wins_a + 0.5 * r.draws) / games;
 
     double squares = 0, win_squares = 0;
-    for (int p = 0; p < cfg_.pairs; ++p) {
+    for (int p = 0; p < pairs; ++p) {
       const double pair = (margins_[2 * p] + margins_[2 * p + 1]) / 2.0;
       squares += (pair - r.mean_margin_a) * (pair - r.mean_margin_a);
       const double wins = 0.5 + (results_[2 * p] + results_[2 * p + 1]) / 4.0;
       win_squares += (wins - r.win_rate_a) * (wins - r.win_rate_a);
     }
-    if (cfg_.pairs > 1) {
-      r.standard_error = std::sqrt(squares / (cfg_.pairs - 1) / cfg_.pairs);
-      r.win_rate_error = std::sqrt(win_squares / (cfg_.pairs - 1) / cfg_.pairs);
+    if (pairs > 1) {
+      r.standard_error = std::sqrt(squares / (pairs - 1) / pairs);
+      r.win_rate_error = std::sqrt(win_squares / (pairs - 1) / pairs);
     }
-    r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return r;
   }
 
- private:
+  // Marks a game as over. The lock also makes its result visible to the thread that prints.
+  void report_progress(int game) {
+    std::lock_guard<std::mutex> lock(progress_mutex_);
+    done_[game] = 1;
+    while (finished_prefix_ < total_games_ && done_[finished_prefix_]) {
+      ++finished_prefix_;
+      if (finished_prefix_ % cfg_.progress != 0 || finished_prefix_ == total_games_) continue;
+      const MatchResult r = summarize(finished_prefix_);
+      std::printf("after %d of %d games: A vs B %+.2f +/- %.2f points per game, W-L-D %d-%d-%d\n", r.games,
+                  total_games_, r.mean_margin_a, r.standard_error, r.wins_a, r.wins_b, r.draws);
+      std::fflush(stdout);
+    }
+  }
+
   void worker(int index) {
     try {
       nn::CudaNet net_a(a_, n_, cfg_.batch), net_b(b_, n_, cfg_.batch);
@@ -191,6 +214,7 @@ class MatchRunner {
       results_[s.game] = after_komi > 0 ? 1 : after_komi < 0 ? -1 : 0;
       moves_[s.game] = game.move_count();
       capped_[s.game] = game.is_over() ? 0 : 1;
+      if (cfg_.progress > 0) report_progress(s.game);
       s.in_game = false;
     } else {
       begin_search(s);
@@ -203,6 +227,9 @@ class MatchRunner {
   const int n_, max_moves_, total_games_;
   // Each game index is written by exactly one thread.
   std::vector<int> margins_, results_, moves_, capped_;  // results_: 1, 0 or -1 for A.
+  std::mutex progress_mutex_;  // Guards done_ and finished_prefix_.
+  std::vector<char> done_;
+  int finished_prefix_ = 0;  // Games 0 to finished_prefix_ - 1 are all over.
   std::atomic<int> next_game_{0};
   std::atomic<bool> stop_{false};
   std::mutex error_mutex_;

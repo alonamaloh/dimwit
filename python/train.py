@@ -564,11 +564,12 @@ def search_flags(args):
     return ["--policy-temperature", temperature, "--uniform-prior", uniform]
 
 
-def play_match(run, a, b, args, seed, pairs=None):
+def play_match(run, a, b, args, seed, pairs=None, progress=0):
     out = run / "match.json"
     run_logged([Path(getattr(args, "engine_dir", ROOT / "build")) / "match", "--a", a, "--b", b, "--size", args.size,
                 "--pairs", pairs or args.match_pairs, "--visits", args.match_visits, "--seed", seed,
-                *search_flags(args), "--json", out], run / "match.log")
+                *search_flags(args), *(["--progress", progress] if progress else []), "--json", out],
+               run / "match.log")
     return json.loads(out.read_text())
 
 
@@ -593,7 +594,8 @@ def progress_check(run, state, args):
               f"{2 * args.check_pairs} games", flush=True)
         # Far from the gates' seeds, which are small.
         match = play_match(run, run / "nets" / net, run / "nets" / last["net"], args,
-                           args.seed * 100_000_000 + generation, args.check_pairs)
+                           args.seed * 100_000_000 + generation, args.check_pairs,
+                           progress=100)  # Running scores, in match.log.
         record = {"generation": generation, "net": net, "from_generation": last["generation"],
                   "from_net": last["net"], "visits": args.match_visits, "match": match}
         print(f"check done: generation {generation} vs {last['generation']}: {match['mean_margin_a']:+.2f} +/- "
