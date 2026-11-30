@@ -1,11 +1,16 @@
 "use strict";
 
-const N = 9;
-const COLUMNS = "ABCDEFGHJ";
+const COLUMNS = "ABCDEFGHJKLMNOPQRST";
 const SVG = "http://www.w3.org/2000/svg";
 const MARGIN = 7;
-const STEP = (100 - 2 * MARGIN) / (N - 1);
-const STARS = ["C3", "G3", "E5", "C7", "G7"];
+const STARS = {
+  9: ["C3", "G3", "E5", "C7", "G7"],
+  13: ["D4", "K4", "G7", "D10", "K10"],
+  19: ["D4", "K4", "Q4", "D10", "K10", "Q10", "D16", "K16", "Q16"],
+};
+
+let N = 13;               // The board size, from the server.
+let STEP = (100 - 2 * MARGIN) / (N - 1);
 
 let state = null;
 let waiting = false;      // A request from this page is in flight.
@@ -14,6 +19,12 @@ let showTerritory = false;
 let message = null;
 
 const $ = (id) => document.getElementById(id);
+
+function setState(data) {
+  state = data;
+  N = data.size;
+  STEP = (100 - 2 * MARGIN) / (N - 1);
+}
 
 function point(index) {
   return [MARGIN + (index % N) * STEP, MARGIN + Math.floor(index / N) * STEP];
@@ -39,7 +50,7 @@ function drawBoard() {
     element("text", { class: "coord", x: c, y: MARGIN / 2 - 0.4 }, svg).textContent = COLUMNS[i];
     element("text", { class: "coord", x: MARGIN / 2 - 0.8, y: c }, svg).textContent = String(N - i);
   }
-  for (const star of STARS) {
+  for (const star of STARS[N] || []) {
     const [x, y] = point(toIndex(star));
     element("circle", { class: "star", cx: x, cy: y, r: 0.9 }, svg);
   }
@@ -146,7 +157,7 @@ function render() {
   $("territory").disabled = !state.ownership;
   $("new-black").disabled = $("new-white").disabled = state.busy || waiting;
   $("note").textContent =
-    `9×9, komi ${state.komi}, area scoring. dimwit thinks about ${state.seconds} seconds per move.`;
+    `${N}×${N}, komi ${state.komi}, area scoring. dimwit thinks about ${state.seconds} seconds per move.`;
 }
 
 async function request(path, body) {
@@ -158,7 +169,7 @@ async function request(path, body) {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}),
     });
     const data = await response.json();
-    if (data && data.board) state = data;
+    if (data && data.board) setState(data);
     message = data && data.error ? data.error : null;
   } catch (error) {
     message = "Lost the connection to the computer.";
@@ -189,7 +200,7 @@ async function poll() {
     const data = await response.json();
     if (waiting) return;
     const changed = !state || JSON.stringify(data) !== JSON.stringify(state);
-    state = data;
+    setState(data);
     if (message === "Lost the connection to the computer.") message = null;
     if (changed) render();
   } catch (error) {

@@ -7,6 +7,7 @@ your other devices, or --host 0.0.0.0 opens it to the local network. It needs on
 library.
 
   python3 python/tools/play_server.py --port 8770
+  python3 python/tools/play_server.py --port 8770 --size 13 --weights NET  (the net's win head must be for 13x13)
 """
 import argparse
 import ipaddress
@@ -32,14 +33,19 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
 }
-N = 9
-COLUMNS = "ABCDEFGHJ"
-VERTEX = re.compile(r"[A-HJ][1-9]")
+N = 9  # The board size: --size sets it.
+COLUMNS = "ABCDEFGHJKLMNOPQRST"
+VERTEX = re.compile(r"[A-HJ-T][1-9][0-9]?")
 OWNERSHIP_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
 # Loopback, private networks and Tailscale's 100.64.0.0/10 range.
 ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in
                     ("127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
                      "fd00::/8", "fe80::/10")]
+
+
+def is_vertex(text):
+    """True if the text names a point on the board."""
+    return bool(VERTEX.fullmatch(text)) and COLUMNS.index(text[0]) < N and int(text[1:]) <= N
 
 
 def to_index(vertex):
@@ -70,7 +76,7 @@ def chain(board, index):
 
 
 def replay(moves):
-    """The board after the moves, as 81 characters, and the stones each color has captured."""
+    """The board after the moves, one character per point, and the stones each color has captured."""
     board, captures = ["."] * (N * N), {"B": 0, "W": 0}
     for color, move in moves:
         if move == "pass":
@@ -211,7 +217,7 @@ class Game:
     def finish_if_over(self):
         if len(self.moves) >= 2 and self.moves[-1][1] == self.moves[-2][1] == "pass":
             dead_text = self.check(self.engine.ask("final_status_list dead"))
-            self.dead = [to_vertex(to_index(v)) for v in dead_text.split() if VERTEX.fullmatch(v.upper())]
+            self.dead = [to_vertex(to_index(v)) for v in dead_text.upper().split() if is_vertex(v)]
             board, _ = replay(self.moves)
             self.result, _ = area_result(board, self.args.komi, [to_index(v) for v in self.dead])
             self.over = True
@@ -310,7 +316,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/move":
                 move = str(body.get("move", "")).strip()
                 move = "pass" if move.lower() == "pass" else move.upper()
-                if move != "pass" and not VERTEX.fullmatch(move):
+                if move != "pass" and not is_vertex(move):
                     return self.send(HTTPStatus.BAD_REQUEST, {"error": "bad move"})
                 error = game.play(move)
             elif path == "/api/undo":
@@ -329,16 +335,19 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    global N
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8770)
     parser.add_argument("--binary", type=Path, default=ROOT / "build-play" / "gtp")
     parser.add_argument("--weights", type=Path, default=ROOT / "deploy" / "cgos" / "net_00375_k20.bin")
+    parser.add_argument("--size", type=int, default=9, choices=(9, 13, 19))
     parser.add_argument("--komi", type=float, default=7)
     parser.add_argument("--win-weight", type=float, default=20)
     parser.add_argument("--seconds", type=float, default=5)
     parser.add_argument("--engine-flags", default="--policy-temperature 1.4 --uniform-prior 0.02")
     args = parser.parse_args()
+    N = args.size
     Handler.game = Game(args)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"serving on http://{args.host}:{args.port}/ with {args.weights.name}", flush=True)

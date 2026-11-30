@@ -46,8 +46,9 @@ def same_as_source(model, source):
 def margin_scale(model, rows, komi, device):
     """C = 1 / (d win / d margin) for positions within 4 points of an even game."""
     xs, wins = [], []
-    for start in range(0, len(rows), 2048):
-        part = rows[start:start + 2048]
+    chunk = T.eval_chunk(rows)
+    for start in range(0, len(rows), chunk):
+        part = rows[start:start + chunk]
         raw, glob, _, _ = T.to_batch(np.array(part["raw"]), part["visits"], part["ownership"], part["prev_pass"],
                                      device, False)
         _, ownership, _, logits = model.training_outputs(model.trunk(raw, glob))
@@ -105,12 +106,13 @@ def main():
         held_parts.append(held)
     total = sum(map(len, train_parts))
     if total:
-        replay = T.Replay(9, total)
+        replay = T.Replay(held_parts[0]["raw"].shape[-1], total)
         for rows in train_parts:
             replay.add(rows)
     held = np.concatenate(held_parts)
     del train_parts, held_parts
-    no_reply = np.zeros((len(held), 82), np.uint16)
+    size = held["raw"].shape[-1]
+    no_reply = np.zeros((len(held), size * size + 1), np.uint16)
     print(f"{total:,} training and {len(held):,} held-out positions", flush=True)
 
     before = evaluate_aux(model, held, no_reply, device)
@@ -143,7 +145,7 @@ def main():
         sys.exit("training changed the frozen network")
     after = evaluate_aux(model, held, no_reply, device)
     scale = margin_scale(model, held, args.komi, device)
-    export_gated(model, args.out / "net.bin", win_scale=scale, win_size=9)
+    export_gated(model, args.out / "net.bin", win_scale=scale, win_size=size)
     torch.save({"variant": args.variant, "ema": model.state_dict(), "through": args.through, "scale_c": scale},
                args.out / "net.pt")
     result = {"weights": str(args.weights), "first_gen": args.first_gen, "through": args.through, "steps": steps,

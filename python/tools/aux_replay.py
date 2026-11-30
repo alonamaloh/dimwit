@@ -42,10 +42,11 @@ def evaluate_aux(model, rows, reply, device):
     model.eval()
     kl = counted = 0.0
     scores, ownerships, margins, black = [], [], [], []
-    for start in range(0, len(rows), 2048):
-        part = rows[start:start + 2048]
+    chunk = T.eval_chunk(rows)
+    for start in range(0, len(rows), chunk):
+        part = rows[start:start + chunk]
         raw, glob, _, own, target, has_reply = T.to_aux_batch(np.array(part["raw"]), part["visits"], part["ownership"],
-                                                              part["prev_pass"], reply[start:start + 2048], device,
+                                                              part["prev_pass"], reply[start:start + chunk], device,
                                                               False)
         _, ownership, reply_logits, score_logits = model.training_outputs(model.trunk(raw, glob))
         if reply_logits is not None and has_reply.any():
