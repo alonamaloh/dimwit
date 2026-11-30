@@ -25,7 +25,23 @@ NET=net_c192_00693_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prio
     deploy/cgos/setup.sh dimwit-693
 ```
 
-Networks with the final-margin head, for `--win-weight 20`:
+The bots play 9x9 unless `SIZE=13` is set the first time. That picks the 13x13 server (port 6813,
+10 minutes per side) and komi 7.5, and needs a network made for 13x13. Later runs remember it:
+
+```
+SIZE=13 NET=net13_00056_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prior 0.02" \
+    deploy/cgos/setup.sh dimwit-57
+```
+
+Network for 13x13, with the final-margin head for `--win-weight 20`:
+
+- `net13_00056_k20.bin` (suggested bot dimwit-57): 14 blocks, 128 channels. The 13x13 ladder's
+  network after its generation 57, which started from the 9x9 ladder's final 128-channel network.
+  Its head was trained alongside it, and C = 4.176 was measured at komi 7.5 (win log loss 0.245 on
+  24,911 held-out positions, against 0.358 from the expected margin alone). It needs the current
+  engine, so pull before running setup.sh.
+
+Networks for 9x9 with the final-margin head, for `--win-weight 20`:
 
 - `net_00375_k20.bin` (bot dimwit-375): 14 blocks, 96 channels, trained through generation 374.
 - `net_00437_k20.bin` (bot dimwit-437): 14 blocks, 128 channels, trained through generation 435,

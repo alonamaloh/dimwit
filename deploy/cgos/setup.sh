@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Builds the engine and prepares a CGOS bot on this machine. It never connects to the server.
 #
-#   [NET=FILE.bin] [ENGINE_FLAGS="..."] deploy/cgos/setup.sh BOT_NAME [BOT_DIR]
+#   [SIZE=9] [NET=FILE.bin] [ENGINE_FLAGS="..."] deploy/cgos/setup.sh BOT_NAME [BOT_DIR]
 #
 # NET picks the network in deploy/cgos. By default it is the one this bot used last time, or
-# net.bin for a new bot. ENGINE_FLAGS adds engine options to a new bot's config.
+# net.bin for a new bot. SIZE picks the board, 9 or 13, for a new bot: its CGOS server and komi
+# follow from it, and the network must be made for that size. ENGINE_FLAGS adds engine options
+# to a new bot's config.
 #
 # Run it again after `git pull` to update the engine and network. An existing config, including
 # its password, is kept.
@@ -13,7 +15,6 @@ set -euo pipefail
 CLIENT_URL=https://github.com/zakki/cgos
 CLIENT_COMMIT=25c9536c28aac57a03b763b519f5673dc6ec960c
 SERVER_HOST=yss-aya.com
-SERVER_PORT=6809  # 9x9.
 
 if [[ $# -lt 1 || $# -gt 2 ]]; then
   echo "usage: $0 BOT_NAME [BOT_DIR]" >&2
@@ -40,8 +41,32 @@ if pgrep -f -- "$BOT/gtp --weights" >/dev/null; then
   exit 1
 fi
 
+# An existing config keeps its server, so a different SIZE can't apply to it.
+OLD_SIZE=""
+if [[ -e $BOT/dimwit.cfg ]]; then
+  case $(sed -n 's/^ *ServerPort *= *//p' "$BOT/dimwit.cfg") in
+    6809) OLD_SIZE=9 ;;
+    6813) OLD_SIZE=13 ;;
+    *) echo "unknown CGOS port in $BOT/dimwit.cfg" >&2; exit 2 ;;
+  esac
+fi
+SIZE=${SIZE:-${OLD_SIZE:-9}}
+case $SIZE in
+  9) SERVER_PORT=6809 KOMI=7 ;;
+  13) SERVER_PORT=6813 KOMI=7.5 ;;
+  *) echo "SIZE must be 9 or 13" >&2; exit 2 ;;
+esac
+if [[ -n $OLD_SIZE && $SIZE != "$OLD_SIZE" ]]; then
+  echo "this bot plays ${OLD_SIZE}x${OLD_SIZE}. Use a new name for ${SIZE}x${SIZE}." >&2
+  exit 2
+fi
+
 NET_FILE=${NET:-}
 if [[ -z $NET_FILE && -e $BOT/net.source ]]; then NET_FILE=$(<"$BOT/net.source"); fi
+if [[ -z $NET_FILE && $SIZE != 9 ]]; then
+  echo "name a ${SIZE}x${SIZE} network in NET: net.bin is for 9x9" >&2
+  exit 2
+fi
 NET_FILE=${NET_FILE:-net.bin}
 if [[ ! $NET_FILE =~ ^[A-Za-z0-9_.-]+\.bin$ || ! -f $HERE/$NET_FILE ]]; then
   echo "there is no network $NET_FILE in $HERE" >&2
@@ -104,7 +129,7 @@ Common:
 
 GTPEngine:
   Name = $NAME
-  CommandLine = $BOT/gtp --weights $BOT/net.bin --komi 7 --win-weight 20 --seed 1 --ponder 1$tree_limit${ENGINE_FLAGS:+ $ENGINE_FLAGS} --analysis-dir $BOT/analysis --send-analysis 1
+  CommandLine = $BOT/gtp --weights $BOT/net.bin --size $SIZE --komi $KOMI --win-weight 20 --seed 1 --ponder 1$tree_limit${ENGINE_FLAGS:+ $ENGINE_FLAGS} --analysis-dir $BOT/analysis --send-analysis 1
   ServerHost = $SERVER_HOST
   ServerPort = $SERVER_PORT
   ServerUser = $NAME
@@ -118,7 +143,7 @@ fi
 
 cat <<EOF
 
-Ready with network $NET_FILE. Nothing has connected to CGOS.
+Ready for ${SIZE}x${SIZE} with network $NET_FILE. Nothing has connected to CGOS.
   Start:  cd $BOT && python3 $CLIENT/client-python/src/cgosclient.py dimwit.cfg
   Stop after the current game:  touch $BOT/kill.txt
   Viewer: python3 $ROOT/python/tools/watch.py --dir $BOT/analysis
