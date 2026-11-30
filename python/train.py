@@ -250,6 +250,12 @@ def reply_loss(logits, target, has_reply):
     return -((target * F.log_softmax(logits, 1)).sum(1) * has_reply).sum() / has_reply.sum().clamp_min(1)
 
 
+def eval_chunk(rows):
+    """Rows per evaluation batch: 2048 on 9x9, and fewer on larger boards for the same memory."""
+    n = rows["raw"].shape[-1]
+    return max(1, min(2048, 2048 * 81 // (n * n)))
+
+
 @torch.no_grad()
 def evaluate(model, rows, device, limit=20000):
     if len(rows) == 0:
@@ -257,8 +263,9 @@ def evaluate(model, rows, device, limit=20000):
     rows = rows[:limit]
     model.eval()
     kl = ce = sq = bias = 0.0
-    for start in range(0, len(rows), 2048):
-        part = rows[start:start + 2048]
+    chunk = eval_chunk(rows)
+    for start in range(0, len(rows), chunk):
+        part = rows[start:start + chunk]
         raw, glob, policy, own = to_batch(np.array(part["raw"]), part["visits"], part["ownership"],
                                           part["prev_pass"], device, False)
         p, o = model(raw, glob)
@@ -280,8 +287,9 @@ def policy_surprise(model, rows, device):
     """KL(search policy target || network policy) of each row, in nats."""
     model.eval()
     out = np.zeros(len(rows), np.float32)
-    for start in range(0, len(rows), 2048):
-        part = rows[start:start + 2048]
+    chunk = eval_chunk(rows)
+    for start in range(0, len(rows), chunk):
+        part = rows[start:start + chunk]
         raw, glob, policy, _ = to_batch(np.array(part["raw"]), part["visits"], part["ownership"],
                                         part["prev_pass"], device, False)
         logp = F.log_softmax(model(raw, glob)[0].float(), 1)

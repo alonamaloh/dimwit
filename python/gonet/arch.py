@@ -444,3 +444,5 @@ for _name, _cfg in list(VARIANTS.items()):
     if _cfg.block == "swiglu" and _cfg.reply_head and _cfg.score_head:
         VARIANTS[_name + "_ladder"] = replace(_cfg, ladder=True)
         VARIANTS[_name + "_ladder_soft"] = replace(_cfg, ladder=True, soft_policy=True)
+        # Margins up to 19x19, for runs on boards larger than 9x9. Only the score head differs.
+        VARIANTS[_name + "_ladder_soft_m361"] = replace(_cfg, ladder=True, soft_policy=True, max_margin=361)
