@@ -557,11 +557,15 @@ def run_logged(command, log_path):
 
 
 def search_flags(args):
-    """Prior settings for self-play and matches. The defaults leave the engine's search unchanged."""
+    """Search settings for self-play and matches. The defaults leave the engine's search unchanged."""
     temperature, uniform = getattr(args, "policy_temperature", 1.0), getattr(args, "uniform_prior", 0.0)
-    if temperature == 1.0 and uniform == 0.0:
-        return []
-    return ["--policy-temperature", temperature, "--uniform-prior", uniform]
+    exploration = getattr(args, "exploration", 2.5)
+    flags = []
+    if not (temperature == 1.0 and uniform == 0.0):
+        flags += ["--policy-temperature", temperature, "--uniform-prior", uniform]
+    if exploration != 2.5:
+        flags += ["--exploration", exploration]
+    return flags
 
 
 def play_match(run, a, b, args, seed, pairs=None, progress=0):
@@ -681,6 +685,8 @@ def main():
     parser.add_argument("--shadow-variant", default="", help="also train this network on the same batches")
     parser.add_argument("--shadow-init", type=Path, help="net.pt to start the shadow from (first run only)")
     parser.add_argument("--shadow-export-every", type=int, default=10, help="generations between shadow exports")
+    parser.add_argument("--exploration", type=float, default=2.5,
+                        help="the search's exploration constant, in self-play and matches")
     parser.add_argument("--win-komi", type=float, default=7.0,
                         help="komi for measuring the margin scale C that exports store with the final-margin "
                              "head. Self-play and gates don't use that head.")
@@ -812,6 +818,7 @@ def main():
         record = {"generation": generation, "selfplay": stats, "visits": [full, cheap],
                   "new_rows": len(train_rows), "newest": newest,
                   "priors": {"temperature": args.policy_temperature, "uniform": args.uniform_prior},
+                  "exploration": args.exploration,
                   "lr": LR, "forced_playouts": args.forced_playouts, "surprise_weight": args.surprise_weight,
                   "branch_fraction": args.branch_fraction,
                   "high_opening_fraction": args.high_opening_fraction}
