@@ -15,7 +15,7 @@ const char* const kUsage =
     "usage: match --a FILE --b FILE [--size 9] [--pairs 100] [--visits 100] [--visits-b N]\n"
     "  [--opening-moves 5] [--workers 4] [--batch 32] [--seed 1] [--json FILE]\n"
     "  [--policy-temperature 1] [--uniform-prior 0] [--policy-temperature-b T] [--uniform-prior-b U]\n"
-    "  [--fpu-reduction 0.5] [--fpu-reduction-b R]\n"
+    "  [--fpu-reduction 0.5] [--fpu-reduction-b R] [--exploration 2.5] [--exploration-b K]\n"
     "  [--win-weight 0] [--komi 0]  K and komi, as in gtp. K > 0 needs win heads; komi decides wins\n"
     "  Settings without -b apply to both networks unless the -b form overrides them for B.\n";
 
@@ -65,12 +65,14 @@ int main(int argc, char** argv) {
     take_double("policy-temperature", cfg.search.policy_temperature);
     take_double("uniform-prior", cfg.search.uniform_prior);
     take_double("fpu-reduction", cfg.search.fpu_reduction);
+    take_double("exploration", cfg.search.exploration);
     take_double("win-weight", cfg.win_weight);
     take_double("komi", cfg.komi);
     cfg.search_b = cfg.search;
     take_double("policy-temperature-b", cfg.search_b.policy_temperature);
     take_double("uniform-prior-b", cfg.search_b.uniform_prior);
     take_double("fpu-reduction-b", cfg.search_b.fpu_reduction);
+    take_double("exploration-b", cfg.search_b.exploration);
     for (const search::Params* p : {&cfg.search, &cfg.search_b}) {
       if (!(p->policy_temperature > 0 && p->policy_temperature <= 100) ||
           !(p->uniform_prior >= 0 && p->uniform_prior < 1)) {
@@ -78,6 +80,9 @@ int main(int argc, char** argv) {
       }
       if (!(p->fpu_reduction >= 0 && p->fpu_reduction <= 10)) {
         throw std::invalid_argument("FPU reductions must be in [0, 10]");
+      }
+      if (!(p->exploration > 0 && p->exploration <= 100)) {
+        throw std::invalid_argument("exploration must be in (0, 100]");
       }
     }
     if (const auto it = args.find("seed"); it != args.end()) {
