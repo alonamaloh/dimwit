@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Adds the final-margin head to an exported network, so the engine can play with K > 0.
 
-Ladder exports leave this head out. The policy, ownership and shared layers stay exactly as they
+Ladder exports made before 2026-11-30 leave this head out (later ones include it). The policy, ownership and shared layers stay exactly as they
 are in --weights. The head is the one the ladder trained, taken from --init, which must then hold
 the same network. With --epochs, the head is also fine-tuned on the given generations. The output
 stores the margin scale C, measured at --komi on held-out games from those generations.
@@ -27,38 +27,22 @@ sys.path.insert(0, str(ROOT / "python" / "tools"))
 
 import train as T  # noqa: E402
 from aux_replay import evaluate_aux  # noqa: E402
-from gonet.arch import VARIANTS, ArchNet, export_gated, load_gated  # noqa: E402
-from gonet.targets import threshold_loss, win_value  # noqa: E402
-from gonet.win import _slope  # noqa: E402
+from gonet.arch import VARIANTS, ArchNet, export_gated, load_gated, read_gated  # noqa: E402
+from gonet.targets import threshold_loss  # noqa: E402
 
 HEAD_PREFIXES = ("score_conv.", "score_hidden.", "score_out.")
 
 
 def same_as_source(model, source):
-    """True if exporting the network without the head reproduces the source file byte for byte."""
+    """True if the network has exactly the source file's weights. The final-margin head doesn't count."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "plain.bin"
         export_gated(model, path)
-        return path.read_bytes() == Path(source).read_bytes()
-
-
-@torch.no_grad()
-def margin_scale(model, rows, komi, device):
-    """C = 1 / (d win / d margin) for positions within 4 points of an even game."""
-    xs, wins = [], []
-    chunk = T.eval_chunk(rows)
-    for start in range(0, len(rows), chunk):
-        part = rows[start:start + chunk]
-        raw, glob, _, _ = T.to_batch(np.array(part["raw"]), part["visits"], part["ownership"], part["prev_pass"],
-                                     device, False)
-        _, ownership, _, logits = model.training_outputs(model.trunk(raw, glob))
-        black = torch.from_numpy(part["move_number"] % 2 == 0).to(device)
-        k = torch.where(black, torch.full_like(ownership[:, 0], komi), torch.full_like(ownership[:, 0], -komi))
-        xs.append(torch.tanh(ownership).sum(1) - k)
-        wins.append(win_value(logits, k))
-    x, win = torch.cat(xs), torch.cat(wins)
-    near = x.abs() <= 4
-    return 1 / _slope(x[near], win[near])
+        header, tensors = read_gated(path)
+    source_header, source_tensors = read_gated(source)
+    source_tensors = {k: v for k, v in source_tensors.items() if not k.startswith(("margin.", "win."))}
+    return (header == source_header and tensors.keys() == source_tensors.keys()
+            and all(torch.equal(v, source_tensors[k]) for k, v in tensors.items()))
 
 
 def main():
@@ -144,7 +128,7 @@ def main():
     if not same_as_source(model, args.weights):
         sys.exit("training changed the frozen network")
     after = evaluate_aux(model, held, no_reply, device)
-    scale = margin_scale(model, held, args.komi, device)
+    scale = T.margin_scale(model, held, args.komi, device)
     export_gated(model, args.out / "net.bin", win_scale=scale, win_size=size)
     torch.save({"variant": args.variant, "ema": model.state_dict(), "through": args.through, "scale_c": scale},
                args.out / "net.pt")

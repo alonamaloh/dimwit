@@ -278,19 +278,16 @@ class ArchNet(nn.Module):
         return self.outputs(self.trunk(raw, glob))
 
 
-@torch.no_grad()
-def load_gated(model, path):
-    """Loads the shared network, policy and ownership from a file written by export_gated."""
-    cfg = model.cfg
+def read_gated(path):
+    """(header, tensors by name) of a file written by export_gated. The header ends with the block flags."""
     data = bytearray(open(path, "rb").read())
     if data[:4] != b"GONN":
         raise ValueError(f"{path}: not a weights file")
     header = struct.unpack_from("<8I", data, 4)
-    expected = (2, cfg.channels, cfg.blocks, cfg.gpool_channels, cfg.policy_channels, cfg.ownership_channels,
-                cfg.hidden, cfg.chain_channels)
-    if header != expected:
-        raise ValueError(f"{path}: header {header} does not match the network {expected}")
-    at = 36 + 8 * cfg.blocks
+    if header[0] != 2:
+        raise ValueError(f"{path}: version {header[0]}, not 2")
+    at = 36 + 8 * header[2]
+    header += struct.unpack_from(f"<{2 * header[2]}I", data, 36)
     count = struct.unpack_from("<I", data, at)[0]
     at += 4
     tensors = {}
@@ -306,6 +303,18 @@ def load_gated(model, path):
             size *= dim
         tensors[name] = torch.frombuffer(data, dtype=torch.float32, count=size, offset=at).clone().reshape(shape)
         at += 4 * size
+    return header, tensors
+
+
+@torch.no_grad()
+def load_gated(model, path):
+    """Loads the shared network, policy and ownership from a file written by export_gated."""
+    cfg = model.cfg
+    header, tensors = read_gated(path)
+    expected = (2, cfg.channels, cfg.blocks, cfg.gpool_channels, cfg.policy_channels, cfg.ownership_channels,
+                cfg.hidden, cfg.chain_channels)
+    if header[:8] != expected:
+        raise ValueError(f"{path}: header {header[:8]} does not match the network {expected}")
 
     def assign(param, value):
         param.copy_(value.to(param.device).reshape(param.shape))

@@ -35,7 +35,8 @@ sys.path.insert(0, str(ROOT / "python"))
 from gonet.arch import VARIANTS, ArchNet, RMSNorm, export_gated  # noqa: E402
 from gonet.data import read_file  # noqa: E402
 from gonet.model import Config, Net, expected_score, export_weights  # noqa: E402
-from gonet.targets import threshold_loss  # noqa: E402
+from gonet.targets import threshold_loss, win_value  # noqa: E402
+from gonet.win import _slope  # noqa: E402
 
 BATCH = 512
 LR = 0.05
@@ -56,6 +57,7 @@ WINDOW_ALPHA = 0.65
 WINDOW_BETA = 0.4
 WINDOW_MAX = 4_000_000
 HOLDOUT_CAPACITY = 200_000
+SCALE_GENERATIONS = 10  # Generations of held-out rows for measuring an export's margin scale.
 LADDER_CHECK_EVERY = 5
 AMP_DTYPE = None  # e.g. torch.bfloat16: train_steps runs the forward pass and losses under autocast.
 _SCALER = None  # The gradient scaler for float16 autocast, created on first use.
@@ -370,8 +372,48 @@ def build_model(variant):
     return ArchNet(VARIANTS[variant]) if variant else Net(Config())
 
 
-def export_net(model, path):
-    (export_gated if isinstance(model, ArchNet) else export_weights)(model, path)
+def export_net(model, path, win_scale=None, win_size=9):
+    """With win_scale C (see margin_scale), the file also gets the final-margin head."""
+    if win_scale is None:
+        (export_gated if isinstance(model, ArchNet) else export_weights)(model, path)
+    else:
+        export_gated(model, path, win_scale=win_scale, win_size=win_size)
+
+
+@torch.no_grad()
+def margin_scale(model, rows, komi, device):
+    """C = 1 / (d win / d margin) for positions within 4 points of an even game.
+
+    The rows need move_number, which tells whose turn it is."""
+    model.eval()
+    xs, wins = [], []
+    chunk = eval_chunk(rows)
+    for start in range(0, len(rows), chunk):
+        part = rows[start:start + chunk]
+        raw, glob, _, _ = to_batch(np.array(part["raw"]), part["visits"], part["ownership"], part["prev_pass"],
+                                   device, False)
+        _, ownership, _, logits = model.training_outputs(model.trunk(raw, glob))[:4]
+        black = torch.from_numpy(part["move_number"] % 2 == 0).to(device)
+        k = torch.where(black, torch.full_like(ownership[:, 0], komi), torch.full_like(ownership[:, 0], -komi))
+        xs.append(torch.tanh(ownership).sum(1) - k)
+        wins.append(win_value(logits, k))
+    x, win = torch.cat(xs), torch.cat(wins)
+    near = x.abs() <= 4
+    return 1 / _slope(x[near], win[near])
+
+
+def export_scale(model, held_parts, komi, device):
+    """C for an export with the final-margin head, or None to leave the head out."""
+    if not (isinstance(model, ArchNet) and model.cfg.score_head) or not sum(map(len, held_parts)):
+        return None
+    try:
+        scale = margin_scale(model, np.concatenate(held_parts), komi, device)
+    except ZeroDivisionError:
+        scale = math.nan
+    if not (math.isfinite(scale) and scale > 0):
+        print(f"no usable margin scale ({scale}): exporting without the final-margin head", flush=True)
+        return None
+    return scale
 
 
 def has_aux_heads(model):
@@ -601,6 +643,9 @@ def main():
     parser.add_argument("--shadow-variant", default="", help="also train this network on the same batches")
     parser.add_argument("--shadow-init", type=Path, help="net.pt to start the shadow from (first run only)")
     parser.add_argument("--shadow-export-every", type=int, default=10, help="generations between shadow exports")
+    parser.add_argument("--win-komi", type=float, default=7.0,
+                        help="komi for measuring the margin scale C that exports store with the final-margin "
+                             "head. Self-play and gates don't use that head.")
     parser.add_argument("--high-opening-fraction", type=float, default=0.0,
                         help="this fraction of the self-play games with a random opening play all of it "
                              "on the third line or higher (gates and checks are unchanged)")
@@ -667,6 +712,14 @@ def main():
         print(f"reloaded {reload_replay(run, replay, holdout, state, args.min_rows, rng, weigh)} rows",
               flush=True)
 
+    # Whole held-out rows of the newest generations, to measure each export's margin scale. They
+    # come from their own random stream, so this doesn't change the training batches.
+    recent_held = deque(maxlen=SCALE_GENERATIONS)
+    for generation in range(max(0, state["generation"] - SCALE_GENERATIONS), state["generation"]):
+        path = run / "data" / f"gen_{generation:05d}"
+        if path.exists():
+            recent_held.append(load_generation(path, generation, np.random.default_rng(generation))[1])
+
     stop = {"flag": False}
     def request_stop(*_):
         stop["flag"] = True
@@ -713,6 +766,7 @@ def main():
             write_start_positions(starts, train_rows, kl, args.branch_share)
         replay.add(train_rows, next_visits(final, train_rows), weights)
         holdout.add(held_rows)
+        recent_held.append(held_rows)
         state["rows_total"] += len(train_rows)
         state["bucket"] += TRAIN_SAMPLES_PER_ROW * len(train_rows)
 
@@ -745,11 +799,13 @@ def main():
                 shadow.save(generation)
                 if generation % args.shadow_export_every == 0:
                     (run / "shadow_nets").mkdir(exist_ok=True)
-                    export_net(shadow.ema, run / "shadow_nets" / f"shadow_{generation:05d}.bin")
+                    export_net(shadow.ema, run / "shadow_nets" / f"shadow_{generation:05d}.bin",
+                               export_scale(shadow.ema, recent_held, args.win_komi, device), args.size)
 
             state["candidate"] += 1
             candidate = run / "nets" / f"net_{state['candidate']:05d}.bin"
-            export_net(ema, candidate)
+            record["win_scale"] = export_scale(ema, recent_held, args.win_komi, device)
+            export_net(ema, candidate, record["win_scale"], args.size)
             gate = play_match(run, candidate, state["best"], args, args.seed * 7 + generation)
             # Fail-safe gate: keep the candidate unless it is measurably worse.
             accepted = gate["mean_margin_a"] >= -2 * gate["standard_error"]
