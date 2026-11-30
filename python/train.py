@@ -9,6 +9,7 @@ Run directory:
   latest.pt         full training state, replaced atomically after each generation
   ladder.csv        one row per generation: endgame metrics and match results
   metrics.jsonl     everything measured
+  checks.jsonl      progress checks: a large match every --check-every generations
 """
 import argparse
 import copy
@@ -58,7 +59,6 @@ WINDOW_BETA = 0.4
 WINDOW_MAX = 4_000_000
 HOLDOUT_CAPACITY = 200_000
 SCALE_GENERATIONS = 10  # Generations of held-out rows for measuring an export's margin scale.
-LADDER_CHECK_EVERY = 5
 AMP_DTYPE = None  # e.g. torch.bfloat16: train_steps runs the forward pass and losses under autocast.
 _SCALER = None  # The gradient scaler for float16 autocast, created on first use.
 
@@ -66,7 +66,7 @@ LADDER_FIELDS = [
     "generation", "net", "games", "mean_moves", "capped_pct", "eye_fills_per_game",
     "atari_eye_fills_per_game", "final_atari_stones", "final_boards_with_atari_pct",
     "final_neutral_points", "policy_kl", "ownership_ce", "score_rmse", "gate_margin", "gate_se",
-    "promoted", "rating_points", "vs_5_back", "vs_5_back_se", "minutes",
+    "promoted", "rating_points", "vs_5_back", "vs_5_back_se", "minutes",  # vs_5_back*: no longer measured.
 ]
 
 
@@ -564,12 +564,43 @@ def search_flags(args):
     return ["--policy-temperature", temperature, "--uniform-prior", uniform]
 
 
-def play_match(run, a, b, args, seed):
+def play_match(run, a, b, args, seed, pairs=None):
     out = run / "match.json"
     run_logged([Path(getattr(args, "engine_dir", ROOT / "build")) / "match", "--a", a, "--b", b, "--size", args.size,
-                "--pairs", args.match_pairs, "--visits", args.match_visits, "--seed", seed,
+                "--pairs", pairs or args.match_pairs, "--visits", args.match_visits, "--seed", seed,
                 *search_flags(args), "--json", out], run / "match.log")
     return json.loads(out.read_text())
+
+
+def progress_check(run, state, args):
+    """Every check_every generations, plays the best network against the best network at the previous
+    check, in one large match. checks.jsonl holds the results, one per line, as a chain: each check
+    starts from the network where the last one ended, also if check_every changes. A new file starts
+    with the current network and no match. Run between generations, so an interrupted match is
+    played again after a restart."""
+    if args.check_every <= 0:
+        return
+    path = run / "checks.jsonl"
+    generation, net = max(0, state["generation"] - 1), Path(state["best"]).name
+    lines = path.read_text().splitlines() if path.exists() else []
+    if not lines:
+        record = {"generation": generation, "net": net, "match": None}
+    else:
+        last = json.loads(lines[-1])
+        if generation - last["generation"] < args.check_every:
+            return
+        print(f"check: generation {generation} ({net}) vs generation {last['generation']} ({last['net']}), "
+              f"{2 * args.check_pairs} games", flush=True)
+        # Far from the gates' seeds, which are small.
+        match = play_match(run, run / "nets" / net, run / "nets" / last["net"], args,
+                           args.seed * 100_000_000 + generation, args.check_pairs)
+        record = {"generation": generation, "net": net, "from_generation": last["generation"],
+                  "from_net": last["net"], "visits": args.match_visits, "match": match}
+        print(f"check done: generation {generation} vs {last['generation']}: {match['mean_margin_a']:+.2f} +/- "
+              f"{match['standard_error']:.2f} points, {match['wins_a']}-{match['wins_b']}-{match['draws']}, "
+              f"{match['seconds'] / 60:.1f} min", flush=True)
+    with open(path, "a") as f:
+        f.write(json.dumps(record) + "\n")
 
 
 def save_state(run, model, ema, optimizer, state, grad_norms=()):
@@ -630,6 +661,11 @@ def main():
     parser.add_argument("--full-visits", type=int, default=400)
     parser.add_argument("--cheap-visits", type=int, default=80)
     parser.add_argument("--match-pairs", type=int, default=100)
+    parser.add_argument("--check-every", type=int, default=10,
+                        help="generations between progress checks, each a match against the network at the "
+                             "previous check (0: none)")
+    parser.add_argument("--check-pairs", type=int, default=800,
+                        help="color-swapped pairs in a progress check, at --match-visits")
     parser.add_argument("--match-visits", type=int, default=100)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--policy-temperature", type=float, default=1.0,
@@ -735,6 +771,7 @@ def main():
     while not stop["flag"] and not (run / "STOP").exists():
         if args.max_gens and done >= args.max_gens:
             break
+        progress_check(run, state, args)
         started = time.time()
         generation = state["generation"]
         full, cheap = visits_for(state["net_version"], args.full_visits, args.cheap_visits)
@@ -779,7 +816,7 @@ def main():
         if weights is not None:
             record["weights"] = {"max": float(weights.max()), "top_decile_share":
                                  float(np.sort(weights)[-max(1, len(weights) // 10):].sum() / weights.sum())}
-        gate, check = None, None
+        gate = None
         promoted = ""
         if state["rows_total"] >= args.min_rows and state["bucket"] >= BATCH:
             window = window_size(state["rows_total"], args.min_rows)
@@ -815,12 +852,7 @@ def main():
                 state["best"] = str(candidate)
                 state["best_history"].append(str(candidate))
                 state["rating_points"] += gate["mean_margin_a"]
-                history = state["best_history"]
-                if state["net_version"] % LADDER_CHECK_EVERY == 0 and \
-                        len(history) > LADDER_CHECK_EVERY:
-                    check = play_match(run, candidate, history[-1 - LADDER_CHECK_EVERY], args,
-                                       args.seed * 11 + generation)
-        record["gate"], record["vs_5_back"] = gate, check
+        record["gate"] = gate
         state["generation"] += 1
         done += 1
         save_state(run, model, ema, optimizer, state, grad_norms)
@@ -841,7 +873,7 @@ def main():
                fmt(newest and newest["score_rmse"], 2),
                fmt(gate and gate["mean_margin_a"], 2), fmt(gate and gate["standard_error"], 2),
                promoted, fmt(state["rating_points"], 1),
-               fmt(check and check["mean_margin_a"], 2), fmt(check and check["standard_error"], 2),
+               "", "",
                fmt(minutes, 2)]
         with open(ladder, "a", newline="") as f:
             csv.writer(f).writerow(row)
