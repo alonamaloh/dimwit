@@ -114,6 +114,7 @@ def main():
     rng = random.Random(args.seed)
     a, b = Engine(args.a), Engine(args.b)
     started = time.time()
+    pair_rates = []  # A's win rate in each pair, with draws as half a win.
     pair_means, wins, losses, draws, plies, capped, resigned = [], 0, 0, 0, 0, 0, 0
     black_wins_a = white_wins_a = 0
     try:
@@ -138,6 +139,7 @@ def main():
                 plies += ply
                 capped += not finished
             pair_means.append(sum(margins) / 2)
+            pair_rates.append(sum((m > 0) + 0.5 * (m == 0) for m in margins) / 2)
             if (pair + 1) % 10 == 0 or pair + 1 == args.pairs:
                 count = len(pair_means)
                 mean = sum(pair_means) / count
@@ -155,7 +157,8 @@ def main():
     result = {"label": args.label, "pairs": count, "mean_margin_a": mean, "standard_error": se,
               "wins_a": wins, "wins_b": losses, "draws": draws, "mean_plies": plies / (2 * count),
               "capped": capped, "resigned": resigned, "wins_a_as_black": black_wins_a,
-              "wins_a_as_white": white_wins_a, "minutes": (time.time() - started) / 60}
+              "wins_a_as_white": white_wins_a, "pair_margins": pair_means, "pair_win_rates": pair_rates,
+              "minutes": (time.time() - started) / 60}
     if args.json:
         with open(args.json, "a") as f:
             f.write(json.dumps(result) + "\n")
