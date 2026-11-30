@@ -311,9 +311,16 @@ class Runner {
     if (branched) {
       ++branched_;
     } else {
+      const bool high = cfg_.high_opening_fraction > 0 &&
+                        std::uniform_real_distribution<double>(0, 1)(s.rng) < cfg_.high_opening_fraction;
+      const auto is_low = [this](go::Point p) {
+        const int x = p % go::kStride - 1, y = p / go::kStride - 1;
+        return std::min({x, y, n_ - 1 - x, n_ - 1 - y}) < 2;  // First or second line.
+      };
       go::PointMask superko;
       for (int i = 0; i < cfg_.opening_moves; ++i) {
         game.classify_moves(s.legal, superko);
+        if (high) s.legal.erase(std::remove_if(s.legal.begin(), s.legal.end(), is_low), s.legal.end());
         if (s.legal.empty()) break;
         game.play(s.legal[s.rng() % s.legal.size()]);
       }

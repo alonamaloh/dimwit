@@ -601,6 +601,9 @@ def main():
     parser.add_argument("--shadow-variant", default="", help="also train this network on the same batches")
     parser.add_argument("--shadow-init", type=Path, help="net.pt to start the shadow from (first run only)")
     parser.add_argument("--shadow-export-every", type=int, default=10, help="generations between shadow exports")
+    parser.add_argument("--high-opening-fraction", type=float, default=0.0,
+                        help="this fraction of the self-play games with a random opening play all of it "
+                             "on the third line or higher (gates and checks are unchanged)")
     parser.add_argument("--branch-fraction", type=float, default=0.0,
                         help="share of self-play games started from the last generation's most surprising positions")
     parser.add_argument("--branch-share", type=float, default=0.02,
@@ -695,6 +698,8 @@ def main():
                     *(["--forced-playouts", args.forced_playouts] if args.forced_playouts > 0 else []),
                     *(["--start-positions", starts, "--start-fraction", args.branch_fraction]
                       if args.branch_fraction > 0 and starts.exists() else []),
+                    *(["--high-opening-fraction", args.high_opening_fraction]
+                      if args.high_opening_fraction > 0 else []),
                     "--stats", stats_path],
                    run / "selfplay.log")
         os.replace(tmp, final)
@@ -715,7 +720,8 @@ def main():
                   "new_rows": len(train_rows), "newest": newest,
                   "priors": {"temperature": args.policy_temperature, "uniform": args.uniform_prior},
                   "lr": LR, "forced_playouts": args.forced_playouts, "surprise_weight": args.surprise_weight,
-                  "branch_fraction": args.branch_fraction}
+                  "branch_fraction": args.branch_fraction,
+                  "high_opening_fraction": args.high_opening_fraction}
         if weights is not None:
             record["weights"] = {"max": float(weights.max()), "top_decile_share":
                                  float(np.sort(weights)[-max(1, len(weights) // 10):].sum() / weights.sum())}

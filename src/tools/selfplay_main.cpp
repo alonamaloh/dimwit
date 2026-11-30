@@ -19,11 +19,13 @@ const char* const kUsage =
     "  [--fpu-reduction 0.5] [--root-fpu-net 0] [--variance-prior-weight 2]\n"
     "  [--dirichlet-total-alpha 10.83] [--dirichlet-weight 0.25] [--policy-temperature 1]\n"
     "  [--uniform-prior 0] [--forced-playouts 0] [--start-positions FILE] [--start-fraction 0]\n"
-    "  [--stats FILE]\n"
+    "  [--high-opening-fraction 0] [--stats FILE]\n"
     "  --forced-playouts K: full searches give each visited root move sqrt(K * prior * visits)\n"
     "  visits, and their policy targets drop those visits again (KataGo uses 2).\n"
     "  --start-positions: one position per line, n*n characters (X to move, O opponent, . empty)\n"
-    "  and 1 if the opponent just passed; --start-fraction of the games start from one of them.\n";
+    "  and 1 if the opponent just passed; --start-fraction of the games start from one of them.\n"
+    "  --high-opening-fraction: this fraction of the games with a random opening play all of it\n"
+    "  on the third line or higher.\n";
 
 }  // namespace
 
@@ -91,6 +93,12 @@ int main(int argc, char** argv) {
     take("uniform-prior", cfg.search.uniform_prior);
     take("forced-playouts", cfg.search.forced_playouts);
     take("start-fraction", cfg.start_fraction);
+    take("high-opening-fraction", cfg.high_opening_fraction);
+    if (!(cfg.high_opening_fraction >= 0 && cfg.high_opening_fraction <= 1) ||
+        (cfg.high_opening_fraction > 0 && cfg.board_size < 5)) {
+      std::fputs("--high-opening-fraction must be in [0, 1], and 0 below 5x5\n", stderr);
+      return 2;
+    }
     if (!(cfg.search.forced_playouts >= 0 && cfg.search.forced_playouts <= 100)) {
       std::fputs("--forced-playouts must be in [0, 100]\n", stderr);
       return 2;

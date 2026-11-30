@@ -20,6 +20,8 @@ struct Config {
   double full_prob = 0.25;
   double temperature = 0.0;  // 0 plays the most visited move; the opening supplies variety.
   int opening_moves = 5;  // Uniformly random legal moves: 3 Black, 2 White.
+  // This fraction of the games with a random opening play all of it on the third line or higher.
+  double high_opening_fraction = 0;
   int max_moves_per_point = 3;  // Games stop at this many moves per board point.
   uint64_t seed = 1;
   int positions_per_file = 50000;
