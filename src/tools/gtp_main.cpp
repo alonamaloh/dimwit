@@ -27,6 +27,7 @@ const char* const kUsage =
     "  [--win-weight 0]  K: maximize (margin + K * win) * C / (K + C). K > 0 needs a win head\n"
     "  [--policy-temperature 1] [--uniform-prior 0]  priors are (1 - U) * softmax(logits / T)\n"
     "  + U / legal moves\n"
+    "  [--exploration 2.5]  how much the search explores, per standard deviation of value\n"
     "  [--fpu-reduction 0.5]  first-play value of an unvisited move: the node's value minus R value\n"
     "  standard deviations, scaled by the square root of the visited prior\n"
     "  [--ponder 0]  keep searching while the opponent thinks. Needs a clock and no --visits\n"
@@ -110,6 +111,12 @@ int main(int argc, char** argv) {
       options.search.uniform_prior = std::stod(v);
       if (!(options.search.uniform_prior >= 0 && options.search.uniform_prior < 1)) {
         throw std::invalid_argument("--uniform-prior must be in [0, 1)");
+      }
+    });
+    take("exploration", [&](const std::string& v) {
+      options.search.exploration = std::stod(v);
+      if (!(options.search.exploration > 0 && options.search.exploration <= 100)) {
+        throw std::invalid_argument("--exploration must be in (0, 100]");
       }
     });
     take("fpu-reduction", [&](const std::string& v) {
