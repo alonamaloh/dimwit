@@ -15,12 +15,14 @@ import json
 import re
 import subprocess
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WEB = ROOT / "web" / "play"
+GAMES = ROOT / "runs" / "play" / "games"  # Every game, as SGF, rewritten after each change.
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/play.js": ("play.js", "text/javascript; charset=utf-8"),
@@ -41,6 +43,10 @@ OWNERSHIP_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345678
 ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in
                     ("127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
                      "fd00::/8", "fe80::/10")]
+
+
+def sgf_text(text):
+    return text.replace("\\", "\\\\").replace("]", "\\]")
 
 
 def is_vertex(text):
@@ -169,7 +175,32 @@ class Game:
     def to_move(self):
         return "B" if len(self.moves) % 2 == 0 else "W"
 
+    def save(self):
+        """Writes the game so far as SGF; each game has one file, rewritten as it goes."""
+        if not self.moves:
+            return
+        engine = "dimwit (" + self.args.weights.name + ")"
+        props = [f"GM[1]FF[4]CA[UTF-8]AP[dimwit play_server]SZ[{N}]KM[{self.args.komi:g}]RU[Tromp-Taylor]",
+                 f"DT[{time.strftime('%Y-%m-%d', time.localtime(self.started))}]",
+                 f"PB[{'Human' if self.human == 'B' else sgf_text(engine)}]",
+                 f"PW[{'Human' if self.human == 'W' else sgf_text(engine)}]",
+                 f"C[{sgf_text(f'{self.args.seconds:g} s per move, win weight {self.args.win_weight:g}')}]"]
+        if self.over and self.result:
+            props.append(f"RE[{'0' if self.result == 'Draw' else self.result}]")
+        nodes = []
+        for i, (color, move) in enumerate(self.moves):
+            point = "" if move == "pass" else "abcdefghijklmnopqrs"[to_index(move) % N] + \
+                "abcdefghijklmnopqrs"[to_index(move) // N]
+            note = self.notes.get(i)
+            nodes.append(f";{color}[{point}]" + (f"C[{sgf_text(note)}]" if note else ""))
+        if self.dead:
+            nodes.append(f";C[{sgf_text('Counted as dead: ' + ' '.join(self.dead))}]")
+        GAMES.mkdir(parents=True, exist_ok=True)
+        path = GAMES / f"{time.strftime('%Y%m%d_%H%M%S', time.localtime(self.started))}_{N}x{N}.sgf"
+        path.write_text("(;" + "".join(props) + "\n" + "\n".join(nodes) + ")\n")
+
     def publish(self, busy=False, error=None):
+        self.save()
         board, captures = replay(self.moves)
         moves = [m for _, m in self.moves]
         self.snapshot = {
@@ -182,6 +213,7 @@ class Game:
 
     def start(self, human):
         self.human, self.moves, self.over, self.result, self.dead = human, [], False, None, []
+        self.notes, self.started = {}, time.time()  # notes: the engine's estimate, by move number.
         self.estimate = self.ownership = None
         self.check(self.engine.ask("clear_board"))
         self.check(self.engine.ask(f"komi {self.args.komi:g}"))
@@ -208,6 +240,12 @@ class Game:
         self.moves.append((color, move))
         if "winrate" in analysis or "score" in analysis:  # With --win-weight 0 there is only a score.
             self.estimate = {"engine_win": analysis.get("winrate"), "engine_score": analysis.get("score")}
+            parts = [f"score {analysis['score']:+.1f}"] if analysis.get("score") is not None else []
+            if analysis.get("winrate") is not None:
+                parts.append(f"win {100 * analysis['winrate']:.0f}%")
+            if analysis.get("visits"):
+                parts.append(f"{analysis['visits']} visits")
+            self.notes[len(self.moves) - 1] = "dimwit: " + ", ".join(parts)
         owner = analysis.get("ownership")
         if isinstance(owner, str) and len(owner) == N * N:
             sign = 1 if color == "B" else -1  # The string is from the engine's point of view.
@@ -243,6 +281,7 @@ class Game:
             color, _ = self.moves.pop()
             if color == self.human:
                 break
+        self.notes = {i: n for i, n in self.notes.items() if i < len(self.moves)}
         self.over, self.result, self.dead = False, None, []
         self.estimate = self.ownership = None
         self.check(self.engine.ask("clear_board"))
