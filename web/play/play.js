@@ -15,6 +15,11 @@ let STEP = (100 - 2 * MARGIN) / (N - 1);
 let state = null;
 let waiting = false;      // A request from this page is in flight.
 let pendingMove = null;   // The stone shown while dimwit answers.
+let pendingBoard = null;  // The board after that move, with its captures.
+let pendingCaptures = 0;
+let hoverIndex = null;    // The point under the mouse, when it is a legal move.
+let history = new Set();  // Every position so far (positional superko).
+let historyKey = "";
 let showTerritory = false;
 let message = null;
 
@@ -24,6 +29,69 @@ function setState(data) {
   state = data;
   N = data.size;
   STEP = (100 - 2 * MARGIN) / (N - 1);
+  const key = JSON.stringify(data.moves);
+  if (key !== historyKey) {
+    historyKey = key;
+    history = new Set();
+    let board = Array(N * N).fill(".");
+    history.add(board.join(""));
+    for (const [color, move] of data.moves) {
+      if (move === "pass") continue;
+      board = place(board, toIndex(move), color).board || board;
+      history.add(board.join(""));
+    }
+  }
+}
+
+function neighbors(index) {
+  const x = index % N, y = Math.floor(index / N), result = [];
+  if (x > 0) result.push(index - 1);
+  if (x < N - 1) result.push(index + 1);
+  if (y > 0) result.push(index - N);
+  if (y < N - 1) result.push(index + N);
+  return result;
+}
+
+// The chain through a stone, and whether it has a liberty.
+function chainAt(board, index) {
+  const color = board[index], stones = new Set([index]), todo = [index];
+  let free = false;
+  while (todo.length) {
+    for (const q of neighbors(todo.pop())) {
+      if (board[q] === ".") free = true;
+      else if (board[q] === color && !stones.has(q)) { stones.add(q); todo.push(q); }
+    }
+  }
+  return { stones, free };
+}
+
+// Plays a stone: the new board and how many stones it captured. The board is null when the point
+// is taken or the move is suicide (repeated positions are checked separately).
+function place(board, index, color) {
+  if (board[index] !== ".") return { board: null, captured: 0 };
+  const next = board.slice();
+  next[index] = color;
+  let captured = 0;
+  for (const q of neighbors(index)) {
+    if (next[q] === "." || next[q] === color) continue;
+    const { stones, free } = chainAt(next, q);
+    if (free) continue;
+    for (const s of stones) next[s] = ".";
+    captured += stones.size;
+  }
+  if (!chainAt(next, index).free) return { board: null, captured: 0 };
+  return { board: next, captured };
+}
+
+// The board after the human plays there, or null if the move is illegal.
+function tryMove(index) {
+  const played = place(state.board.split(""), index, state.human);
+  if (played.board === null || history.has(played.board.join(""))) return null;
+  return played;
+}
+
+function myTurn() {
+  return Boolean(state) && !state.over && !state.busy && !waiting && state.to_move === state.human;
 }
 
 function point(index) {
@@ -56,8 +124,8 @@ function drawBoard() {
   }
   if (!state) return svg;
 
-  const board = state.board.split("");
-  if (pendingMove && pendingMove !== "pass") board[toIndex(pendingMove)] = state.human;
+  const pendingStone = Boolean(pendingMove && pendingMove !== "pass" && pendingBoard);
+  const board = pendingStone ? pendingBoard.slice() : state.board.split("");
   const dead = new Set((state.dead || []).map(toIndex));
 
   if (showTerritory && state.ownership) {
@@ -76,7 +144,6 @@ function drawBoard() {
     if (color === ".") return;
     const [x, y] = point(index);
     const classes = ["stone", `stone-${color}`];
-    if (pendingMove && pendingMove !== "pass" && index === toIndex(pendingMove)) classes.push("pending");
     if (dead.has(index)) classes.push("dead");
     element("circle", { class: classes.join(" "), cx: x, cy: y, r: STEP * 0.47 }, svg);
     if (dead.has(index)) {
@@ -86,14 +153,50 @@ function drawBoard() {
     }
   });
 
-  if (state.last && state.last !== "pass" && !pendingMove) {
-    const index = toIndex(state.last);
+  // The newest stone gets a circle: the human's while dimwit answers, otherwise the last move.
+  const last = pendingStone ? pendingMove : pendingMove ? null : state.last;
+  if (last && last !== "pass") {
+    const index = toIndex(last);
     const [x, y] = point(index);
     element("circle", { class: `last-${board[index]}`, cx: x, cy: y, r: STEP * 0.22 }, svg);
   }
 
+  const ghost = element("g", { class: "ghost-layer" }, svg);
+  drawGhost(ghost);
   svg.addEventListener("click", (event) => onBoardClick(event, svg));
+  svg.addEventListener("pointermove", (event) => onPointerMove(event, svg, ghost));
+  svg.addEventListener("pointerleave", () => setHover(null, ghost));
   return svg;
+}
+
+// The see-through stone under the mouse, on a legal point when it's the human's turn.
+function drawGhost(ghost) {
+  ghost.replaceChildren();
+  if (hoverIndex === null || !myTurn() || !tryMove(hoverIndex)) return;  // The position may have changed.
+  const [x, y] = point(hoverIndex);
+  element("circle", { class: `stone stone-${state.human} ghost`, cx: x, cy: y, r: STEP * 0.47 }, ghost);
+}
+
+function setHover(index, ghost) {
+  if (index === hoverIndex) return;
+  hoverIndex = index;
+  drawGhost(ghost);
+}
+
+function boardIndex(event, svg) {
+  const matrix = svg.getScreenCTM();
+  if (!matrix) return null;
+  const p = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+  const x = Math.round((p.x - MARGIN) / STEP), y = Math.round((p.y - MARGIN) / STEP);
+  if (x < 0 || x >= N || y < 0 || y >= N) return null;
+  return y * N + x;
+}
+
+// Only mice and pens hover; a touch would leave a stray ghost behind.
+function onPointerMove(event, svg, ghost) {
+  if (event.pointerType !== "mouse" && event.pointerType !== "pen") return;
+  const index = myTurn() ? boardIndex(event, svg) : null;
+  setHover(index !== null && tryMove(index) ? index : null, ghost);
 }
 
 function colorName(color) {
@@ -143,17 +246,18 @@ function render() {
   } else {
     estimate.textContent = "";
   }
+  const captures = { ...state.captures };
+  if (pendingBoard) captures[state.human] += pendingCaptures;
   $("captures").textContent =
-    `Captures: Black ${state.captures.B}, White ${state.captures.W}. You are ${colorName(state.human)}; ` +
+    `Captures: Black ${captures.B}, White ${captures.W}. You are ${colorName(state.human)}; ` +
     `dimwit is ${colorName(engine)}.`;
   if (state.over && state.result && !state.result.endsWith("R")) {
     $("captures").textContent += " Stones marked × were counted as dead.";
   }
 
-  const myTurn = !state.over && !state.busy && !waiting && state.to_move === state.human;
-  $("pass").disabled = !myTurn;
+  $("pass").disabled = !myTurn();
   $("undo").disabled = state.busy || waiting || !state.moves.some(([color]) => color === state.human);
-  $("resign").disabled = !myTurn;
+  $("resign").disabled = !myTurn();
   $("territory").disabled = !state.ownership;
   $("new-black").disabled = $("new-white").disabled = state.busy || waiting;
   $("note").textContent =
@@ -176,20 +280,26 @@ async function request(path, body) {
   } finally {
     waiting = false;
     pendingMove = null;
+    pendingBoard = null;
+    pendingCaptures = 0;
     render();
   }
 }
 
 function onBoardClick(event, svg) {
-  if (!state || state.over || state.busy || waiting || state.to_move !== state.human) return;
-  const matrix = svg.getScreenCTM();
-  if (!matrix) return;
-  const p = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
-  const x = Math.round((p.x - MARGIN) / STEP), y = Math.round((p.y - MARGIN) / STEP);
-  if (x < 0 || x >= N || y < 0 || y >= N) return;
-  const index = y * N + x;
-  if (state.board[index] !== ".") return;
-  pendingMove = COLUMNS[x] + String(N - y);
+  if (!myTurn()) return;
+  const index = boardIndex(event, svg);
+  if (index === null || state.board[index] !== ".") return;
+  const played = tryMove(index);
+  if (!played) {
+    message = "That move is not allowed.";
+    render();
+    return;
+  }
+  hoverIndex = null;
+  pendingMove = COLUMNS[index % N] + String(N - Math.floor(index / N));
+  pendingBoard = played.board;
+  pendingCaptures = played.captured;
   request("/api/move", { move: pendingMove });
 }
 

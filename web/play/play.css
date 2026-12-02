@@ -58,7 +58,7 @@ h1 { font-size: 1.4rem; margin: 4px 0 8px; letter-spacing: 0.02em; }
 .coord { fill: var(--line); font-size: 2.6px; text-anchor: middle; dominant-baseline: central; opacity: 0.75; }
 .stone-B { fill: #111; stroke: #000; stroke-width: 0.3; }
 .stone-W { fill: #fafafa; stroke: #555; stroke-width: 0.3; }
-.stone.pending { opacity: 0.55; }
+.stone.ghost { opacity: 0.45; pointer-events: none; }
 .stone.dead { opacity: 0.45; }
 .last-B { fill: none; stroke: #fff; stroke-width: 0.6; }
 .last-W { fill: none; stroke: #111; stroke-width: 0.6; }
