@@ -236,13 +236,16 @@ function render() {
   }
 
   const estimate = $("estimate");
-  if (state.estimate && state.estimate.engine_win !== undefined) {
-    const win = Math.round(100 * state.estimate.engine_win);
-    const score = state.estimate.engine_score;
+  const win = state.estimate ? state.estimate.engine_win : null;
+  const score = state.estimate ? state.estimate.engine_score : null;
+  const strong = (text) => Object.assign(document.createElement("strong"), { textContent: text });
+  if (win !== null && win !== undefined) {
     const lead = score === null || score === undefined ? "" :
       score >= 0 ? `, ahead by about ${score.toFixed(1)}` : `, behind by about ${(-score).toFixed(1)}`;
-    estimate.replaceChildren("dimwit gives itself ", Object.assign(document.createElement("strong"),
-      { textContent: `${win}%` }), ` to win${lead}.`);
+    estimate.replaceChildren("dimwit gives itself ", strong(`${Math.round(100 * win)}%`), ` to win${lead}.`);
+  } else if (score !== null && score !== undefined) {  // A score-only engine (no win-rate head in use).
+    estimate.replaceChildren("dimwit thinks it is ", strong(score >= 0 ? `ahead by about ${score.toFixed(1)}` :
+      `behind by about ${(-score).toFixed(1)}`), " points.");
   } else {
     estimate.textContent = "";
   }

@@ -206,8 +206,8 @@ class Game:
             self.over, self.result = True, f"{self.human}+R"
             return
         self.moves.append((color, move))
-        if "winrate" in analysis:
-            self.estimate = {"engine_win": analysis["winrate"], "engine_score": analysis.get("score")}
+        if "winrate" in analysis or "score" in analysis:  # With --win-weight 0 there is only a score.
+            self.estimate = {"engine_win": analysis.get("winrate"), "engine_score": analysis.get("score")}
         owner = analysis.get("ownership")
         if isinstance(owner, str) and len(owner) == N * N:
             sign = 1 if color == "B" else -1  # The string is from the engine's point of view.
