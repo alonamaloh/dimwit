@@ -33,9 +33,22 @@ SIZE=13 NET=net13_00056_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform
     deploy/cgos/setup.sh dimwit-57
 ```
 
-Network for 13x13, with the final-margin head for `--win-weight 20`:
+Networks for 13x13, with the final-margin head for `--win-weight 20`:
 
-- `net13_00056_k20.bin` (suggested bot dimwit-57): 14 blocks, 128 channels. The 13x13 ladder's
+- `net13_00149_k20.bin` (suggested bot dimwit-150): the same size. The 13x13 ladder's network after its
+  generation 150, trained with exploration 3.5 since generation 55 and, from generation 138, with deep
+  searches from start positions where big groups were misjudged. C = 4.235 at komi 7.5 (win log loss
+  0.244 on 25,786 held-out positions of generations 141-150, against 0.356 from the expected margin
+  alone). In the ladder's progress matches, the networks from generation 51 to 141 gained about +6.5
+  points per game (+69 Elo) at 100 visits without the win head, which is not CGOS's setting. Set up
+  like dimwit-57, so the two differ mainly in the network:
+
+```
+SIZE=13 NET=net13_00149_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prior 0.02" \
+    deploy/cgos/setup.sh dimwit-150
+```
+
+- `net13_00056_k20.bin` (bot dimwit-57): 14 blocks, 128 channels. The 13x13 ladder's
   network after its generation 57, which started from the 9x9 ladder's final 128-channel network.
   Its head was trained alongside it, and C = 4.176 was measured at komi 7.5 (win log loss 0.245 on
   24,911 held-out positions, against 0.358 from the expected margin alone). It needs the current
