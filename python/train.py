@@ -427,6 +427,8 @@ def swing_positions(path, generation):
         after = float(np.median(score[at + SWING_GAP:at + SWING_GAP + 3]))
         if abs(final - after) >= abs(final - before):
             continue  # Not lasting.
+        if at == 3 and int(rows[0]["move_number"]) != 5:
+            continue  # The game's own start position, re-found: it would keep itself in the pool.
         start = rows[at - 3]
         loser = 1 if best * sign[at - 3] < 0 else 2  # In the start's frame: 1 its mover, 2 the opponent.
         owner = start["ownership"].astype(int)
@@ -908,10 +910,12 @@ def main():
                         found.write_text("".join(line + "\n" for line in swing_positions(source, g)))
                     if found.exists():
                         pool += found.read_text().split("\n")[:-1]
+                found_lines = len(pool)
+                pool = list(dict.fromkeys(pool))  # Each position once, however often it was found.
                 surprising = max(1, int(args.branch_share * len(train_rows)))
                 target = round(args.swing_share / (1 - args.swing_share) * surprising) if pool else 0
                 extra = [pool[i % len(pool)] for i in range(target)]  # Repeated so they make up swing_share.
-                swing_record = {"pool": len(pool), "lines": len(extra),
+                swing_record = {"pool": len(pool), "found": found_lines, "lines": len(extra),
                                 "new": len((swings / f"gen_{generation:05d}.txt").read_text().split("\n")) - 1}
             write_start_positions(starts, train_rows, kl, args.branch_share, extra)
         replay.add(train_rows, next_visits(final, train_rows), weights)
