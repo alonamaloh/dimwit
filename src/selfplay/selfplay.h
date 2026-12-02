@@ -31,6 +31,15 @@ struct Config {
   // them instead of the random opening.
   std::string start_positions;
   double start_fraction = 0;
+  // With start_first, the first round(start_fraction * games) games are the ones from start positions, so
+  // their longer searches start early instead of holding up the end of the run.
+  bool start_first = false;
+  // Games from start positions search their first branch_deep_moves moves with branch_deep_visits, the next
+  // branch_mid_moves with branch_mid_visits and the next branch_tail_moves with full_visits. All of them are
+  // full searches (root noise, policy targets). Zero moves turns a stage off.
+  int branch_deep_visits = 0, branch_deep_moves = 0;
+  int branch_mid_visits = 0, branch_mid_moves = 0;
+  int branch_tail_moves = 0;
   search::Params search;
 };
 
@@ -41,6 +50,7 @@ struct Summary {
   long eye_fills = 0, atari_eye_fills = 0;  // Moves into own true eye; those leaving one liberty.
   long final_neutral = 0, final_atari_stones = 0, final_boards_with_atari = 0;  // Finished games.
   long branched = 0;  // Games started from a start position.
+  long branch_searches = 0;  // Their deep, middle and tail searches.
   double seconds = 0;
 };
 

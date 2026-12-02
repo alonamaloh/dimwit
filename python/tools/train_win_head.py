@@ -29,7 +29,7 @@ def compact(rows):
     """Keeps only what the head needs."""
     margin = rows["ownership"].reshape(len(rows), -1).astype(np.int16).sum(1)
     return {"raw": np.array(rows["raw"]), "pass": rows["prev_pass"].astype(np.uint8),
-            "margin": margin.astype(np.int16), "black": (rows["move_number"] % 2 == 0)}
+            "margin": margin.astype(np.int16), "black": T.black_to_move(rows)}
 
 
 def join(parts):

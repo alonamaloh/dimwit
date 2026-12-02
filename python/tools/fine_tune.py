@@ -132,7 +132,7 @@ def main():
             loss = policy_ce + T.OWNERSHIP_WEIGHT * own_ce
             win_loss = torch.zeros(())
             if head is not None:
-                black = torch.from_numpy(part["move_number"] % 2 == 0).to(device)
+                black = torch.from_numpy(T.black_to_move(part)).to(device)
                 k = torch.from_numpy(komi).to(device)
                 k = torch.where(black, k, -k)
                 # The ownership output stays trained by its own loss alone.

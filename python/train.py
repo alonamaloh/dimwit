@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 
 from gonet.arch import VARIANTS, ArchNet, RMSNorm, export_gated  # noqa: E402
-from gonet.data import read_file  # noqa: E402
+from gonet.data import black_to_move, read_file  # noqa: E402
 from gonet.model import Config, Net, expected_score, export_weights  # noqa: E402
 from gonet.targets import threshold_loss, win_value  # noqa: E402
 from gonet.win import _slope  # noqa: E402
@@ -356,15 +356,85 @@ class Shadow:
         os.replace(tmp, self.path)
 
 
-def write_start_positions(path, rows, kl, share):
-    """The most surprising positions of a generation, for self-play to start games from
-    (selfplay --start-positions): the stones from the mover's side and the previous-pass flag."""
+def start_line(row):
+    """A start position for selfplay --start-positions: the stones from the mover's side and the previous-pass flag."""
+    return "".join(".XO"[v] for v in row["raw"][0].reshape(-1)) + f" {int(row['prev_pass'])}"
+
+
+def write_start_positions(path, rows, kl, share, extra=()):
+    """The most surprising positions of a generation, for self-play to start games from, then any extra lines."""
     count = max(1, int(share * len(rows)))
     top = np.argsort(kl)[-count:]
-    lines = ["".join(".XO"[v] for v in rows["raw"][i, 0].reshape(-1)) + f" {int(rows['prev_pass'][i])}" for i in top]
+    lines = [start_line(rows[i]) for i in top] + list(extra)
     tmp = path.with_suffix(".tmp")
     tmp.write_text("\n".join(lines) + "\n")
     os.replace(tmp, path)
+
+
+SWING_POINTS = 20  # Change between the median scores of 3 positions before and 3 positions after...
+SWING_GAP = 4      # ...this many moves apart.
+SWING_CHAIN = 10   # The losing side has a chain of at least this many stones that ends up the opponent's.
+
+
+def _chains(board):
+    """(color, [points]) of each chain of a board of 0 empty, 1, 2."""
+    n = board.shape[0]
+    seen = np.zeros(board.shape, bool)
+    out = []
+    for y, x in zip(*np.nonzero(board)):
+        if seen[y, x]:
+            continue
+        color, stack, points = board[y, x], [(y, x)], []
+        seen[y, x] = True
+        while stack:
+            p = stack.pop()
+            points.append(p)
+            for q in ((p[0] + 1, p[1]), (p[0] - 1, p[1]), (p[0], p[1] + 1), (p[0], p[1] - 1)):
+                if 0 <= q[0] < n and 0 <= q[1] < n and not seen[q] and board[q] == color:
+                    seen[q] = True
+                    stack.append(q)
+        out.append((int(color), points))
+    return out
+
+
+def swing_positions(path, generation):
+    """Start positions just before a large, lasting swing in the search's score, in games where the losing side
+    loses a big chain: likely misjudged life and death. Held-out games are left out, as from training."""
+    data = np.concatenate([read_file(f)[1] for f in sorted(path.glob("*.gosp"))])
+    data = data[data["capped"] == 0]
+    key = (np.uint64(generation) << np.uint64(32)) | data["game_id"].astype(np.uint64)
+    data = data[((key * np.uint64(11400714819323198485)) >> np.uint64(40)) % np.uint64(20) != 0]
+    order = np.lexsort((data["move_number"], data["game_id"]))
+    games = data["game_id"][order]
+    cuts = np.r_[0, np.flatnonzero(games[1:] != games[:-1]) + 1, len(games)]
+    lines = []
+    for a, z in zip(cuts[:-1], cuts[1:]):
+        rows = data[order[a:z]]
+        n = len(rows)
+        if n < SWING_GAP + 9:
+            continue
+        sign = np.where(np.arange(n) % 2 == 0, 1.0, -1.0)  # Every move is recorded, so the mover alternates.
+        score = rows["search_score"] * sign
+        final = float(rows["ownership"][0].astype(int).sum())
+        best, at = 0.0, 0
+        for i in range(3, n - SWING_GAP - 3):
+            d = float(np.median(score[i + SWING_GAP:i + SWING_GAP + 3]) - np.median(score[i - 3:i]))
+            if abs(d) > abs(best):
+                best, at = d, i
+        if abs(best) < SWING_POINTS:
+            continue
+        before = float(np.median(score[at - 3:at]))
+        after = float(np.median(score[at + SWING_GAP:at + SWING_GAP + 3]))
+        if abs(final - after) >= abs(final - before):
+            continue  # Not lasting.
+        start = rows[at - 3]
+        loser = 1 if best * sign[at - 3] < 0 else 2  # In the start's frame: 1 its mover, 2 the opponent.
+        owner = start["ownership"].astype(int)
+        lost = [len(p) for c, p in _chains(start["raw"][0]) if c == loser and
+                np.mean([owner[q] for q in p]) * (1 if c == 1 else -1) < -0.5]
+        if max(lost, default=0) >= SWING_CHAIN:
+            lines.append(start_line(start))
+    return lines
 
 
 def build_model(variant):
@@ -384,7 +454,7 @@ def export_net(model, path, win_scale=None, win_size=9):
 def margin_scale(model, rows, komi, device):
     """C = 1 / (d win / d margin) for positions within 4 points of an even game.
 
-    The rows need move_number, which tells whose turn it is."""
+    The rows need to_move or move_number, which tell whose turn it is (black_to_move)."""
     model.eval()
     xs, wins = [], []
     chunk = eval_chunk(rows)
@@ -393,7 +463,7 @@ def margin_scale(model, rows, komi, device):
         raw, glob, _, _ = to_batch(np.array(part["raw"]), part["visits"], part["ownership"], part["prev_pass"],
                                    device, False)
         _, ownership, _, logits = model.training_outputs(model.trunk(raw, glob))[:4]
-        black = torch.from_numpy(part["move_number"] % 2 == 0).to(device)
+        black = torch.from_numpy(black_to_move(part)).to(device)
         k = torch.where(black, torch.full_like(ownership[:, 0], komi), torch.full_like(ownership[:, 0], -komi))
         xs.append(torch.tanh(ownership).sum(1) - k)
         wins.append(win_value(logits, k))
@@ -697,6 +767,18 @@ def main():
                         help="share of self-play games started from the last generation's most surprising positions")
     parser.add_argument("--branch-share", type=float, default=0.02,
                         help="share of a generation's rows kept as start positions, by surprise")
+    parser.add_argument("--branch-deep-visits", type=int, default=0, help="visits of a branched game's first deep moves")
+    parser.add_argument("--branch-deep-moves", type=int, default=0)
+    parser.add_argument("--branch-mid-visits", type=int, default=0, help="visits of its next mid moves")
+    parser.add_argument("--branch-mid-moves", type=int, default=0)
+    parser.add_argument("--branch-tail-moves", type=int, default=0,
+                        help="then this many moves at the full visits; all of these are full searches")
+    parser.add_argument("--branch-first", type=int, default=0, help="1: play the branched games first")
+    parser.add_argument("--swing-share", type=float, default=0.0,
+                        help="share of the start positions taken from large score swings that cost a big chain "
+                             "(the rest by policy surprise)")
+    parser.add_argument("--swing-generations", type=int, default=10,
+                        help="the swing positions come from this many recent generations")
     parser.add_argument("--surprise-weight", type=float, default=0.0,
                         help="fraction of each generation's training weight given by policy surprise (0: off)")
     args = parser.parse_args()
@@ -796,6 +878,12 @@ def main():
                     *(["--forced-playouts", args.forced_playouts] if args.forced_playouts > 0 else []),
                     *(["--start-positions", starts, "--start-fraction", args.branch_fraction]
                       if args.branch_fraction > 0 and starts.exists() else []),
+                    *(["--start-first", 1] if args.branch_first else []),
+                    *(["--branch-deep-visits", args.branch_deep_visits, "--branch-deep-moves", args.branch_deep_moves]
+                      if args.branch_deep_moves > 0 else []),
+                    *(["--branch-mid-visits", args.branch_mid_visits, "--branch-mid-moves", args.branch_mid_moves]
+                      if args.branch_mid_moves > 0 else []),
+                    *(["--branch-tail-moves", args.branch_tail_moves] if args.branch_tail_moves > 0 else []),
                     *(["--high-opening-fraction", args.high_opening_fraction]
                       if args.high_opening_fraction > 0 else []),
                     "--stats", stats_path],
@@ -807,8 +895,25 @@ def main():
         newest = evaluate(ema, train_rows, device) if state["net_version"] > 0 else None
         kl = policy_surprise(ema, train_rows, device) if weigh is not None or args.branch_fraction > 0 else None
         weights = None if weigh is None else surprise_weights(kl, args.surprise_weight)
+        swing_record = None
         if args.branch_fraction > 0:
-            write_start_positions(starts, train_rows, kl, args.branch_share)
+            extra = []
+            if args.swing_share > 0:
+                swings = run / "swings"
+                swings.mkdir(exist_ok=True)
+                pool = []
+                for g in range(max(0, generation - args.swing_generations + 1), generation + 1):
+                    found, source = swings / f"gen_{g:05d}.txt", run / "data" / f"gen_{g:05d}"
+                    if not found.exists() and source.exists():  # This generation, or a backfill.
+                        found.write_text("".join(line + "\n" for line in swing_positions(source, g)))
+                    if found.exists():
+                        pool += found.read_text().split("\n")[:-1]
+                surprising = max(1, int(args.branch_share * len(train_rows)))
+                target = round(args.swing_share / (1 - args.swing_share) * surprising) if pool else 0
+                extra = [pool[i % len(pool)] for i in range(target)]  # Repeated so they make up swing_share.
+                swing_record = {"pool": len(pool), "lines": len(extra),
+                                "new": len((swings / f"gen_{generation:05d}.txt").read_text().split("\n")) - 1}
+            write_start_positions(starts, train_rows, kl, args.branch_share, extra)
         replay.add(train_rows, next_visits(final, train_rows), weights)
         holdout.add(held_rows)
         recent_held.append(held_rows)
@@ -821,6 +926,9 @@ def main():
                   "exploration": args.exploration,
                   "lr": LR, "forced_playouts": args.forced_playouts, "surprise_weight": args.surprise_weight,
                   "branch_fraction": args.branch_fraction,
+                  "branch_search": [args.branch_deep_visits, args.branch_deep_moves, args.branch_mid_visits,
+                                    args.branch_mid_moves, args.branch_tail_moves, args.branch_first],
+                  "swing_share": args.swing_share, "swings": swing_record,
                   "high_opening_fraction": args.high_opening_fraction}
         if weights is not None:
             record["weights"] = {"max": float(weights.max()), "top_decile_share":

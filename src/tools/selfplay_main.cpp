@@ -19,6 +19,11 @@ const char* const kUsage =
     "  [--fpu-reduction 0.5] [--root-fpu-net 0] [--variance-prior-weight 2]\n"
     "  [--dirichlet-total-alpha 10.83] [--dirichlet-weight 0.25] [--policy-temperature 1]\n"
     "  [--uniform-prior 0] [--forced-playouts 0] [--start-positions FILE] [--start-fraction 0]\n"
+    "  [--start-first 0] [--branch-deep-visits 0 --branch-deep-moves 0] [--branch-mid-visits 0\n"
+    "  --branch-mid-moves 0] [--branch-tail-moves 0]\n"
+    "  --start-first 1: the games from start positions come first. Their first deep moves get the deep\n"
+    "  visits, the next mid moves the mid visits and the next tail moves the full visits, all as full\n"
+    "  searches.\n"
     "  [--high-opening-fraction 0] [--stats FILE]\n"
     "  --forced-playouts K: full searches give each visited root move sqrt(K * prior * visits)\n"
     "  visits, and their policy targets drop those visits again (KataGo uses 2).\n"
@@ -93,6 +98,26 @@ int main(int argc, char** argv) {
     take("uniform-prior", cfg.search.uniform_prior);
     take("forced-playouts", cfg.search.forced_playouts);
     take("start-fraction", cfg.start_fraction);
+    double start_first = 0;
+    take("start-first", start_first);
+    cfg.start_first = start_first != 0;
+    take("branch-deep-visits", cfg.branch_deep_visits);
+    take("branch-deep-moves", cfg.branch_deep_moves);
+    take("branch-mid-visits", cfg.branch_mid_visits);
+    take("branch-mid-moves", cfg.branch_mid_moves);
+    take("branch-tail-moves", cfg.branch_tail_moves);
+    for (const int v : {cfg.branch_deep_visits, cfg.branch_deep_moves, cfg.branch_mid_visits,
+                        cfg.branch_mid_moves, cfg.branch_tail_moves}) {
+      if (v < 0 || v > 60000) {
+        std::fputs("branch visits and moves must be in [0, 60000]\n", stderr);
+        return 2;
+      }
+    }
+    if ((cfg.branch_deep_moves > 0 && cfg.branch_deep_visits < 2) ||
+        (cfg.branch_mid_moves > 0 && cfg.branch_mid_visits < 2)) {
+      std::fputs("a branch stage with moves needs at least 2 visits\n", stderr);
+      return 2;
+    }
     take("high-opening-fraction", cfg.high_opening_fraction);
     if (!(cfg.high_opening_fraction >= 0 && cfg.high_opening_fraction <= 1) ||
         (cfg.high_opening_fraction > 0 && cfg.board_size < 5)) {
@@ -130,10 +155,12 @@ int main(int argc, char** argv) {
                    "\"policy_positions\": %ld, \"capped\": %ld, \"evals\": %ld, "
                    "\"seconds\": %.3f, \"black_margin_sum\": %ld, \"abs_margin_sum\": %ld, "
                    "\"eye_fills\": %ld, \"atari_eye_fills\": %ld, \"final_neutral\": %ld, "
-                   "\"final_atari_stones\": %ld, \"final_boards_with_atari\": %ld, \"branched\": %ld}\n",
+                   "\"final_atari_stones\": %ld, \"final_boards_with_atari\": %ld, \"branched\": %ld, "
+                   "\"branch_searches\": %ld}\n",
                    s.games, s.moves, s.positions, s.policy_positions, s.capped, s.evals, s.seconds,
                    s.black_margin_sum, s.abs_margin_sum, s.eye_fills, s.atari_eye_fills,
-                   s.final_neutral, s.final_atari_stones, s.final_boards_with_atari, s.branched);
+                   s.final_neutral, s.final_atari_stones, s.final_boards_with_atari, s.branched,
+                   s.branch_searches);
       if (std::fclose(f) != 0) throw std::runtime_error("cannot write " + stats_path);
     }
   } catch (const std::exception& e) {

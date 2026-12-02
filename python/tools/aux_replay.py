@@ -58,7 +58,7 @@ def evaluate_aux(model, rows, reply, device):
             scores.append(score_logits)
             ownerships.append(torch.tanh(ownership).sum(1))
             margins.append(own.sum(1))
-            black.append(torch.from_numpy(part["move_number"] % 2 == 0).to(device))
+            black.append(torch.from_numpy(T.black_to_move(part)).to(device))
     result = {}
     if counted:
         result.update(reply_kl=kl / counted, reply_rows=int(counted))

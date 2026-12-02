@@ -29,7 +29,7 @@ namespace {
 
 // Record layout, little-endian and packed. Must match python/gonet/data.py.
 //   0 u32 game_id       4 u16 move_number   6 u16 root_visits
-//   8 u8  prev_pass     9 u8  has_policy   10 u8  capped   11 u8 reserved
+//   8 u8  prev_pass     9 u8  has_policy   10 u8  capped   11 u8 to_move (1 Black, 2 White; 0 in older files)
 //  12 f32 search_score (mover's side)
 //  16 i16 raw[4][n*n]
 //     u16 visits[n*n+1], pass last
@@ -176,7 +176,8 @@ struct Slot {
   std::vector<go::Point> legal;
   uint32_t game_id = 0;
   int symmetry = 0;
-  bool full = false, in_game = false, retired = false;
+  int branch_move = 0;  // Moves searched since the start position.
+  bool full = false, in_game = false, retired = false, branched = false;
 };
 
 class Runner {
@@ -230,6 +231,7 @@ class Runner {
     s.final_atari_stones = final_atari_stones_;
     s.final_boards_with_atari = final_boards_with_atari_;
     s.branched = branched_;
+    s.branch_searches = branch_searches_;
     s.seconds = seconds();
     return s;
   }
@@ -304,7 +306,11 @@ class Runner {
 
     go::Game game(n_, 0.0);
     bool branched = false;
-    if (!starts_.empty() && std::uniform_real_distribution<double>(0, 1)(s.rng) < cfg_.start_fraction) {
+    const bool from_start =
+        !starts_.empty() &&
+        (cfg_.start_first ? id < std::llround(cfg_.start_fraction * static_cast<double>(cfg_.games))
+                          : std::uniform_real_distribution<double>(0, 1)(s.rng) < cfg_.start_fraction);
+    if (from_start) {
       branched = build_start(starts_[s.rng() % starts_.size()], n_, game);
       if (!branched) game = go::Game(n_, 0.0);
     }
@@ -325,6 +331,8 @@ class Runner {
         game.play(s.legal[s.rng() % s.legal.size()]);
       }
     }
+    s.branched = branched;
+    s.branch_move = 0;
     s.search.set_root(game);
     s.in_game = true;
     start_search(s);
@@ -332,6 +340,18 @@ class Runner {
   }
 
   void start_search(Slot& s) {
+    if (s.branched) {
+      const int k = s.branch_move++;
+      const int deep = cfg_.branch_deep_moves, mid = deep + cfg_.branch_mid_moves,
+                tail = mid + cfg_.branch_tail_moves;
+      if (k < tail) {
+        s.full = true;
+        ++branch_searches_;
+        s.search.begin(k < deep ? cfg_.branch_deep_visits : k < mid ? cfg_.branch_mid_visits : cfg_.full_visits,
+                       true);
+        return;
+      }
+    }
     s.full = std::uniform_real_distribution<double>(0, 1)(s.rng) < cfg_.full_prob;
     s.search.begin(s.full ? cfg_.full_visits : cfg_.cheap_visits, s.full);
   }
@@ -350,6 +370,7 @@ class Runner {
     std::memcpy(r + 6, &root_visits, 2);
     r[8] = game.previous_was_pass() ? 1 : 0;
     r[9] = s.full ? 1 : 0;
+    r[11] = game.to_move() == go::kBlack ? 1 : 2;
     std::memcpy(r + 12, &value, 4);
 
     std::vector<int16_t>& raw = raw_scratch();
@@ -447,7 +468,7 @@ class Runner {
   std::atomic<long> next_game_{0}, games_{0}, moves_{0}, positions_{0}, policy_positions_{0};
   std::atomic<long> capped_{0}, evals_{0}, black_margin_sum_{0}, abs_margin_sum_{0};
   std::atomic<long> eye_fills_{0}, atari_eye_fills_{0}, final_neutral_{0};
-  std::atomic<long> final_atari_stones_{0}, final_boards_with_atari_{0}, branched_{0};
+  std::atomic<long> final_atari_stones_{0}, final_boards_with_atari_{0}, branched_{0}, branch_searches_{0};
   std::vector<StartPosition> starts_;
   std::atomic<int> running_{0};
   std::atomic<bool> stop_{false};

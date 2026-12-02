@@ -17,12 +17,19 @@ def record_dtype(n):
         ("prev_pass", "u1"),
         ("has_policy", "u1"),
         ("capped", "u1"),
-        ("reserved", "u1"),
+        ("to_move", "u1"),  # 1 Black, 2 White; 0 in files from before 2026-12-01.
         ("search_score", "<f4"),
         ("raw", "<i2", (4, n, n)),
         ("visits", "<u2", (area + 1,)),  # Pass last.
         ("ownership", "i1", (n, n)),  # +1 mover, -1 opponent, 0 neutral.
     ])
+
+
+def black_to_move(rows):
+    """True where Black is to move. Older files don't record it, and fall back to the move number's parity,
+    which is wrong in about half the games from start positions (those start stones count as moves)."""
+    recorded = rows["to_move"]
+    return np.where(recorded > 0, recorded == 1, rows["move_number"] % 2 == 0)
 
 
 def read_file(path):

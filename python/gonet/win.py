@@ -11,6 +11,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from gonet.data import black_to_move
+
 
 class WinHead(nn.Module):
     NUM_EXTRA = 4
@@ -67,7 +69,7 @@ def evaluate_win(net, head, rows, komi, device):
         raw = torch.from_numpy(np.array(part["raw"])).to(device)
         glob = torch.from_numpy(part["prev_pass"].astype(np.float32)).to(device)[:, None]
         margin = torch.from_numpy(part["ownership"].reshape(len(part), -1).astype(np.float32).sum(1)).to(device)
-        black = torch.from_numpy(part["move_number"] % 2 == 0).to(device)
+        black = torch.from_numpy(black_to_move(part)).to(device)
         k = torch.where(black, torch.tensor(komi, device=device), torch.tensor(-komi, device=device)).float()
         z = net.trunk(raw, glob)
         _, ownership = net.outputs(z)
