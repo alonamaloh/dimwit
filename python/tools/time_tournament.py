@@ -154,8 +154,9 @@ def contrast(weights, stats):
 
 
 def log_counts(path):
-    """Moves searched, extended and stopped early, from one engine's log."""
-    total = extended = stopped = visits = 0
+    """Moves searched, extended and stopped early, from one engine's log. Logs from before 2026-12-01 mark the
+    searches that stopped early; newer ones mark those that used their full budget instead."""
+    total = extended = stopped = full = visits = 0
     if path.exists():
         pattern = re.compile(r"^[BW] \S+: (\d+) visits")
         with path.open(errors="replace") as log:
@@ -166,6 +167,9 @@ def log_counts(path):
                     visits += int(found.group(1))
                     extended += ", extended" in line
                     stopped += ", stopped early" in line
+                    full += ", full budget" in line
+    if not stopped:  # A newer log (an older one with no early stop at all is very unlikely).
+        stopped = total - full
     return total, extended, stopped, visits
 
 

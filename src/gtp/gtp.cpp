@@ -530,7 +530,8 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
                  search_->root_value(), seconds, stats.evaluations / std::max(seconds, 1e-9),
                  stats.batches ? static_cast<double>(stats.evaluations) / stats.batches : 0.0,
                  static_cast<double>(search_->tree_bytes()) / (1 << 20),
-                 stats.early_stopped ? ", stopped early" : "",
+                 // Searches nearly always stop early, so only the exception is worth a note.
+                 options_.parallel.early_stop && !stats.early_stopped ? ", full budget" : "",
                  stats.tree_full ? ", tree full" : "", stats.extended ? ", extended" : "");
   }
 
