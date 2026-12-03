@@ -6,8 +6,10 @@ targets, a PUCT search, playout cap randomization), but several of its choices a
 
 ## What makes it different
 
-**It plays for points, not just for the win.** Self-play maximizes the expected final score, and the network
-predicts the whole probability distribution of the final area margin (from -361 to +361). The chance of
+**It plays for points, not just for the win.** Self-play maximizes the expected final score. There is no value
+head: the search values a position at the sum over all points of the predicted owner, which is the expected
+final margin. A separate head predicts the whole probability distribution of the final area margin (from -361
+to +361). The chance of
 winning is read off that distribution for whatever komi is in force, with a draw counting as zero, so one
 network serves any komi. Bots can mix the two: they maximize `(margin + K * win) * C / (K + C)`, where `C`
 converts winning into points and is measured from held-out games.
@@ -54,8 +56,8 @@ All training so far has run on a single GPU, an RTX 5080: self-play, training an
   (`dimwit-693`).
 - **13x13:** past generation 220 (about 18 minutes and 1,000 games per generation) and still improving slowly. `dimwit-57` is rated 3,573 (BayesElo, 100 games)
   on 13x13 CGOS.
-- **Network:** 14 SwiGLU residual blocks, 128 channels, RMSNorm, about 3.6M parameters. Besides the move and
-  the score distribution it predicts the final owner of every point and the opponent's likely reply.
+- **Network:** 14 residual blocks (a 3x3 convolution and a SwiGLU MLP each), 128 channels, RMSNorm, chain layers
+  and global pooling, 3.7M parameters. [docs/architecture.md](docs/architecture.md) describes it in full.
 
 ## Layout
 
@@ -72,7 +74,7 @@ All training so far has run on a single GPU, an RTX 5080: self-play, training an
 | `web/play/` | That page's HTML and JavaScript |
 | `deploy/cgos/` | Networks and a setup script for running bots on CGOS |
 | `tests/` | C++ tests |
-| `docs/` | Design notes |
+| `docs/` | The network architecture (`docs/architecture.md`) and design notes |
 
 ## Building
 
