@@ -398,7 +398,7 @@ def _chains(board):
     return out
 
 
-def swing_positions(path, generation):
+def swing_positions(path, generation, points=SWING_POINTS, chain=SWING_CHAIN):
     """Start positions just before a large, lasting swing in the search's score, in games where the losing side
     loses a big chain: likely misjudged life and death. Held-out games are left out, as from training."""
     data = np.concatenate([read_file(f)[1] for f in sorted(path.glob("*.gosp"))])
@@ -422,7 +422,7 @@ def swing_positions(path, generation):
             d = float(np.median(score[i + SWING_GAP:i + SWING_GAP + 3]) - np.median(score[i - 3:i]))
             if abs(d) > abs(best):
                 best, at = d, i
-        if abs(best) < SWING_POINTS:
+        if abs(best) < points:
             continue
         before = float(np.median(score[at - 3:at]))
         after = float(np.median(score[at + SWING_GAP:at + SWING_GAP + 3]))
@@ -435,7 +435,7 @@ def swing_positions(path, generation):
         owner = start["ownership"].astype(int)
         lost = [len(p) for c, p in _chains(start["raw"][0]) if c == loser and
                 np.mean([owner[q] for q in p]) * (1 if c == 1 else -1) < -0.5]
-        if max(lost, default=0) >= SWING_CHAIN:
+        if max(lost, default=0) >= chain:
             lines.append(start_line(start))
     return lines
 
@@ -827,6 +827,10 @@ def main():
                              "traced through games that started from swing positions), keeping the newest; 0: no cap")
     parser.add_argument("--swing-generations", type=int, default=10,
                         help="the swing positions come from this many recent generations")
+    parser.add_argument("--swing-points", type=float, default=SWING_POINTS,
+                        help="a swing must move the search's score by at least this many points (13x13: 20)")
+    parser.add_argument("--swing-chain", type=int, default=SWING_CHAIN,
+                        help="...and the losing side must lose a chain of at least this many stones (13x13: 10)")
     parser.add_argument("--surprise-weight", type=float, default=0.0,
                         help="fraction of each generation's training weight given by policy surprise (0: off)")
     args = parser.parse_args()
@@ -956,7 +960,8 @@ def main():
                     found, source = swings / f"gen_{g:05d}.txt", run / "data" / f"gen_{g:05d}"
                     in_pool = g > generation - args.swing_generations
                     if not found.exists() and source.exists() and in_pool:  # This generation, or a backfill.
-                        found.write_text("".join(line + "\n" for line in swing_positions(source, g)))
+                        found.write_text("".join(line + "\n" for line in swing_positions(
+                            source, g, args.swing_points, args.swing_chain)))
                     if not found.exists():
                         continue
                     lines = found.read_text().split("\n")[:-1]
