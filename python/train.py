@@ -12,6 +12,7 @@ Run directory:
   checks.jsonl      progress checks: a large match every --check-every generations
 """
 import argparse
+import collections
 import copy
 import csv
 import json
@@ -439,6 +440,48 @@ def swing_positions(path, generation):
     return lines
 
 
+def swing_starts(path, generation, lines):
+    """For each swing line found in this generation: the start position of the game it was found in, or "-" when
+    that game began from random opening moves. Lets the swing pool trace each swing to its original ancestor."""
+    data = np.concatenate([read_file(f)[1] for f in sorted(path.glob("*.gosp"))])
+    order = np.lexsort((data["move_number"], data["game_id"]))
+    games = data["game_id"][order]
+    cuts = np.r_[0, np.flatnonzero(games[1:] != games[:-1]) + 1]
+    first = {int(games[c]): data[order[c]] for c in cuts}
+    wanted, where = set(lines), {}
+    for r in data:
+        if len(where) == len(wanted):
+            break
+        line = start_line(r)
+        if line in wanted and line not in where:
+            where[line] = int(r["game_id"])
+    out = []
+    for line in lines:
+        start = first.get(where.get(line, -1))
+        out.append("-" if start is None or int(start["move_number"]) == 5 else start_line(start))
+    return out
+
+
+def cap_families(pool, starts, cap):
+    """pool: swing lines oldest first (each once); starts: line -> its game's start line ("-" for random openings),
+    covering earlier generations too, oldest first. A swing found in a game that started from an earlier swing
+    belongs to that swing's family. Keeps at most cap (a fraction of the pool, at least one) of each family, the
+    newest ones. Returns the kept lines and the largest family's size before the cap."""
+    ancestor = {}
+    for line, start in starts.items():
+        if line not in ancestor:
+            ancestor[line] = ancestor.get(start, start) if start != "-" and start in ancestor else line
+    limit = max(1, int(cap * len(pool)))
+    kept, count = [], collections.Counter()
+    for line in reversed(pool):
+        family = ancestor.get(line, line)
+        if count[family] < limit:
+            count[family] += 1
+            kept.append(line)
+    largest = max(collections.Counter(ancestor.get(line, line) for line in pool).values(), default=0)
+    return kept[::-1], largest
+
+
 def build_model(variant):
     """The ladder's network: a named variant, or the original batch-norm network."""
     return ArchNet(VARIANTS[variant]) if variant else Net(Config())
@@ -779,6 +822,9 @@ def main():
     parser.add_argument("--swing-share", type=float, default=0.0,
                         help="share of the start positions taken from large score swings that cost a big chain "
                              "(the rest by policy surprise)")
+    parser.add_argument("--swing-family-cap", type=float, default=0.0,
+                        help="most of the swing pool one family may fill (descendants of one original swing, "
+                             "traced through games that started from swing positions), keeping the newest; 0: no cap")
     parser.add_argument("--swing-generations", type=int, default=10,
                         help="the swing positions come from this many recent generations")
     parser.add_argument("--surprise-weight", type=float, default=0.0,
@@ -903,19 +949,37 @@ def main():
             if args.swing_share > 0:
                 swings = run / "swings"
                 swings.mkdir(exist_ok=True)
-                pool = []
-                for g in range(max(0, generation - args.swing_generations + 1), generation + 1):
+                pool, starts = [], {}
+                # Families are traced over twice the pool's span, so an older ancestor still counts.
+                span = 2 * args.swing_generations if args.swing_family_cap > 0 else args.swing_generations
+                for g in range(max(0, generation - span + 1), generation + 1):
                     found, source = swings / f"gen_{g:05d}.txt", run / "data" / f"gen_{g:05d}"
-                    if not found.exists() and source.exists():  # This generation, or a backfill.
+                    in_pool = g > generation - args.swing_generations
+                    if not found.exists() and source.exists() and in_pool:  # This generation, or a backfill.
                         found.write_text("".join(line + "\n" for line in swing_positions(source, g)))
-                    if found.exists():
-                        pool += found.read_text().split("\n")[:-1]
+                    if not found.exists():
+                        continue
+                    lines = found.read_text().split("\n")[:-1]
+                    if in_pool:
+                        pool += lines
+                    if args.swing_family_cap > 0:
+                        traced = swings / f"gen_{g:05d}.starts.txt"
+                        if not traced.exists() and source.exists():
+                            traced.write_text("".join(t + "\n" for t in swing_starts(source, g, lines)))
+                        if traced.exists():
+                            for line, start in zip(lines, traced.read_text().split("\n")[:-1]):
+                                starts.setdefault(line, start)
                 found_lines = len(pool)
                 pool = list(dict.fromkeys(pool))  # Each position once, however often it was found.
+                largest = dropped = None
+                if args.swing_family_cap > 0:
+                    capped, largest = cap_families(pool, starts, args.swing_family_cap)
+                    dropped, pool = len(pool) - len(capped), capped
                 surprising = max(1, int(args.branch_share * len(train_rows)))
                 target = round(args.swing_share / (1 - args.swing_share) * surprising) if pool else 0
                 extra = [pool[i % len(pool)] for i in range(target)]  # Repeated so they make up swing_share.
                 swing_record = {"pool": len(pool), "found": found_lines, "lines": len(extra),
+                                "largest_family": largest, "family_capped": dropped,
                                 "new": len((swings / f"gen_{generation:05d}.txt").read_text().split("\n")) - 1}
             write_start_positions(starts, train_rows, kl, args.branch_share, extra)
         replay.add(train_rows, next_visits(final, train_rows), weights)
