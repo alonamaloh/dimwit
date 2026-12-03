@@ -57,13 +57,19 @@ struct Utility {
     if (!values_wins()) return static_cast<float>(margin);
     return static_cast<float>((margin + win_weight * win) * scale / (win_weight + scale));
   }
-  // The exact result from the side to move: of a finished game, or if the game ended now.
+  // The exact result from the side to move: of a finished game, or if the game ended now. The margin is the
+  // Game's final_score (after its own komi); komi then decides the win. At most one of the two komis may be
+  // nonzero (check_komi), or it would count twice. Real play keeps komi in the utility and Games at 0; tests
+  // use a Game komi to shift every value.
   // ender: +1 when the side to move would end the game by passing now, -1 when the other side
   // just ended it, 0 for neither (pass_bonus goes to whoever ends it).
   float terminal(const go::Game& game, int ender = 0) const;
   // Throws std::invalid_argument unless K, C and komi make sense.
   void check() const;
 };
+
+// Throws std::invalid_argument if both the game and the utility have nonzero komi.
+void check_komi(const go::Game& game, const Utility& utility);
 
 struct Params {
   double exploration = 2.5;          // k, per standard deviation of value.

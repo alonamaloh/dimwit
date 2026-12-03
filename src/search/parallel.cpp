@@ -1230,6 +1230,7 @@ ParallelSearch::ParallelSearch(const Params& params, const ParallelConfig& confi
 ParallelSearch::~ParallelSearch() = default;
 
 void ParallelSearch::set_root(const go::Game& game) {
+  check_komi(game, impl_->utility);
   impl_->root_game = game;
   impl_->reset_tree();
 }
@@ -1255,6 +1256,7 @@ void ParallelSearch::advance(go::Point move) {
 
 void ParallelSearch::set_utility(const Utility& utility) {
   utility.check();
+  check_komi(impl_->root_game, utility);
   impl_->utility = utility;
   impl_->reset_tree();
 }

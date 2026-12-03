@@ -15,7 +15,7 @@ constexpr double kForcedBonus = 1e12;
 }  // namespace
 
 float Utility::terminal(const go::Game& game, int ender) const {
-  const double black = game.final_score(dead.get());
+  const double black = game.final_score(dead.get());  // After the Game's komi; see check_komi.
   const double margin = game.to_move() == go::kBlack ? black : -black;
   const double after_komi = margin - komi_for(game.to_move());
   // The bonus moves the margin only, never who wins.
@@ -62,13 +62,21 @@ void Search::reset_tree() {
   nodes_.emplace_back();
 }
 
+void check_komi(const go::Game& game, const Utility& utility) {
+  if (game.komi() != 0 && utility.komi != 0) {
+    throw std::invalid_argument("komi set in both the game and the search utility would count twice");
+  }
+}
+
 void Search::set_root(const go::Game& game) {
+  check_komi(game, utility_);
   root_game_ = game;
   reset_tree();
 }
 
 void Search::set_utility(const Utility& utility) {
   utility.check();
+  check_komi(root_game_, utility);
   utility_ = utility;
   reset_tree();
 }

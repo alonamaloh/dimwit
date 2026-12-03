@@ -291,6 +291,24 @@ void test_human_scoring_terminal() {
   wins.pass_bonus = 0.5;
   CHECK(std::fabs(wins.terminal(g, +1) - 0.5f * 4 / 24) < 1e-6);
 
+  // Komi in both the game and the utility would count twice, so a search refuses the pair, in either order.
+  for (int order = 0; order < 2; ++order) {
+    Search s(Params{}, 5, 1);
+    bool threw = false;
+    try {
+      if (order == 0) {
+        s.set_utility(search::Utility(20, 4, 7.5));
+        s.set_root(Game(5, 7.5));
+      } else {
+        s.set_root(Game(5, 7.5));
+        s.set_utility(search::Utility(20, 4, 7.5));
+      }
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+  }
+
   search::Utility bad(0, 0, 0);
   bad.pass_bonus = 1;  // A whole point is real area.
   bool threw = false;
