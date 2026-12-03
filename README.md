@@ -13,7 +13,7 @@ network serves any komi. Bots can mix the two: they maximize `(margin + K * win)
 converts winning into points and is measured from held-out games.
 
 **Tromp-Taylor rules, played to the bitter end.** Area scoring and positional superko, with one change: suicide
-is illegal. Self-play never passes while anything is left to capture or fill. Every final position scores itself, so the
+is illegal, as on CGOS, whose rules these match. Self-play never passes while anything is left to capture or fill. Every final position scores itself, so the
 ownership and score targets are exact, with no dead-stone judgment anywhere in training.
 
 **No move history.** The network sees only the position: stones, liberties, ko and superko, and whether the
