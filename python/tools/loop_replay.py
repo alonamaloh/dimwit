@@ -79,8 +79,9 @@ def weight_window(replay, ema, fraction, device):
     """Surprise weights for every row already in the buffer, normalized over the whole buffer."""
     count = replay.size
     index = (replay.head - count + np.arange(count)) % replay.capacity
-    rows = np.zeros(count, dtype=[("raw", "<i2", (4, 9, 9)), ("visits", "<u2", (82,)),
-                                  ("ownership", "i1", (9, 9)), ("prev_pass", "u1")])
+    n = replay.n
+    rows = np.zeros(count, dtype=[("raw", "<i2", (4, n, n)), ("visits", "<u2", (n * n + 1,)),
+                                  ("ownership", "i1", (n, n)), ("prev_pass", "u1")])
     for name in ("raw", "visits", "ownership", "prev_pass"):
         rows[name] = getattr(replay, name)[index]
     replay.weight[index] = T.surprise_weights(T.policy_surprise(ema, rows, device), fraction)
@@ -115,6 +116,7 @@ def main():
     parser.add_argument("--window-scale", type=float, default=1.0, help="multiplies the ladder's window size")
     parser.add_argument("--eval-gens", type=int, default=6, help="held-out positions from the last N generations")
     parser.add_argument("--min-rows", type=int, default=100_000)
+    parser.add_argument("--size", type=int, default=9, help="the run's board size")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--data-seed", type=int, default=7)
     parser.add_argument("--surprise-weight", type=float, default=0.0,
@@ -171,11 +173,11 @@ def main():
 
     data_rng = np.random.default_rng(args.data_seed)
     train_rng = np.random.default_rng(args.seed)
-    replay = (RecentReplay(9, T.WINDOW_MAX, args.recent_fraction, args.recent_rows, args.recent_mode)
-              if args.recent_fraction > 0 else T.Replay(9, T.WINDOW_MAX))
+    replay = (RecentReplay(args.size, T.WINDOW_MAX, args.recent_fraction, args.recent_rows, args.recent_mode)
+              if args.recent_fraction > 0 else T.Replay(args.size, T.WINDOW_MAX))
     weighting = False
-    holdout = T.Replay(9, T.HOLDOUT_CAPACITY)
-    rows_total = rows_through[first - 1]
+    holdout = T.Replay(args.size, T.HOLDOUT_CAPACITY)
+    rows_total = rows_through.get(first - 1, 0)  # 0 when the replay starts at the run's first generation
     start_at, log = first, []
     checkpoint = args.out / "checkpoint.pt"
     if args.resume and checkpoint.exists():
