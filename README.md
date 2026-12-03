@@ -4,6 +4,10 @@ A Go engine trained from scratch by self-play. The search and the network infere
 is PyTorch. The overall design follows KataGo (a residual network with global pooling, ownership and score
 targets, a PUCT search, playout cap randomization), but several of its choices are its own.
 
+Documentation: [the network](docs/architecture.md), [the search](docs/search.md) and
+[the training ladder](docs/training.md). Each one separates what is common practice from what is specific
+to dimwit.
+
 ## What makes it different
 
 **It plays for points, not just for the win.** Self-play maximizes the expected final score. There is no value
@@ -74,7 +78,7 @@ All training so far has run on a single GPU, an RTX 5080: self-play, training an
 | `web/play/` | That page's HTML and JavaScript |
 | `deploy/cgos/` | Networks and a setup script for running bots on CGOS |
 | `tests/` | C++ tests |
-| `docs/` | The network architecture (`docs/architecture.md`) and design notes |
+| `docs/` | The network, search and training documents, and design notes |
 
 ## Building
 
