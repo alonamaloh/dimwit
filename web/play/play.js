@@ -273,7 +273,7 @@ function render() {
     `dimwit is ${colorName(engine)}.`;
   if (state.scoring) {
     $("captures").textContent += " dimwit counts the stones marked × as dead. Accept to end the game, or " +
-      "dispute to play on: then everything left on the board counts (strict Tromp-Taylor), so capture " +
+      "dispute to play on: then everything left on the board counts (Tromp-Taylor scoring), so capture " +
       "what is dead.";
   } else if (state.over && state.result && !state.result.endsWith("R") && state.dead && state.dead.length) {
     $("captures").textContent += " Stones marked × were counted as dead.";
@@ -288,7 +288,7 @@ function render() {
   $("new-black").disabled = $("new-white").disabled = state.busy || waiting;
   $("note").textContent =
     `${N}×${N}, komi ${state.komi}, area scoring` +
-    (state.strict ? " (strict Tromp-Taylor: stones on the board at the end count)" :
+    (state.strict ? " (Tromp-Taylor scoring: stones on the board at the end count)" :
      "; after two passes you accept or dispute the dead stones") +
     `. dimwit thinks about ${state.seconds} seconds per move.`;
 }

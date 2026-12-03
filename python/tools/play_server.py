@@ -215,7 +215,7 @@ class Game:
     def start(self, human):
         self.human, self.moves, self.over, self.result, self.dead = human, [], False, None, []
         # After two passes with stones marked dead, the human accepts or disputes the marking
-        # (scoring). A dispute takes the two passes back and plays on under strict Tromp-Taylor.
+        # (scoring). A dispute takes the two passes back and plays on under Tromp-Taylor scoring.
         self.scoring, self.proposed, self.strict = False, None, not self.args.human_scoring
         if self.args.human_scoring:
             self.check(self.engine.ask("dimwit-human_scoring on"))
@@ -259,7 +259,7 @@ class Game:
         self.finish_if_over()
 
     def finish_if_over(self):
-        """After two passes: strict Tromp-Taylor once disputed (everything on the board counts);
+        """After two passes: Tromp-Taylor scoring once disputed (everything on the board counts);
         otherwise the stones the engine judges dead are proposed for removal, for the human to accept."""
         if len(self.moves) >= 2 and self.moves[-1][1] == self.moves[-2][1] == "pass":
             if self.strict:
@@ -281,7 +281,7 @@ class Game:
         return None
 
     def dispute(self):
-        """Takes back the two passes and plays on under strict Tromp-Taylor: dead stones must now be
+        """Takes back the two passes and plays on under Tromp-Taylor scoring: dead stones must now be
         captured, since everything left on the board counts."""
         if not self.scoring:
             return "There is nothing to dispute."
@@ -290,7 +290,7 @@ class Game:
         self.notes = {i: n for i, n in self.notes.items() if i < len(self.moves)}
         if self.moves:
             index = len(self.moves) - 1
-            text = "Dead stones disputed after two passes; play resumed under strict Tromp-Taylor."
+            text = "Dead stones disputed after two passes; play resumed under Tromp-Taylor scoring."
             self.notes[index] = (self.notes[index] + ". " if self.notes.get(index) else "") + text
         self.check(self.engine.ask("dimwit-human_scoring off"))
         self.check(self.engine.ask("clear_board"))
@@ -435,7 +435,7 @@ def main():
     parser.add_argument("--engine-flags", default="--policy-temperature 1.4 --uniform-prior 0.02")
     parser.add_argument("--human-scoring", type=int, default=1,
                         help="1: the engine passes when people would, and after two passes the human accepts "
-                             "or disputes the dead stones; 0: strict Tromp-Taylor throughout")
+                             "or disputes the dead stones; 0: Tromp-Taylor scoring throughout")
     args = parser.parse_args()
     N = args.size
     Handler.game = Game(args)

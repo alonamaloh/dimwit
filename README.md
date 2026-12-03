@@ -12,8 +12,8 @@ winning is read off that distribution for whatever komi is in force, with a draw
 network serves any komi. Bots can mix the two: they maximize `(margin + K * win) * C / (K + C)`, where `C`
 converts winning into points and is measured from held-out games.
 
-**Strict Tromp-Taylor rules, played to the bitter end.** Area scoring, positional superko, no suicide, and
-self-play never passes while anything is left to capture or fill. Every final position scores itself, so the
+**Tromp-Taylor rules, played to the bitter end.** Area scoring and positional superko, with one change: suicide
+is illegal. Self-play never passes while anything is left to capture or fill. Every final position scores itself, so the
 ownership and score targets are exact, with no dead-stone judgment anywhere in training.
 
 **No move history.** The network sees only the position: stones, liberties, ko and superko, and whether the
@@ -42,7 +42,8 @@ progress, with standard errors, in points and Elo.
 
 **Human-friendly scoring for people, strict rules for itself.** When playing a person (`gtp
 --human-scoring`), it passes when a person would and proposes which stones are dead; the person can accept, or
-dispute and play on under strict Tromp-Taylor rules (`docs/ideas/human_scoring.md`). Self-play and the CGOS
+dispute and play on with Tromp-Taylor scoring, where everything left on the board counts
+(`docs/ideas/human_scoring.md`). Self-play and the CGOS
 bots never use this. This is new and has not been thoroughly tested yet.
 
 ## Status
