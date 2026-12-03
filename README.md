@@ -52,8 +52,8 @@ All training so far has run on a single GPU, an RTX 5080: self-play, training an
 
 - **9x9:** about 850 generations. Bots on [CGOS](https://www.yss-aya.com/cgos/) reached about 3,100 Elo
   (`dimwit-693`).
-- **13x13:** past generation 220 (about 18 minutes and 1,000 games per generation) and still improving slowly. `dimwit-57` was rated about 3,580 on 13x13 CGOS,
-  provisionally.
+- **13x13:** past generation 220 (about 18 minutes and 1,000 games per generation) and still improving slowly. `dimwit-57` is rated 3,573 (BayesElo, 100 games)
+  on 13x13 CGOS.
 - **Network:** 14 SwiGLU residual blocks, 128 channels, RMSNorm, about 3.6M parameters. Besides the move and
   the score distribution it predicts the final owner of every point and the opponent's likely reply.
 
