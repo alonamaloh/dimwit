@@ -949,7 +949,7 @@ def main():
             if args.swing_share > 0:
                 swings = run / "swings"
                 swings.mkdir(exist_ok=True)
-                pool, starts = [], {}
+                pool, family_starts = [], {}
                 # Families are traced over twice the pool's span, so an older ancestor still counts.
                 span = 2 * args.swing_generations if args.swing_family_cap > 0 else args.swing_generations
                 for g in range(max(0, generation - span + 1), generation + 1):
@@ -968,12 +968,12 @@ def main():
                             traced.write_text("".join(t + "\n" for t in swing_starts(source, g, lines)))
                         if traced.exists():
                             for line, start in zip(lines, traced.read_text().split("\n")[:-1]):
-                                starts.setdefault(line, start)
+                                family_starts.setdefault(line, start)
                 found_lines = len(pool)
                 pool = list(dict.fromkeys(pool))  # Each position once, however often it was found.
                 largest = dropped = None
                 if args.swing_family_cap > 0:
-                    capped, largest = cap_families(pool, starts, args.swing_family_cap)
+                    capped, largest = cap_families(pool, family_starts, args.swing_family_cap)
                     dropped, pool = len(pool) - len(capped), capped
                 surprising = max(1, int(args.branch_share * len(train_rows)))
                 target = round(args.swing_share / (1 - args.swing_share) * surprising) if pool else 0
