@@ -27,14 +27,16 @@ generation of 1,000 games takes about 18 minutes.
 ```
 
 Most of this is common practice. The table separates what we took from others from what we
-believe is our own.
+believe is our own. We checked the second list against the KataGo paper and source, Leela Zero,
+Leela Chess Zero and a web search (December 2026). Corrections are welcome.
 
 ## What everybody does
 
 | Technique | Where it comes from | dimwit's settings |
 |---|---|---|
 | Self-play with search, training on visit distributions and game results | AlphaGo Zero / AlphaZero | |
-| Generations, with a gate that compares the new network to the best one | AlphaGo Zero, Leela Zero | Our gate rule differs (below) |
+| Generations, with a gate that compares the new network to the best one | AlphaGo Zero, Leela Zero, KataGo | See below |
+| A gate that promotes unless the new network is clearly worse | Leela Chess Zero (2018: promote unless worse than −50 Elo) | Our test is in points (below) |
 | Playout cap randomization: a few positions get full searches and become training rows, the rest get cheap ones | KataGo | 25% at 400 visits, the rest at 80 |
 | Forced playouts and policy target pruning | KataGo | k_f = 2 |
 | Policy surprise weighting: sample positions more often when the network's policy was most wrong | KataGo | Half the weight by surprise |
@@ -44,14 +46,18 @@ believe is our own.
 | An averaged copy of the weights is exported | Common (KataGo uses stochastic weight averaging) | EMA, decay 0.999 |
 | SGD with momentum, learning-rate warm-up | Common | Nesterov 0.9, batch 512, LR 0.0125 |
 | Training a larger network on the same batches alongside the main one | KataGo | Optional (`--shadow-variant`) |
+| Self-play games started from chosen positions, with extra full searches after the start | KataGo (hint positions, chosen by hand) | See below for how ours are chosen |
+| Games scored exactly from the final board | KataGo (games end once everything is pass-alive) | Ours are played out completely (below) |
 
 ## What is specific to dimwit
 
 ### Pure score, played to the bitter end
 
 Self-play maximizes the expected final margin, not the chance of winning (see
-[search.md](search.md)). Games never resign and are played out under Tromp-Taylor rules until
-nothing is left to capture or fill. That costs time: 13x13 games average about 210 moves. In
+[search.md](search.md)). That objective is unusual, though not unheard of. Games never resign and
+are played out under Tromp-Taylor rules until nothing is left to capture or fill. KataGo also
+scores its games exactly, but it lets a game end once every point is settled, with no need to
+capture dead stones inside pass-alive territory. That costs time: 13x13 games average about 210 moves. In
 return, every target is exact. The final position scores itself, so the ownership of every point
 and the margin come straight from the board, with no dead-stone judgment and no resignation
 guesses. A game that reaches 3 moves per point is cut short and its positions left out. This
@@ -66,7 +72,7 @@ only the third line and above, so the opening isn't wasted on edge moves.
 
 ### A fail-safe gate, in points
 
-The gate plays 100 openings twice each, swapping colors, at 100 visits. The result is the mean
+The idea is Leela Chess Zero's. The details are ours. The gate plays 100 openings twice each, swapping colors, at 100 visits. The result is the mean
 margin in points, with its standard error. The candidate is promoted **unless it is worse by more
 than 2 standard errors**. A good-enough network moves on, so the ladder doesn't stall on noise,
 while a clearly broken one is caught. On 13x13 the gate has rejected 6 of 221 candidates.
@@ -86,8 +92,8 @@ per game, or +141 ± 38 Elo, since generation 31.
 random opening:
 
 - **Surprising positions.** The 2% of the latest generation's positions where the network's
-  policy disagreed most with its own search, measured by the KL divergence. KataGo also starts
-  games from earlier positions; our choice of which positions is our own.
+  policy disagreed most with its own search, measured by the KL divergence. KataGo weights
+  surprising positions in training. Starting new games from them is our addition.
 - **Score swings, for life and death.** These are half the start positions. They are positions
   just before a large, lasting misjudgment:
   - the search's score moved by at least 20 points between the median of three positions and
@@ -96,7 +102,10 @@ random opening:
   - the losing side's chain of at least 10 stones ended up the opponent's.
 
   These are mostly big groups whose life or death the network misjudged. Positions come from the
-  last 10 generations, and held-out games are excluded.
+  last 10 generations, and held-out games are excluded. KataGo can start games from positions
+  chosen by hand (hint positions), and KataGo's network was later trained on positions where
+  adversarial bots beat it ("positional adversarial training", 2024). We have not found another
+  engine that finds its own blunders automatically this way.
 - **A cap per family.** A blunder found in a game that itself started from a swing position
   belongs to that position's family. No family may make up more than 5% of the pool, so one
   stubborn blunder cannot take over.

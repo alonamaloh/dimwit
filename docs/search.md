@@ -15,16 +15,19 @@ These are standard in AlphaZero, Leela Zero or KataGo, and dimwit does them in t
 | Dirichlet noise on the root priors in self-play (total α 10.83, weight 0.25) | AlphaZero; total α scaled with the number of moves as in KataGo |
 | First-play urgency: unvisited moves start below the parent's value | Leela Zero, KataGo |
 | Forced playouts at a noised root (k_f = 2), then pruning them from the policy target | KataGo |
-| Policy softmax temperature for the priors | KataGo (at the root); dimwit applies it at every node |
+| Policy softmax temperature for the priors | KataGo (at the root), Leela Chess Zero (its policy softmax temperature) |
 | A random board symmetry for each network evaluation | AlphaGo Zero |
 | Tree reuse: the chosen move's subtree is kept for the next move | Standard |
 | Many leaves in flight at once, batched for the GPU, with several search threads on one tree | Standard (virtual loss in Leela Zero, KataGo) |
+| Counting in-flight descents in the visit counts without changing Q, instead of a virtual loss | WU-UCT (Liu et al., ICLR 2020) |
 | Early stop once the runner-up cannot catch the most visited move | Standard time management |
-| Exploration scaled by the spread of values below a node | KataGo has had a form of this since 2022 (cpuctUtilityStdev); see below |
+| Exploration scaled by the spread of utility below a node | KataGo (`cpuctUtilityStdevPrior`, `cpuctUtilityStdevScale`, on by default in its configs); see below |
 
 ## What is specific to dimwit
 
-As far as we know, these differ from the engines above.
+We checked these against the KataGo paper and source, Leela Zero, Leela Chess Zero and a web search
+(December 2026). Where we found prior work, we say so below. Not finding something is not proof
+that it is new, so corrections are welcome.
 
 ### It maximizes points, with values in points
 
@@ -35,7 +38,9 @@ is worth its exact margin.
 
 Self-play and the training ladder maximize this margin alone. Engines trained by self-play usually
 maximize the chance of winning. KataGo adds a score term to that, but winning stays its main
-objective.
+objective. SAI pushes for bigger wins with artificial bonus points, and score as a reward has been
+studied (Pasqualini et al., "Score vs. Winrate in Score-Based Games", 2022). Deriving the value from
+summed ownership, with no value head, is the part we have not seen elsewhere.
 
 Programs that play against others (`gtp`, `match`) can also value winning:
 
@@ -70,15 +75,17 @@ everywhere. The ladder uses k = 3.5 (2.5 before generation 55, and still the eng
 tuning matches. First-play urgency
 is measured in the same units (0.5 σ below the parent).
 
-KataGo has a related option that scales its exploration by the observed spread of utility. In
-dimwit this scaling is the main exploration rule rather than an adjustment, which a
-points-valued search needs.
+**This is not new.** KataGo scales its exploration by the observed standard deviation of utility
+in the same way (`cpuctUtilityStdevPrior`, `cpuctUtilityStdevScale`), and a 2025 paper studies the
+idea for MCTS in general ("Investigating Scale Independent UCT"). In dimwit the scaling is
+complete rather than partial, because its utility is in points, but the idea is KataGo's.
 
-### Priors softened at every node
+### Priors softened at every node, with a uniform share
 
-The priors are (1 − u) · softmax(logits / T) + u / (number of legal moves), at every node, not
-only the root. The ladder uses T = 1.4 and u = 2%. Self-play then keeps reading moves the network
-dismisses, which matters for life-and-death moves the network has not learned yet.
+The priors are (1 − u) · softmax(logits / T) + u / (number of legal moves), at every node. The
+ladder uses T = 1.4 and u = 2%. Self-play then keeps reading moves the network dismisses, which
+matters for life-and-death moves the network has not learned yet. A policy temperature is common
+(see above). We have not seen the uniform share elsewhere, but it is a small change.
 
 ### Passing and the end of the game
 
@@ -95,9 +102,9 @@ dismisses, which matters for life-and-death moves the network has not learned ye
 
 ### Parallel search details
 
-- **A reservation raises the visit counts but leaves Q alone.** A thread descending through a node
-  reserves its path for the leaf it submits. That raises the exploration denominators but does
-  not change the mean value, which a "virtual loss" would. We call it a virtual mean.
+- **A reservation raises the visit counts but leaves Q alone** (as in WU-UCT, above). A thread
+  descending through a node reserves its path for the leaf it submits. That raises the
+  exploration denominators but does not change the mean value, which a "virtual loss" would.
 - **Threads wait for a pending best move.** If the best move is still waiting for its first
   evaluation, a thread waits for it instead of searching a worse move.
 - **Same choices as the sequential search.** With one thread, one leaf in flight and no random

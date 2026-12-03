@@ -29,9 +29,9 @@ last move was a pass. The same position always gets the same evaluation, however
 Python training code as a library) gives each chain's ladder status as input planes. Chain layers pass
 information along each chain and to its liberties, so the whole group shares what any of its stones knows.
 
-**Exploration scaled by uncertainty.** The search's exploration term is measured in standard deviations of
-the value at each node, in points, so the same constant works in a 2-point endgame and in a 40-point fight.
-Right after the opponent passes, ending the game is valued exactly.
+**Exact values at the end of the game.** Right after the opponent passes, the search values ending the game
+at its exact score and uses that as a floor, so a misjudged finished board cannot lead it astray. (Its
+exploration is scaled by the spread of values below each node, in points, as KataGo also does.)
 
 **It studies its own blunders.** Positions just before a large, lasting swing in the search's score, where a
 big group was lost, become start positions for later self-play, with deep searches (4,000 visits) for the
@@ -42,9 +42,10 @@ correctly at 4,000 visits from 32 to about 41.
 **One network for every board size.** Nothing in it depends on the board size. The 13x13 ladder started from
 the 9x9 network instead of from scratch, and the 13x13 network plays 19x19 without ever having seen it.
 
-**Careful measurement.** A new network replaces the old one unless a 200-game gate shows it is worse, and
-every ten generations a 1,600-game match against the network of ten generations before measures real
-progress, with standard errors, in points and Elo.
+**Careful measurement.** A new network replaces the old one unless a 200-game gate shows it is worse in
+points (the idea of a fail-safe gate comes from Leela Chess Zero). Every ten generations a 1,600-game match
+against the network of ten generations before measures real progress, with standard errors, in points and
+Elo.
 
 **Human-friendly scoring for people, strict rules for itself.** When playing a person (`gtp
 --human-scoring`), it passes when a person would and proposes which stones are dead; the person can accept, or
