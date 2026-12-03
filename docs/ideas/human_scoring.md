@@ -1,4 +1,4 @@
-# Idea: human-style passing and scoring for the play page (saved 2026-12-02, not implemented)
+# Human-style passing and scoring for the play page (idea saved 2026-12-02; implemented the same day)
 
 ## Problem
 The engine's search scores finished games by strict Tromp-Taylor (`Utility::terminal` uses `game.final_score()`:
@@ -34,3 +34,19 @@ back, correctly under Tromp-Taylor (B+20); the page then removed its stones and 
 
 ## Simpler alternative
 Make the page strict Tromp-Taylor (no dead-stone removal at all), matching the engine exactly.
+
+## As implemented (2026-12-02)
+- gtp `--human-scoring 1` and `dimwit-human_scoring on|off`: before each search the engine marks the chains
+  final_status_list would call dead (root ownership over all symmetries) and the search scores finished games
+  with them removed (`Board::area_score(owner, removed)`, `Utility::dead`), with a 0.5-point pass bonus for
+  whoever ends the game (margin only, never the win). The tree resets only when the marking changes.
+- The search alone did not pass: the policy, trained on strict Tromp-Taylor games, gives a pass almost no prior
+  with dead stones on the board, so it was never visited. Hence a check after the search: right after the
+  opponent's pass, pass when ending the game (exact, dead removed, plus the bonus) is worth at least the chosen
+  move (`ParallelSearch::move_value`).
+- play_server.py (`--human-scoring 1`, the default): after two passes with stones marked dead, the page shows
+  them with Accept and Dispute. Dispute takes the two passes back, switches the engine to strict scoring and plays
+  on; two passes then end the game under strict Tromp-Taylor.
+- Checked with the 9x9 network after Black's pass: a dead black stone in White's area (strict: captures; human:
+  passes), a settled board (strict: plays on in its own area; human: passes), a black group judged alive (both
+  keep playing).

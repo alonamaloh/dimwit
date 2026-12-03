@@ -2,7 +2,7 @@
 
 const COLUMNS = "ABCDEFGHJKLMNOPQRST";
 const SVG = "http://www.w3.org/2000/svg";
-const MARGIN = 7;
+let MARGIN = 7;           // Set per board size by layout(): room for the labels outside the edge stones.
 const STARS = {
   9: ["C3", "G3", "E5", "C7", "G7"],
   13: ["D4", "K4", "G7", "D10", "K10"],
@@ -11,6 +11,20 @@ const STARS = {
 
 let N = 13;               // The board size, from the server.
 let STEP = (100 - 2 * MARGIN) / (N - 1);
+const STONE_RADIUS = 0.47;  // In steps.
+const LABEL_BAND = 3.2;     // Room for a label between the edge stones and the side of the board.
+
+// The margin holds half an edge stone plus the label band, so edge stones never cover the labels (on
+// 9x9 the stones are big); never narrower than 7, the margin 13x13 and 19x19 always had.
+function layout() {
+  MARGIN = Math.max(7, (50 + LABEL_BAND * (N - 1)) / N);
+  STEP = (100 - 2 * MARGIN) / (N - 1);
+}
+
+// The labels sit in the middle of the free band between the edge stones and the side.
+function labelOffset() {
+  return (MARGIN - STONE_RADIUS * STEP) / 2;
+}
 
 let state = null;
 let waiting = false;      // A request from this page is in flight.
@@ -28,7 +42,7 @@ const $ = (id) => document.getElementById(id);
 function setState(data) {
   state = data;
   N = data.size;
-  STEP = (100 - 2 * MARGIN) / (N - 1);
+  layout();
   const key = JSON.stringify(data.moves);
   if (key !== historyKey) {
     historyKey = key;
@@ -91,7 +105,8 @@ function tryMove(index) {
 }
 
 function myTurn() {
-  return Boolean(state) && !state.over && !state.busy && !waiting && state.to_move === state.human;
+  return Boolean(state) && !state.over && !state.scoring && !state.busy && !waiting &&
+    state.to_move === state.human;
 }
 
 function point(index) {
@@ -115,8 +130,8 @@ function drawBoard() {
     const c = MARGIN + i * STEP;
     element("line", { class: "grid", x1: MARGIN, y1: c, x2: 100 - MARGIN, y2: c }, svg);
     element("line", { class: "grid", x1: c, y1: MARGIN, x2: c, y2: 100 - MARGIN }, svg);
-    element("text", { class: "coord", x: c, y: MARGIN / 2 - 0.4 }, svg).textContent = COLUMNS[i];
-    element("text", { class: "coord", x: MARGIN / 2 - 0.8, y: c }, svg).textContent = String(N - i);
+    element("text", { class: "coord", x: c, y: labelOffset() }, svg).textContent = COLUMNS[i];
+    element("text", { class: "coord", x: labelOffset(), y: c }, svg).textContent = String(N - i);
   }
   for (const star of STARS[N] || []) {
     const [x, y] = point(toIndex(star));
@@ -145,7 +160,7 @@ function drawBoard() {
     const [x, y] = point(index);
     const classes = ["stone", `stone-${color}`];
     if (dead.has(index)) classes.push("dead");
-    element("circle", { class: classes.join(" "), cx: x, cy: y, r: STEP * 0.47 }, svg);
+    element("circle", { class: classes.join(" "), cx: x, cy: y, r: STEP * STONE_RADIUS }, svg);
     if (dead.has(index)) {
       const d = STEP * 0.2;
       element("line", { class: "cross", x1: x - d, y1: y - d, x2: x + d, y2: y + d }, svg);
@@ -174,7 +189,7 @@ function drawGhost(ghost) {
   ghost.replaceChildren();
   if (hoverIndex === null || !myTurn() || !tryMove(hoverIndex)) return;  // The position may have changed.
   const [x, y] = point(hoverIndex);
-  element("circle", { class: `stone stone-${state.human} ghost`, cx: x, cy: y, r: STEP * 0.47 }, ghost);
+  element("circle", { class: `stone stone-${state.human} ghost`, cx: x, cy: y, r: STEP * STONE_RADIUS }, ghost);
 }
 
 function setHover(index, ghost) {
@@ -225,6 +240,8 @@ function render() {
     status.classList.add("error");
   } else if (state.over) {
     status.textContent = `Game over: ${resultText(state.result)}`;
+  } else if (state.scoring) {
+    status.textContent = `Both passed. With the × stones dead: ${resultText(state.proposed)}`;
   } else if (thinking) {
     status.textContent = "dimwit is thinking…";
     status.classList.add("thinking");
@@ -254,9 +271,15 @@ function render() {
   $("captures").textContent =
     `Captures: Black ${captures.B}, White ${captures.W}. You are ${colorName(state.human)}; ` +
     `dimwit is ${colorName(engine)}.`;
-  if (state.over && state.result && !state.result.endsWith("R")) {
+  if (state.scoring) {
+    $("captures").textContent += " dimwit counts the stones marked × as dead. Accept to end the game, or " +
+      "dispute to play on: then everything left on the board counts (strict Tromp-Taylor), so capture " +
+      "what is dead.";
+  } else if (state.over && state.result && !state.result.endsWith("R") && state.dead && state.dead.length) {
     $("captures").textContent += " Stones marked × were counted as dead.";
   }
+  $("scoring").hidden = !state.scoring;
+  $("accept").disabled = $("dispute").disabled = !state.scoring || state.busy || waiting;
 
   $("pass").disabled = !myTurn();
   $("undo").disabled = state.busy || waiting || !state.moves.some(([color]) => color === state.human);
@@ -264,7 +287,10 @@ function render() {
   $("territory").disabled = !state.ownership;
   $("new-black").disabled = $("new-white").disabled = state.busy || waiting;
   $("note").textContent =
-    `${N}×${N}, komi ${state.komi}, area scoring. dimwit thinks about ${state.seconds} seconds per move.`;
+    `${N}×${N}, komi ${state.komi}, area scoring` +
+    (state.strict ? " (strict Tromp-Taylor: stones on the board at the end count)" :
+     "; after two passes you accept or dispute the dead stones") +
+    `. dimwit thinks about ${state.seconds} seconds per move.`;
 }
 
 async function request(path, body) {
@@ -324,6 +350,8 @@ async function poll() {
   }
 }
 
+$("accept").addEventListener("click", () => request("/api/accept"));
+$("dispute").addEventListener("click", () => request("/api/dispute"));
 $("pass").addEventListener("click", () => { pendingMove = "pass"; request("/api/move", { move: "pass" }); });
 $("undo").addEventListener("click", () => request("/api/undo"));
 $("resign").addEventListener("click", () => {

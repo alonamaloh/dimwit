@@ -2,6 +2,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <stdexcept>
+#include <utility>
 #include <random>
 #include <vector>
 
@@ -255,7 +258,52 @@ void test_forced_playouts() {
               read, plain_read, pruned_sum, raw_sum);
 }
 
+// Human-style scoring: finished games are scored with the marked stones removed, and the player
+// who ends the game gets the pass bonus in the margin only, never in who wins.
+void test_human_scoring_terminal() {
+  Game g(5, 0.0);
+  for (auto [x, y] : {std::pair{1, 0}, {3, 0}, {1, 1}, {3, 1}, {1, 2}, {3, 2}, {1, 3}, {3, 3}, {1, 4}, {3, 4}}) {
+    CHECK(g.play(make_point(x, y)));
+  }
+  CHECK(g.play(kPass));
+  CHECK(g.play(make_point(0, 0)));  // White's dead stone in Black's area.
+  CHECK(g.play(kPass));
+  CHECK(g.play(kPass));
+  CHECK(g.is_over() && g.to_move() == kBlack);
+
+  search::Utility strict(0, 0, 0);
+  CHECK(std::fabs(strict.terminal(g) - -6) < 1e-6);
+  CHECK(std::fabs(strict.terminal(g, -1) - -6) < 1e-6);  // No bonus unless set.
+
+  search::Utility human(0, 0, 0);
+  auto dead = std::make_shared<PointMask>();
+  dead->fill(0);
+  (*dead)[make_point(0, 0)] = kWhite;
+  human.dead = dead;
+  human.pass_bonus = 0.5;
+  human.check();
+  CHECK(std::fabs(human.terminal(g) - 0) < 1e-6);
+  CHECK(std::fabs(human.terminal(g, -1) - -0.5) < 1e-6);  // White ended it: White's bonus.
+  CHECK(std::fabs(human.terminal(g, +1) - 0.5) < 1e-6);
+
+  search::Utility wins(20, 4, 0);  // The bonus never turns a draw into a win.
+  wins.dead = dead;
+  wins.pass_bonus = 0.5;
+  CHECK(std::fabs(wins.terminal(g, +1) - 0.5f * 4 / 24) < 1e-6);
+
+  search::Utility bad(0, 0, 0);
+  bad.pass_bonus = 1;  // A whole point is real area.
+  bool threw = false;
+  try {
+    bad.check();
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+
 int main() {
+  test_human_scoring_terminal();
   test_prior_temperature_and_mixing();
   test_tree_invariants();
   test_takes_big_capture();

@@ -90,3 +90,4 @@ button {
 button:disabled { opacity: 0.45; }
 button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .note { margin-top: 16px; font-size: 0.85rem; color: var(--muted); }
+[hidden] { display: none !important; }

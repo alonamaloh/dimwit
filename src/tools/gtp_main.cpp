@@ -32,7 +32,9 @@ const char* const kUsage =
     "  standard deviations, scaled by the square root of the visited prior\n"
     "  [--ponder 0]  keep searching while the opponent thinks. Needs a clock and no --visits\n"
     "  [--analysis-dir DIR]  record each game's analysis for python/tools/watch.py\n"
-    "  [--send-analysis 0]  offer cgos-genmove_analyze, which publishes the analysis on CGOS\n";
+    "  [--send-analysis 0]  offer cgos-genmove_analyze, which publishes the analysis on CGOS\n"
+    "  [--human-scoring 0]  for play against people: score finished games with the stones the\n"
+    "  network judges dead removed, and pass on ties (dimwit-human_scoring on|off toggles it)\n";
 
 }  // namespace
 
@@ -93,6 +95,7 @@ int main(int argc, char** argv) {
     take("ponder", [&](const std::string& v) { options.ponder = v != "0"; });
     take("analysis-dir", [&](const std::string& v) { options.analysis_dir = v; });
     take("send-analysis", [&](const std::string& v) { options.send_analysis = v != "0"; });
+    take("human-scoring", [&](const std::string& v) { options.human_scoring = v != "0"; });
     take("threads", [&](const std::string& v) { options.parallel.threads = std::stoi(v); });
     take("inflight", [&](const std::string& v) { options.parallel.inflight = std::stoi(v); });
     take("inflight-scale", [&](const std::string& v) { options.parallel.inflight_scale = std::stod(v); });

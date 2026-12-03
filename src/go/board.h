@@ -53,7 +53,9 @@ class Board {
 
   // Black area minus white area under Tromp-Taylor rules, before komi.
   // If owner is given, it receives +1 (Black), -1 (White) or 0 per point.
-  int area_score(std::array<int8_t, kNumPoints>* owner = nullptr) const;
+  // With removed, a stone counts as gone when removed[p] holds its color (stones agreed dead, for
+  // human-style scoring); every other stone stays, as Tromp-Taylor has it.
+  int area_score(std::array<int8_t, kNumPoints>* owner = nullptr, const PointMask* removed = nullptr) const;
 
  private:
   int size_;
@@ -103,8 +105,10 @@ class Game {
   // Lists the legal board moves (pass excluded) and fills the superko mask.
   void classify_moves(std::vector<Point>& legal, PointMask& superko) const;
 
-  // Positive means Black is ahead.
-  double final_score() const { return board_.area_score() - komi_; }
+  // Positive means Black is ahead. removed: as in Board::area_score.
+  double final_score(const PointMask* removed = nullptr) const {
+    return board_.area_score(nullptr, removed) - komi_;
+  }
 
  private:
   Board board_;

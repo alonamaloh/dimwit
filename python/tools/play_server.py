@@ -159,7 +159,8 @@ class Game:
         self.lock = threading.Lock()
         command = [str(args.binary), "--weights", str(args.weights), "--size", str(N), "--komi", f"{args.komi:g}",
                    "--win-weight", f"{args.win_weight:g}", "--seed", "1", "--move-seconds", f"{args.seconds:g}",
-                   "--send-analysis", "1", "--quiet", "1", *args.engine_flags.split()]
+                   "--send-analysis", "1", "--quiet", "1", "--human-scoring", "1" if args.human_scoring else "0",
+                   *args.engine_flags.split()]
         self.engine = Gtp(command)
         self.check(self.engine.ask(f"boardsize {N}"))
         self.snapshot = {}
@@ -208,11 +209,16 @@ class Game:
             "to_move": self.to_move(), "moves": [list(m) for m in self.moves], "board": "".join(board),
             "last": moves[-1] if moves else None, "captures": captures, "busy": busy, "over": self.over,
             "result": self.result, "dead": self.dead, "estimate": self.estimate, "ownership": self.ownership,
-            "error": error,
+            "scoring": self.scoring, "proposed": self.proposed, "strict": self.strict, "error": error,
         }
 
     def start(self, human):
         self.human, self.moves, self.over, self.result, self.dead = human, [], False, None, []
+        # After two passes with stones marked dead, the human accepts or disputes the marking
+        # (scoring). A dispute takes the two passes back and plays on under strict Tromp-Taylor.
+        self.scoring, self.proposed, self.strict = False, None, not self.args.human_scoring
+        if self.args.human_scoring:
+            self.check(self.engine.ask("dimwit-human_scoring on"))
         self.notes, self.started = {}, time.time()  # notes: the engine's estimate, by move number.
         self.estimate = self.ownership = None
         self.check(self.engine.ask("clear_board"))
@@ -253,16 +259,52 @@ class Game:
         self.finish_if_over()
 
     def finish_if_over(self):
+        """After two passes: strict Tromp-Taylor once disputed (everything on the board counts);
+        otherwise the stones the engine judges dead are proposed for removal, for the human to accept."""
         if len(self.moves) >= 2 and self.moves[-1][1] == self.moves[-2][1] == "pass":
-            dead_text = self.check(self.engine.ask("final_status_list dead"))
-            self.dead = [to_vertex(to_index(v)) for v in dead_text.upper().split() if is_vertex(v)]
+            if self.strict:
+                self.dead = []
+            else:
+                dead_text = self.check(self.engine.ask("final_status_list dead"))
+                self.dead = [to_vertex(to_index(v)) for v in dead_text.upper().split() if is_vertex(v)]
             board, _ = replay(self.moves)
-            self.result, _ = area_result(board, self.args.komi, [to_index(v) for v in self.dead])
-            self.over = True
+            result, _ = area_result(board, self.args.komi, [to_index(v) for v in self.dead])
+            if self.dead:
+                self.scoring, self.proposed = True, result
+            else:
+                self.over, self.result = True, result
+
+    def accept(self):
+        if not self.scoring:
+            return "There is nothing to accept."
+        self.scoring, self.over, self.result = False, True, self.proposed
+        return None
+
+    def dispute(self):
+        """Takes back the two passes and plays on under strict Tromp-Taylor: dead stones must now be
+        captured, since everything left on the board counts."""
+        if not self.scoring:
+            return "There is nothing to dispute."
+        self.scoring, self.proposed, self.strict, self.dead = False, None, True, []
+        self.moves = self.moves[:-2]
+        self.notes = {i: n for i, n in self.notes.items() if i < len(self.moves)}
+        if self.moves:
+            index = len(self.moves) - 1
+            text = "Dead stones disputed after two passes; play resumed under strict Tromp-Taylor."
+            self.notes[index] = (self.notes[index] + ". " if self.notes.get(index) else "") + text
+        self.check(self.engine.ask("dimwit-human_scoring off"))
+        self.check(self.engine.ask("clear_board"))
+        for color, move in self.moves:
+            self.check(self.engine.ask(f"play {color.lower()} {move}"))
+        if self.to_move() != self.human:
+            self.engine_move()
+        return None
 
     def play(self, move):
         if self.over:
             return "The game is over."
+        if self.scoring:
+            return "Accept or dispute the dead stones first."
         if self.to_move() != self.human:
             return "It is not your turn."
         ok, text = self.engine.ask(f"play {self.human.lower()} {move}")
@@ -283,6 +325,7 @@ class Game:
                 break
         self.notes = {i: n for i, n in self.notes.items() if i < len(self.moves)}
         self.over, self.result, self.dead = False, None, []
+        self.scoring, self.proposed = False, None
         self.estimate = self.ownership = None
         self.check(self.engine.ask("clear_board"))
         for color, move in self.moves:
@@ -293,6 +336,7 @@ class Game:
         if self.over:
             return "The game is over."
         self.over, self.result = True, f"{'W' if self.human == 'B' else 'B'}+R"
+        self.scoring, self.dead = False, []
         return None
 
 
@@ -362,6 +406,10 @@ class Handler(BaseHTTPRequestHandler):
                 error = game.undo()
             elif path == "/api/resign":
                 error = game.resign()
+            elif path == "/api/accept":
+                error = game.accept()
+            elif path == "/api/dispute":
+                error = game.dispute()
             else:
                 return self.send(HTTPStatus.NOT_FOUND, {"error": "not found"})
             game.publish(error=error)
@@ -385,6 +433,9 @@ def main():
     parser.add_argument("--win-weight", type=float, default=20)
     parser.add_argument("--seconds", type=float, default=5)
     parser.add_argument("--engine-flags", default="--policy-temperature 1.4 --uniform-prior 0.02")
+    parser.add_argument("--human-scoring", type=int, default=1,
+                        help="1: the engine passes when people would, and after two passes the human accepts "
+                             "or disputes the dead stones; 0: strict Tromp-Taylor throughout")
     args = parser.parse_args()
     N = args.size
     Handler.game = Game(args)

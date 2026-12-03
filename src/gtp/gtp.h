@@ -50,6 +50,11 @@ struct Options {
   std::string analysis_dir;
   // Offers cgos-genmove_analyze, so that the CGOS client publishes the analysis with each move.
   bool send_analysis = false;
+  // Human-style scoring, for play against people (never self-play or CGOS): the search scores a
+  // finished game with the stones the network judges dead removed, as final_status_list reports
+  // them, and passing wins ties, so the engine passes when people would instead of capturing
+  // stones both sides count as dead. Toggled during a game by dimwit-human_scoring on|off.
+  bool human_scoring = false;
   search::Params search;
   search::ParallelConfig parallel;
 };
@@ -78,6 +83,10 @@ class Engine {
   Reply dispatch(const std::string& command, const std::vector<std::string>& args);
   Reply cmd_boardsize(const std::vector<std::string>& args);
   Reply cmd_komi(const std::vector<std::string>& args);
+  Reply cmd_human_scoring(const std::vector<std::string>& args);
+  // With human scoring, marks the chains the network now judges dead, for the search's scoring
+  // of finished games. Resets the search tree only when the marking changes.
+  void update_dead_stones();
   Reply cmd_play(const std::vector<std::string>& args);
   Reply cmd_genmove(const std::vector<std::string>& args, bool commit, bool with_analysis = false);
   Reply cmd_time_settings(const std::vector<std::string>& args);
@@ -128,6 +137,8 @@ class Engine {
   Options options_;
   int n_;
   double komi_;
+  // The stones human scoring removes from finished games (human_scoring only).
+  std::shared_ptr<const go::PointMask> dead_;
   go::Game game_;
   std::unique_ptr<search::ParallelSearch> search_;
   std::vector<std::pair<go::Color, go::Point>> history_;

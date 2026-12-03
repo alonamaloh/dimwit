@@ -14,15 +14,17 @@ constexpr double kForcedBonus = 1e12;
 
 }  // namespace
 
-float Utility::terminal(const go::Game& game) const {
-  const double black = game.final_score();
+float Utility::terminal(const go::Game& game, int ender) const {
+  const double black = game.final_score(dead.get());
   const double margin = game.to_move() == go::kBlack ? black : -black;
   const double after_komi = margin - komi_for(game.to_move());
-  return value(margin, after_komi > 0 ? 1.0 : after_komi < 0 ? -1.0 : 0.0);
+  // The bonus moves the margin only, never who wins.
+  return value(margin + ender * pass_bonus, after_komi > 0 ? 1.0 : after_komi < 0 ? -1.0 : 0.0);
 }
 
 void Utility::check() const {
   if (!(win_weight >= 0) || !std::isfinite(win_weight) || !std::isfinite(komi) ||
+      !(pass_bonus >= 0 && pass_bonus < 1) ||
       (win_weight > 0 && !(scale > 0 && std::isfinite(scale)))) {
     throw std::invalid_argument("invalid search utility");
   }
@@ -208,7 +210,7 @@ bool Search::next_leaf() {
       if (node.num_edges == 0) {
         if (leaf_game_.is_over()) {
           node.terminal = true;
-          node.net_value = utility_.terminal(leaf_game_);
+          node.net_value = utility_.terminal(leaf_game_, -1);
           reached_terminal = true;
           break;
         }
@@ -248,7 +250,7 @@ void Search::apply_evaluation(const float* policy, const uint16_t* symmetry, flo
   // Right after a pass, the player to move can end the game by passing at its exact result, so the
   // position is worth at least that much to them.
   float value = utility_.value(score, win);
-  if (leaf_game_.previous_was_pass()) value = std::max(value, utility_.terminal(leaf_game_));
+  if (leaf_game_.previous_was_pass()) value = std::max(value, utility_.terminal(leaf_game_, +1));
 
   Node& node = nodes_[id];
   node.first_edge = static_cast<uint32_t>(edges_.size());
@@ -378,7 +380,7 @@ bool Search::validate_node(uint32_t id, const go::Game& game, double& sum_square
   if (node.visits == 0) return false;
   double total = 0;
   if (node.terminal) {
-    if (!game.is_over() || node.net_value != utility_.terminal(game)) return false;
+    if (!game.is_over() || node.net_value != utility_.terminal(game, -1)) return false;
     total = static_cast<double>(node.visits) * node.net_value;
     sum_squares = static_cast<double>(node.visits) * node.net_value * node.net_value;
   } else {

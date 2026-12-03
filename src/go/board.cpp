@@ -174,7 +174,12 @@ int Board::play(Point p, Color c) {
   return captured;
 }
 
-int Board::area_score(std::array<int8_t, kNumPoints>* owner) const {
+int Board::area_score(std::array<int8_t, kNumPoints>* owner, const PointMask* removed) const {
+  // The color a point counts as: its stone, unless that stone is marked removed.
+  const auto color_at = [&](Point p) {
+    const Color c = color_[p];
+    return removed && (c == kBlack || c == kWhite) && (*removed)[p] == c ? kEmpty : c;
+  };
   int score = 0;
   if (owner) owner->fill(0);
   std::array<bool, kNumPoints> visited{};
@@ -183,7 +188,7 @@ int Board::area_score(std::array<int8_t, kNumPoints>* owner) const {
   for (int y = 0; y < size_; ++y) {
     for (int x = 0; x < size_; ++x) {
       const Point start = make_point(x, y);
-      const Color c = color_[start];
+      const Color c = color_at(start);
       if (c != kEmpty) {
         const int sign = c == kBlack ? 1 : -1;
         score += sign;
@@ -200,7 +205,7 @@ int Board::area_score(std::array<int8_t, kNumPoints>* owner) const {
         region[count++] = s;
         for (int d : kDirs) {
           const Point q = static_cast<Point>(s + d);
-          const Color cq = color_[q];
+          const Color cq = color_at(q);
           if (cq == kBlack) touches_black = true;
           if (cq == kWhite) touches_white = true;
           if (cq == kEmpty && !visited[q]) {

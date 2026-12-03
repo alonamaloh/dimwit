@@ -36,8 +36,9 @@ constexpr const char* kCommands[] = {
     "quit",             "boardsize",     "clear_board", "komi",        "play",
     "genmove",          "reg_genmove",   "undo",      "showboard",     "final_score",
     "final_status",     "final_status_list", "time_settings", "time_left", "cgos-gameover",
-    "cgos-opponent_name", "cgos-opponent_rating",
+    "cgos-opponent_name", "cgos-opponent_rating", "dimwit-human_scoring",
 };
+constexpr double kHumanPassBonus = 0.5;  // Points: passing wins ties, never a real point of area.
 
 // Analysis is a diagnostic: a failure in it must never cost a move.
 template <class Work>
@@ -293,7 +294,47 @@ void Engine::stop_pondering() {
 }
 
 search::Utility Engine::utility() const {
-  return search::Utility{options_.win_weight, backend_.win_scale(), komi_};
+  search::Utility u{options_.win_weight, backend_.win_scale(), komi_};
+  if (options_.human_scoring) {
+    u.dead = dead_;
+    u.pass_bonus = kHumanPassBonus;
+  }
+  return u;
+}
+
+void Engine::update_dead_stones() {
+  const std::vector<float> ownership = black_ownership();
+  auto mask = std::make_shared<go::PointMask>();
+  mask->fill(0);
+  const go::Board& board = game_.board();
+  for (int y = 0; y < n_; ++y) {
+    for (int x = 0; x < n_; ++x) {
+      const go::Point p = go::make_point(x, y);
+      const go::Color c = board.color(p);
+      if (c == go::kEmpty || board.chain_head(p) != p || !chain_is_dead(ownership, p)) continue;
+      go::Point s = p;
+      do {
+        (*mask)[s] = c;
+        s = board.next_in_chain(s);
+      } while (s != p);
+    }
+  }
+  if (dead_ && *dead_ == *mask) return;
+  dead_ = std::move(mask);
+  search_->set_utility(utility());
+  search_->set_root(game_);
+}
+
+Engine::Reply Engine::cmd_human_scoring(const std::vector<std::string>& args) {
+  if (args.size() != 1 || (args[0] != "on" && args[0] != "off")) return {false, "syntax error"};
+  const bool on = args[0] == "on";
+  if (on != options_.human_scoring) {
+    options_.human_scoring = on;
+    dead_.reset();
+    search_->set_utility(utility());
+    search_->set_root(game_);
+  }
+  return {true, ""};
 }
 
 void Engine::reset(int n) {
@@ -420,6 +461,7 @@ Engine::Reply Engine::dispatch(const std::string& command, const std::vector<std
   if (command == "final_score") return cmd_final_score();
   if (command == "final_status") return cmd_final_status(args);
   if (command == "final_status_list") return cmd_final_status_list(args);
+  if (command == "dimwit-human_scoring") return cmd_human_scoring(args);
   if (command == "time_settings") return cmd_time_settings(args);
   if (command == "time_left") return cmd_time_left(args);
   if (command == "cgos-gameover") {  // Being a command, it also ends pondering.
@@ -496,6 +538,7 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
 
   const auto started = std::chrono::steady_clock::now();
   try {
+    if (options_.human_scoring) update_dead_stones();
     const TimeBudget budget = time_budget(*color);
     int visits = options_.visits;
     if (visits == 0) {
@@ -512,7 +555,14 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
     }
     throw;
   }
-  const go::Point move = search_->choose_move();
+  go::Point move = search_->choose_move();
+  // Human scoring: after the opponent's pass, end the game when that is worth at least the
+  // searched move. Ending is exact (the dead stones removed, plus the pass bonus), and the search
+  // rarely visits a pass the policy learned never to play with dead stones on the board.
+  if (options_.human_scoring && game_.previous_was_pass() && move != go::kPass) {
+    const double chosen = search_->move_value(move);
+    if (!(utility().terminal(game_, +1) < chosen)) move = go::kPass;
+  }
   search::SearchAnalysis analysis;
   if (options_.parallel.track_analysis) best_effort([&] { analysis = search_->analyze(kAnalysisMoves); });
   const double seconds =

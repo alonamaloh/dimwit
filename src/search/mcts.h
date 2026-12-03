@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <random>
 #include <vector>
 
@@ -33,9 +34,20 @@ namespace search {
 // and the search constants need no change. K = 0 is the pure score search. The margin
 // here is raw area: komi only moves it by a constant, but it decides who wins.
 struct Utility {
+  Utility() = default;
+  // K, C and komi; human scoring (dead, pass_bonus) is set on the result when wanted.
+  Utility(double k, double c, double komi_points) : win_weight(k), scale(c), komi(komi_points) {}
+
   double win_weight = 0;  // K
   double scale = 0;       // C. Must be positive when K is.
   double komi = 0;
+  // Human-style scoring (play against people only; self-play and CGOS leave both unset):
+  // finished games are scored with these stones removed, as Board::area_score's removed.
+  std::shared_ptr<const go::PointMask> dead;
+  // Points added to the margin of whoever ends the game by passing, so that passing wins ties
+  // with moves that change nothing (capturing stones already counted dead). Below one point, so
+  // never worth a real point of area.
+  double pass_bonus = 0;
 
   bool values_wins() const { return win_weight > 0; }
   // Komi for the player to move: positive when they give it.
@@ -46,7 +58,9 @@ struct Utility {
     return static_cast<float>((margin + win_weight * win) * scale / (win_weight + scale));
   }
   // The exact result from the side to move: of a finished game, or if the game ended now.
-  float terminal(const go::Game& game) const;
+  // ender: +1 when the side to move would end the game by passing now, -1 when the other side
+  // just ended it, 0 for neither (pass_bonus goes to whoever ends it).
+  float terminal(const go::Game& game, int ender = 0) const;
   // Throws std::invalid_argument unless K, C and komi make sense.
   void check() const;
 };

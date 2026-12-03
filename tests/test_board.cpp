@@ -237,6 +237,22 @@ void test_rules() {
     CHECK(g.final_score() == 1.5);
     CHECK(!g.play(make_point(1, 1)));
   }
+  {  // Human-style scoring: removed stones count as empty, but only stones of the marked color.
+    Game g(5, 0.0);
+    play_all(g, {{1, 0}, {3, 0}, {1, 1}, {3, 1}, {1, 2}, {3, 2}, {1, 3}, {3, 3}, {1, 4}, {3, 4}});
+    CHECK(g.play(kPass));
+    CHECK(g.play(make_point(0, 0)));  // A white stone inside Black's area, dead to a human.
+    // Strict Tromp-Taylor: it stays. Black 5 stones; White 5 + 5 + 1; columns 0 and 2 neutral.
+    CHECK(g.final_score() == -6);
+    PointMask removed{};
+    removed[make_point(0, 0)] = kWhite;
+    CHECK(g.final_score(&removed) == 0);  // Column 0 becomes Black's: 10 each.
+    std::array<int8_t, kNumPoints> owner;
+    CHECK(g.board().area_score(&owner, &removed) == 0);
+    CHECK(owner[make_point(0, 0)] == 1 && owner[make_point(0, 4)] == 1);
+    removed[make_point(0, 0)] = kBlack;  // A mark of the other color removes nothing.
+    CHECK(g.final_score(&removed) == -6);
+  }
   {  // A move between passes resets the pass count.
     Game g(5, 0.5);
     CHECK(g.play(kPass));

@@ -299,7 +299,7 @@ struct ParallelSearch::Impl {
   bool values_wins() const { return utility.values_wins(); }
   double komi_for(go::Color mover) const { return utility.komi_for(mover); }
   float utility_value(double margin, double win) const { return utility.value(margin, win); }
-  float terminal_value(const go::Game& game) const { return utility.terminal(game); }
+  float terminal_value(const go::Game& game, int ender) const { return utility.terminal(game, ender); }
 
   // ---- Tree ----
 
@@ -623,13 +623,13 @@ struct ParallelSearch::Impl {
     const uint32_t id = path.back();
     Node& leaf = nodes[id];
     leaf.terminal = true;
-    leaf.net_value = terminal_value(game);
+    leaf.net_value = terminal_value(game, -1);  // The previous player's pass ended it.
     if (!cfg.track_analysis) {
       backup(path, leaf.net_value);
       return;
     }
     std::array<int8_t, go::kNumPoints> final_owner;
-    const int margin = game.board().area_score(&final_owner);
+    const int margin = game.board().area_score(&final_owner, utility.dead.get());
     int8_t* owner = analysis.owner(id);
     for (int y = 0; y < n; ++y) {
       for (int x = 0; x < n; ++x) {
@@ -926,7 +926,8 @@ struct ParallelSearch::Impl {
         cfg.random_symmetry ? symmetries.get(static_cast<int>(w.rng() % nn::kNumSymmetries)) : nullptr;
     nn::encode_raw(w.game, w.superko, r->symmetry, r->raw.data(), r->global, ladder_inputs);
     r->komi_for_mover = static_cast<float>(komi_for(w.game.to_move()));
-    r->pass_value = w.game.previous_was_pass() ? terminal_value(w.game) : -std::numeric_limits<float>::infinity();
+    r->pass_value =
+        w.game.previous_was_pass() ? terminal_value(w.game, +1) : -std::numeric_limits<float>::infinity();
     r->mover = w.game.to_move();
     r->path.swap(w.path);
     {
@@ -1137,7 +1138,7 @@ struct ParallelSearch::Impl {
     if (node_visits == 0 || node.pending.load() != 0) return false;
     double total = 0;
     if (node.terminal) {
-      if (!game.is_over() || node.net_value != terminal_value(game)) return false;
+      if (!game.is_over() || node.net_value != terminal_value(game, -1)) return false;
       total = static_cast<double>(node_visits) * node.net_value;
       sum_squares = static_cast<double>(node_visits) * node.net_value * node.net_value;
     } else {
@@ -1279,6 +1280,19 @@ void ParallelSearch::root_visit_counts(uint32_t* out) const {
     const uint32_t c = e.child.load(std::memory_order_relaxed);
     if (c != 0) out[go::point_index(e.move, s.n)] = s.nodes[c].visits.load(std::memory_order_relaxed);
   }
+}
+
+double ParallelSearch::move_value(go::Point move) const {
+  const Impl& s = *impl_;
+  const Node& root = s.nodes[0];
+  for (uint32_t i = 0; i < root.num_edges; ++i) {
+    const Edge& e = s.edges[root.first_edge + i];
+    if (e.move != move) continue;
+    const uint32_t c = e.child.load(std::memory_order_relaxed);
+    if (c == 0 || s.nodes[c].visits.load(std::memory_order_relaxed) == 0) break;
+    return -s.nodes[c].q.load(std::memory_order_relaxed);
+  }
+  return std::numeric_limits<double>::quiet_NaN();
 }
 
 go::Point ParallelSearch::choose_move() const {

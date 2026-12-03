@@ -135,6 +135,8 @@ class ParallelSearch {
   double root_value() const;
   void root_visit_counts(uint32_t* out) const;  // [n*n+1], pass last.
   go::Point choose_move() const;                // Most visits, then highest Q.
+  // A root move's searched value for the player to move, or NaN if it has no visits.
+  double move_value(go::Point move) const;
   const SearchStats& last_stats() const;
   // Needs ParallelConfig::track_analysis. Safe to call while run() is active on another
   // thread, but not during set_root, advance or set_utility.
