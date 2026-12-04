@@ -88,8 +88,11 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--held-max", type=int, default=HELD_MAX)
+    parser.add_argument("--bf16", action="store_true", help="bfloat16 autocast for the forward pass (as loop_replay.py)")
     args = parser.parse_args()
     globals()["HELD_MAX"] = args.held_max
+    if args.bf16:
+        T.AMP_DTYPE = torch.bfloat16  # Halves the activations; a 192-channel net at batch 512 needs it on 16 GB.
     args.out.mkdir(parents=True, exist_ok=True)
     device = torch.device(args.device)
     rng = np.random.default_rng(args.seed)
