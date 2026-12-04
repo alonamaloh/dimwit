@@ -40,7 +40,8 @@ descendants from taking over the pool. On a fixed set of 104 misjudged big group
 correctly at 4,000 visits from 32 to about 41.
 
 **One network for every board size.** Nothing in it depends on the board size. The 13x13 ladder started from
-the 9x9 network instead of from scratch, and the 13x13 network plays 19x19 without ever having seen it.
+the 9x9 network instead of from scratch, and the 13x13 network plays 19x19 without ever having seen it. Since
+December 2026 a single ladder trains one network on 13x13 and 9x9 games at once.
 
 **Careful measurement.** A new network replaces the old one unless a 200-game gate shows it is worse in
 points (the idea of a fail-safe gate comes from Leela Chess Zero). Every ten generations a 1,600-game match
@@ -57,12 +58,17 @@ bots never use this. This is new and has not been thoroughly tested yet.
 
 All training so far has run on a single GPU, an RTX 5080: self-play, training and every match.
 
-- **9x9:** about 850 generations. Bots on [CGOS](https://www.yss-aya.com/cgos/) reached about 3,100 Elo
-  (`dimwit-693`).
-- **13x13:** past generation 220 (about 18 minutes and 1,000 games per generation) and still improving slowly. `dimwit-57` is rated 3,573 (BayesElo, 100 games)
-  on 13x13 CGOS.
-- **Network:** 14 residual blocks (a 3x3 convolution and a SwiGLU MLP each), 128 channels, RMSNorm, chain layers
-  and global pooling, 3.7M parameters. [docs/architecture.md](docs/architecture.md) describes it in full.
+- **9x9:** 930 generations on its own ladder. Bots on [CGOS](https://www.yss-aya.com/cgos/) reached about 3,100
+  Elo (`dimwit-693`).
+- **13x13:** 278 generations on its own ladder (about 18 minutes and 1,000 games per generation).
+  `dimwit-57` is rated 3,573 (BayesElo, 100 games) on 13x13 CGOS.
+- **Both at once:** since 2026-12-04 a combined ladder (`python/mixed_ladder.py`) plays 500 13x13 games and
+  1,000 9x9 games every generation with one larger network. It started from a network trained offline on both
+  ladders' recent games, which beat the 13x13 ladder's best by 8 points per game and the 9x9 ladder's best by 2
+  at equal time. See [docs/training.md](docs/training.md#the-combined-ladder-since-december-2026).
+- **Network:** 14 residual blocks (a 3x3 convolution and a SwiGLU MLP each), RMSNorm, chain layers and global
+  pooling. The single-size ladders used 128 channels (3.7M parameters); the combined ladder uses 192.
+  [docs/architecture.md](docs/architecture.md) describes it in full.
 
 ## Layout
 
@@ -74,6 +80,7 @@ All training so far has run on a single GPU, an RTX 5080: self-play, training an
 | `src/selfplay/` | Self-play and engine-vs-engine matches |
 | `src/gtp/`, `src/tools/` | The GTP engine and command-line tools |
 | `python/train.py` | The training ladder: self-play, train, gate, repeat |
+| `python/mixed_ladder.py` | The combined ladder: the same loop for several board sizes and one network |
 | `python/gonet/` | Network definitions, data reading, targets |
 | `python/tools/` | Analysis and experiment tools, and the web page for playing the engine |
 | `web/play/` | That page's HTML and JavaScript |
@@ -119,3 +126,9 @@ python python/train.py --run runs/NAME --size 13 --games-per-gen 1000 ...
 The run directory holds the games, the networks and `metrics.jsonl`. `touch runs/NAME/STOP` stops it cleanly
 after the current generation, and running the same command again resumes it. `python python/train.py --help`
 lists the options.
+
+The combined ladder works the same way, with per-size options:
+
+```
+python python/mixed_ladder.py --run runs/NAME --init CHECKPOINT --sizes 13,9 --games 500,1000 ...
+```

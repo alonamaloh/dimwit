@@ -1,8 +1,11 @@
 # The network
 
-This describes the network the 13x13 ladder trains now. Its variant name is
+This describes the network the 13x13 ladder trained until 2026-12-04. Its variant name is
 `swiglu_b14_c128_h192_chain_reply_score_ladder_soft_m361` (`python/gonet/arch.py`). The same
-architecture, with a smaller score head, plays 9x9.
+architecture, with a smaller score head, plays 9x9. The combined ladder (13x13 and 9x9 together, see
+[training.md](training.md#the-combined-ladder-since-december-2026)) trains the same design 1.5 times wider:
+`swiglu_b14_c192_h288_chain_reply_score_ladder_soft_m361`, 192 channels and an MLP width of 288. The numbers
+below are for the 128-channel network.
 
 | | |
 |---|---|

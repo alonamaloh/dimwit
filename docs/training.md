@@ -1,7 +1,8 @@
 # The training ladder
 
-`python/train.py` runs the whole loop: self-play, training, a gate, and every ten generations a
-large match to measure progress. It runs unattended and can be resumed. Every generation is
+`python/train.py` runs the whole loop for one board size: self-play, training, a gate, and every ten
+generations a large match to measure progress. Since 2026-12-04, `python/mixed_ladder.py` runs the same loop
+for 13x13 and 9x9 at once with one network (see [The combined ladder](#the-combined-ladder-since-december-2026)). It runs unattended and can be resumed. Every generation is
 logged in `metrics.jsonl`. All of it, self-play included, runs on a single RTX 5080: a 13x13
 generation of 1,000 games takes about 18 minutes.
 
@@ -130,7 +131,55 @@ Because the network has no size-dependent layers, the 13x13 ladder started from 
 Only the score head's range grew, from ±81 to ±361. `python/tools/new_size_run.py` prepares such
 a start.
 
-## Settings of the 13x13 ladder
+## The combined ladder (since December 2026)
+
+Since 2026-12-04 one ladder trains a single network on 13x13 and 9x9 at once: `python/mixed_ladder.py`. It
+replaced the two single-size ladders, which ran `python/train.py` and stay as they were for reference.
+
+**How it started.** `python/tools/mixed_train.py` trained a larger network (14 blocks, 192 channels) offline on
+the saved games of the last 100 generations of the 13x13 ladder and the last 200 of the 9x9 ladder: half the
+batches of each size, about 4 samples per position, the learning rate falling from 0.0125 to 0.001 on a
+cosine. It took 5.2 hours. In 1,600-game matches it beat both ladders' best networks:
+
+| | Equal visits (100 each) | Equal time |
+|---|---|---|
+| 13x13, against the 13x13 ladder's best | +10.5 ± 0.5 points per game (69% wins) | +8.1 ± 0.6 (64.5%) |
+| 9x9, against the 9x9 ladder's best | +3.1 ± 0.3 (58%) | +2.3 ± 0.3 (54%) |
+
+It is only 1.29 times slower per game than the 128-channel network, so at equal time it got 311 visits
+against 400. It also judged more of the misjudged big groups correctly on both life-and-death collections. Part
+of the gain may come from the low final learning rate rather than the width; that was not separated.
+
+**How it differs from the single-size ladder.**
+
+- Every generation plays self-play games on each size with the best network: 500 games of 13x13 and 1,000 of
+  9x9, about the same number of positions of each.
+- Each size has its own replay buffer, held-out games, start positions and life-and-death thresholds, and its
+  own search settings (exploration 3.5 on 13x13, 2.5 on 9x9). Every training batch is one size, chosen half and
+  half.
+- The candidate is exported once per size, each file with its own C, and gated on both sizes. It is kept
+  unless the mean of the two margins is worse by more than 2 standard errors.
+- The progress checks run on each size, every 10 generations.
+- The learning rate is a constant 0.005, below the single-size ladders' 0.0125, to keep the benefit of the
+  offline run's low final rate.
+- At the start, each buffer was filled from the single-size ladder's newest games (32 generations of 13x13,
+  39 of 9x9, up to 2 million positions per size), so the new games replace them gradually.
+
+More sizes, such as 19x19, can be added with `--sizes`.
+
+## Settings of the combined ladder
+
+```
+python/mixed_ladder.py --run runs/mixed --init runs/mixed_c192/checkpoint.pt \
+  --seed-run 13:runs/main13:277 --seed-run 9:runs/main:929 \
+  --sizes 13,9 --games 500,1000 --shares 0.5,0.5 --lr 0.005 \
+  --exploration 3.5,2.5 --branch-fraction 0.1,0.2 --swing-points 20,10 --swing-chain 10,5
+```
+
+The other settings default to the 13x13 ladder's (below). `--init` and `--seed-run` matter only for the first
+generation. `touch runs/mixed/STOP` stops it after the current generation; the same command resumes it.
+
+## Settings of the 13x13 ladder (until 2026-12-04)
 
 ```
 python/train.py --run runs/main13 --size 13 --games-per-gen 1000 \
