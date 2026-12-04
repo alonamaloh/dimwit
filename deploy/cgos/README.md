@@ -35,6 +35,19 @@ SIZE=13 NET=net13_00056_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform
 
 Networks for 13x13, with the final-margin head for `--win-weight 20`:
 
+- `net13_c0_k20.bin` (bot dimwit-c0): 14 blocks, 192 channels. The combined ladder's starting network
+  (2026-12-04), trained offline on the 13x13 ladder's games of generations 178-277 and the 9x9 ladder's of
+  730-929 (python/tools/mixed_train.py), so the same file's weights also play 9x9. C = 4.017 at komi 7.5. In
+  1,600-game matches without the win head it beat the 13x13 ladder's best network after generation 277 by
+  +10.5 +/- 0.5 points per game at equal visits (100) and +8.1 +/- 0.6 at equal time (311 visits against 400;
+  it is about 1.3x slower per visit than the 128-channel networks). It needs the current engine, so pull
+  before running setup.sh. Set up like dimwit-241, so the two differ mainly in the network:
+
+```
+SIZE=13 NET=net13_c0_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prior 0.02" \
+    deploy/cgos/setup.sh dimwit-c0
+```
+
 - `net13_00240_k20.bin` (bot dimwit-241): the same size. The 13x13 ladder's best network after its generation 241
   (2026-12-03), with about 100 generations of the life-and-death training (deep searches from start positions
   where big groups were misjudged) and a 5% cap on any one family of those positions. C = 4.542 at komi 7.5. On
