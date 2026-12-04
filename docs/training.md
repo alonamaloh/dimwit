@@ -163,7 +163,7 @@ of the gain may come from the low final learning rate rather than the width; tha
 - The learning rate is a constant 0.005, below the single-size ladders' 0.0125, to keep the benefit of the
   offline run's low final rate.
 - At the start, each buffer was filled from the single-size ladder's newest games (32 generations of 13x13,
-  39 of 9x9, up to 2 million positions per size), so the new games replace them gradually.
+  39 of 9x9; the 9x9 window grew to 3 million positions, as on its old ladder, from generation 3), so the new games replace them gradually.
 
 More sizes, such as 19x19, can be added with `--sizes`.
 
@@ -173,7 +173,7 @@ More sizes, such as 19x19, can be added with `--sizes`.
 python/mixed_ladder.py --run runs/mixed --init runs/mixed_c192/checkpoint.pt \
   --seed-run 13:runs/main13:277 --seed-run 9:runs/main:929 \
   --sizes 13,9 --games 500,1000 --shares 0.5,0.5 --lr 0.005 \
-  --exploration 3.5,2.5 --branch-fraction 0.1,0.2 --swing-points 20,10 --swing-chain 10,5
+  --exploration 3.5,2.5 --branch-fraction 0.1,0.2 --swing-points 20,10 --swing-chain 10,5 --window-max 2000000,3000000
 ```
 
 The other settings default to the 13x13 ladder's (below). `--init` and `--seed-run` matter only for the first
