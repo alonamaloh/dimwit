@@ -35,7 +35,19 @@ SIZE=13 NET=net13_00056_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform
 
 Networks for 13x13, with the final-margin head for `--win-weight 20`:
 
-- `net13_00149_k20.bin` (suggested bot dimwit-150): the same size. The 13x13 ladder's network after its
+- `net13_00240_k20.bin` (bot dimwit-241): the same size. The 13x13 ladder's best network after its generation 241
+  (2026-12-03), with about 100 generations of the life-and-death training (deep searches from start positions
+  where big groups were misjudged) and a 5% cap on any one family of those positions. C = 4.542 at komi 7.5. On
+  the life-and-death collection from CGOS games it judges all 7 contested groups correctly at every visit count
+  with these settings. In the ladder's progress matches (100 visits, no win head), the networks from generation 51
+  to 241 gained about +9.5 +/- 1.8 points per game. Set up like dimwit-57, so the two differ mainly in the network:
+
+```
+SIZE=13 NET=net13_00240_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prior 0.02" \
+    deploy/cgos/setup.sh dimwit-241
+```
+
+- `net13_00149_k20.bin` (suggested bot dimwit-150, never run): the same size. The 13x13 ladder's network after its
   generation 150, trained with exploration 3.5 since generation 55 and, from generation 138, with deep
   searches from start positions where big groups were misjudged. C = 4.235 at komi 7.5 (win log loss
   0.244 on 25,786 held-out positions of generations 141-150, against 0.356 from the expected margin
