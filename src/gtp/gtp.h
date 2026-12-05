@@ -56,6 +56,10 @@ struct Options {
   // them, and passing wins ties, so the engine passes when people would instead of capturing
   // stones both sides count as dead. Toggled during a game by dimwit-human_scoring on|off.
   bool human_scoring = false;
+  // Resign when the game is settled and lost: ending it now, scored as people would (the stones the network judges
+  // dead removed, as human_scoring does), is worth at least the searched move, and that score loses. For CGOS, so
+  // the engine does not fill territory in a lost game (the user's rule, 2026-12-05). Never in self-play.
+  bool resign_settled = false;
   search::Params search;
   search::ParallelConfig parallel;
 };
@@ -88,6 +92,10 @@ class Engine {
   // With human scoring, marks the chains the network now judges dead, for the search's scoring
   // of finished games. Resets the search tree only when the marking changes.
   void update_dead_stones();
+  // The stones the network judges dead now (as update_dead_stones and final_status_list).
+  std::shared_ptr<go::PointMask> judged_dead() const;
+  // resign_settled: whether to resign instead of playing move.
+  bool settled_and_lost(go::Point move) const;
   Reply cmd_play(const std::vector<std::string>& args);
   Reply cmd_genmove(const std::vector<std::string>& args, bool commit, bool with_analysis = false);
   Reply cmd_time_settings(const std::vector<std::string>& args);

@@ -41,6 +41,7 @@ constexpr const char* kCommands[] = {
     "cgos-opponent_name", "cgos-opponent_rating", "dimwit-human_scoring", "dimwit-analyze",
 };
 constexpr double kHumanPassBonus = 0.5;  // Points: passing wins ties, never a real point of area.
+constexpr double kSettledTolerance = 0.5;  // Points of margin: resign_settled's allowance for search noise.
 
 // SIGUSR1 asks for the move now: the running genmove search ends and plays its choice so far.
 std::atomic<bool> g_play_now{false};
@@ -319,7 +320,7 @@ search::Utility Engine::utility() const {
   return u;
 }
 
-void Engine::update_dead_stones() {
+std::shared_ptr<go::PointMask> Engine::judged_dead() const {
   const std::vector<float> ownership = black_ownership();
   auto mask = std::make_shared<go::PointMask>();
   mask->fill(0);
@@ -336,6 +337,25 @@ void Engine::update_dead_stones() {
       } while (s != p);
     }
   }
+  return mask;
+}
+
+bool Engine::settled_and_lost(go::Point move) const {
+  // Scored as people would, without the pass bonus: the margin the game would end with if both passed now.
+  search::Utility u{options_.win_weight, backend_.win_scale(), komi_};
+  u.dead = judged_dead();
+  const go::Color mover = game_.to_move();
+  const double black = game_.final_score(u.dead.get());
+  const double after_komi = (mover == go::kBlack ? black : -black) - u.komi_for(mover);
+  if (!(after_komi < 0)) return false;
+  // Settled: no move is worth more than ending now (within half a point, as the search's mean is noisy).
+  // The tolerance is in points of margin; the utility weighs a point C / (K + C) when it values wins.
+  const double tolerance = u.value(kSettledTolerance, 0.0) - u.value(0.0, 0.0);
+  return !(u.terminal(game_, 0) < search_->move_value(move) - tolerance);
+}
+
+void Engine::update_dead_stones() {
+  auto mask = judged_dead();
   if (dead_ && *dead_ == *mask) return;
   dead_ = std::move(mask);
   search_->set_utility(utility());
@@ -589,6 +609,8 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
     const double chosen = search_->move_value(move);
     if (!(utility().terminal(game_, +1) < chosen)) move = go::kPass;
   }
+  bool resign = false;
+  if (options_.resign_settled) best_effort([&] { resign = settled_and_lost(move); });
   search::SearchAnalysis analysis;
   if (options_.parallel.track_analysis) best_effort([&] { analysis = search_->analyze(kAnalysisMoves); });
   const double seconds =
@@ -615,7 +637,7 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
                  stats.tree_full ? ", tree full" : "", stats.extended ? ", extended" : "");
   }
 
-  std::string text = format_vertex(move, n_);
+  std::string text = resign ? "resign" : format_vertex(move, n_);
   if (with_analysis) {
     std::string json = "{}";
     best_effort([&] { json = cgos_analysis_json(analysis, *color, komi_, n_); });
@@ -627,6 +649,10 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
         write_log_header();
         log_analysis(analysis, "search", true, seconds, clocks_[*color].seconds, game_.move_count(), *color);
       });
+    }
+    if (resign) {
+      if (options_.verbose) std::fprintf(stderr, "%s resigns: the game is settled and lost\n", *color == go::kBlack ? "B" : "W");
+      return {true, text};
     }
     if (!apply(*color, move, *color)) throw std::logic_error("search chose an illegal move");
     charge_clock(*color, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());

@@ -39,7 +39,9 @@ const char* const kUsage =
     "  [--monitor-ms 1000]  how often a running search is reported there\n"
     "  [--send-analysis 0]  offer cgos-genmove_analyze, which publishes the analysis on CGOS\n"
     "  [--human-scoring 0]  for play against people: score finished games with the stones the\n"
-    "  network judges dead removed, and pass on ties (dimwit-human_scoring on|off toggles it)\n";
+    "  network judges dead removed, and pass on ties (dimwit-human_scoring on|off toggles it)\n"
+    "  [--resign-settled 0]  for CGOS: resign when nothing is left to play (ending now, with the stones\n"
+    "  the network judges dead removed, is worth the searched move) and that result loses\n";
 
 }  // namespace
 
@@ -102,6 +104,7 @@ int main(int argc, char** argv) {
     take("monitor-ms", [&](const std::string& v) { options.monitor_ms = std::max(50, std::stoi(v)); });
     take("send-analysis", [&](const std::string& v) { options.send_analysis = v != "0"; });
     take("human-scoring", [&](const std::string& v) { options.human_scoring = v != "0"; });
+    take("resign-settled", [&](const std::string& v) { options.resign_settled = v != "0"; });
     take("threads", [&](const std::string& v) { options.parallel.threads = std::stoi(v); });
     take("inflight", [&](const std::string& v) { options.parallel.inflight = std::stoi(v); });
     take("inflight-scale", [&](const std::string& v) { options.parallel.inflight_scale = std::stod(v); });
