@@ -21,7 +21,13 @@ let pendingCaptures = 0;
 let hoverIndex = null;
 let history = new Set();   // Every position so far (positional superko).
 let historyKey = "";
-let display = "plain";     // "plain" or "ownership".
+// "plain" or "ownership", remembered by this browser across reloads.
+let display = (() => { try { return localStorage.getItem("dimwit-display") === "ownership" ? "ownership" : "plain"; } catch { return "plain"; } })();
+function setDisplay(value) {
+  display = value;
+  try { localStorage.setItem("dimwit-display", value); } catch { /* Not remembered: fine. */ }
+  render();
+}
 let pvMove = null;         // The candidate whose line is drawn on the board.
 let boardCandidate = null; // The candidate under the pointer on the board, highlighted in the list.
 let listHovered = false;   // While the pointer is on the list, its order holds still.
@@ -747,8 +753,8 @@ $("auto").addEventListener("change", () => request("/api/auto_analyze", { on: $(
 $("resign").addEventListener("click", () => {
   if (confirm(`Resign for ${colorName(state.to_move)}?`)) request("/api/resign");
 });
-$("show-plain").addEventListener("click", () => { display = "plain"; render(); });
-$("show-owner").addEventListener("click", () => { display = "ownership"; render(); });
+$("show-plain").addEventListener("click", () => setDisplay("plain"));
+$("show-owner").addEventListener("click", () => setDisplay("ownership"));
 $("new-game").addEventListener("click", () => {
   if (state && state.moves.length > 0 && !state.over && !confirm("Start a new game?")) return;
   // Two players stay two players; otherwise you play Black.
