@@ -43,6 +43,8 @@ def main():
     parser.add_argument("--through", type=int, required=True, help="the last generation to replay")
     parser.add_argument("--check-at", type=int, default=10, help="after this generation: checks and life-and-death tests")
     parser.add_argument("--check-pairs", type=int, default=800)
+    parser.add_argument("--windows", default="", help="SIZE:ROWS,... fixed training windows instead of the recorded ones")
+    parser.add_argument("--tag", default="r002", help="names the life-and-death result files")
     args = parser.parse_args()
     run, out = args.run, args.out
     (out / "nets").mkdir(parents=True, exist_ok=True)
@@ -86,12 +88,13 @@ def main():
         return T.surprise_weights(T.policy_surprise(ema, rows, device), ladder_args["surprise_weight"])
 
     # The buffers as at the start: seed rows (oldest first), enough for the largest window used.
-    window_max = {int(k): v for k, v in ladder_args["window_max"].items()}
-    replays = {n: T.Replay(n, window_max[n]) for n in sizes}
+    fixed = {int(k): int(v) for k, v in (w.split(":") for w in args.windows.split(",") if w)}
+    window_max = {int(k): max(v, fixed.get(int(k), 0)) for k, v in ladder_args["window_max"].items()}
+    replays = {n: T.Replay(n, window_max[n], np.uint8) for n in sizes}
     recent_held = {n: deque(maxlen=T.SCALE_GENERATIONS) for n in sizes}
     begin = time.time()
     for n in sizes:
-        need = max(metrics[g]["sizes"][str(n)]["window"] for g in range(args.through + 1))
+        need = fixed.get(n) or max(metrics[g]["sizes"][str(n)]["window"] for g in range(args.through + 1))
         seed_run, last = seed_runs[n]
         parts, count = [], 0
         for g in range(last, -1, -1):
@@ -120,7 +123,7 @@ def main():
             train_rows, held_rows = T.load_generation(path, g, rng)
             replays[n].add(train_rows, T.next_visits(path, train_rows), weigh(train_rows))
             recent_held[n].append(held_rows)
-        windows = {n: metrics[g]["sizes"][str(n)]["window"] for n in sizes}
+        windows = {n: fixed.get(n) or metrics[g]["sizes"][str(n)]["window"] for n in sizes}
         steps = metrics[g]["train"]["steps"]
         mixed = M.Mixed(replays, windows, {n: 1.0 for n in sizes}, rng)
         record["train"] = T.train_steps(model, ema, optimizer, mixed, None, steps, state, grad_norms, rng, device)
@@ -161,18 +164,18 @@ def main():
                       flush=True)
             for bench, n in (("ld_bench", 13), ("ld_bench9", 9)):
                 for r, visits in ((1, "2,400,4000"), (2, "400,4000"), (3, "400,4000")):
-                    result = ROOT / "runs" / bench / f"results_r002g{g}_r{r}.jsonl"
+                    result = ROOT / "runs" / bench / f"results_{args.tag}g{g}_r{r}.jsonl"
                     if not result.exists():
                         subprocess.run([sys.executable, str(ROOT / "runs" / bench / "run.py"), str(result),
-                                        f"r002g{g}={best[n]}", "--visits", visits], check=True, cwd=ROOT)
-            print(f"replay life-and-death tests done (results_r002g{g}_r*.jsonl)", flush=True)
+                                        f"{args.tag}g{g}={best[n]}", "--visits", visits], check=True, cwd=ROOT)
+            print(f"replay life-and-death tests done (results_{args.tag}g{g}_r*.jsonl)", flush=True)
         log.write(json.dumps(record) + "\n")
         log.flush()
 
     torch.save({"variant": variant, "model": model.state_dict(), "ema": ema.state_dict(),
                 "optimizer": optimizer.state_dict(), "grad_norms": list(grad_norms),
                 "state": {"variant": variant, "steps": state["steps"]}, "best": {str(n): best[n] for n in sizes},
-                "lr": args.lr, "through": args.through}, out / "checkpoint.pt")
+                "lr": args.lr, "through": args.through, "windows": fixed}, out / "checkpoint.pt")
     print(f"done: {out / 'checkpoint.pt'}; best {best}", flush=True)
 
 

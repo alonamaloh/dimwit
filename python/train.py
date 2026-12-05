@@ -90,9 +90,10 @@ class Replay:
     """Ring buffer of training rows. Rows are sampled in proportion to their weights, which are
     all 1 unless add() is given weights (policy surprise weighting)."""
 
-    def __init__(self, n, capacity):
+    def __init__(self, n, capacity, raw_dtype=np.int16):
+        """raw_dtype np.uint8 halves the memory of the inputs (their values are below 256); batches are int16 either way."""
         self.n, self.capacity = n, capacity
-        self.raw = np.zeros((capacity, 4, n, n), np.int16)
+        self.raw = np.zeros((capacity, 4, n, n), raw_dtype)
         self.visits = np.zeros((capacity, n * n + 1), np.uint16)
         self.ownership = np.zeros((capacity, n, n), np.int8)
         self.prev_pass = np.zeros(capacity, np.uint8)
@@ -115,6 +116,8 @@ class Replay:
             if length == 0:
                 continue
             part = rows[start:start + length]
+            if self.raw.dtype == np.uint8:
+                assert part["raw"].min() >= 0 and part["raw"].max() < 256
             self.raw[at:at + length] = part["raw"]
             self.visits[at:at + length] = part["visits"]
             self.ownership[at:at + length] = part["ownership"]
@@ -142,11 +145,12 @@ class Replay:
 
     def sample(self, count, window, rng):
         index = self.indices(count, window, rng)
-        return self.raw[index], self.visits[index], self.ownership[index], self.prev_pass[index]
+        return self.raw[index].astype(np.int16), self.visits[index], self.ownership[index], self.prev_pass[index]
 
     def sample_with_reply(self, count, window, rng):
         index = self.indices(count, window, rng)
-        return self.raw[index], self.visits[index], self.ownership[index], self.prev_pass[index], self.reply[index]
+        return (self.raw[index].astype(np.int16), self.visits[index], self.ownership[index], self.prev_pass[index],
+                self.reply[index])
 
 
 def next_visits(path, rows):

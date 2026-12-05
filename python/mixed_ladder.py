@@ -166,6 +166,8 @@ def main():
     parser.add_argument("--swing-points", default="20,10", help="per size")
     parser.add_argument("--swing-chain", default="10,5", help="per size")
     parser.add_argument("--window-max", default="2000000", help="most rows in the replay buffer, per size")
+    parser.add_argument("--window-min", default="0", help="fewest rows in the training window, per size (when there are "
+                        "enough); equal to --window-max for a fixed window")
     parser.add_argument("--min-rows", type=int, default=100_000)
     parser.add_argument("--max-gens", type=int, default=0)
     parser.add_argument("--workers", type=int, default=8)
@@ -207,6 +209,7 @@ def main():
     args.swing_points = per_size(args.swing_points, float, sizes)
     args.swing_chain = per_size(args.swing_chain, int, sizes)
     window_max = per_size(args.window_max, int, sizes)
+    window_min = per_size(args.window_min, int, sizes)
     seed_runs = {}
     for spec in args.seed_run:
         n, path, last = spec.split(":")
@@ -302,7 +305,7 @@ def main():
                 shutil.rmtree(path)
 
     rng = np.random.default_rng(args.seed + 1000 * state["generation"])
-    replays = {n: T.Replay(n, window_max[n]) for n in sizes}
+    replays = {n: T.Replay(n, window_max[n], np.uint8) for n in sizes}
     holdouts = {n: T.Replay(n, T.HOLDOUT_CAPACITY) for n in sizes}
     recent_held = {n: deque(maxlen=T.SCALE_GENERATIONS) for n in sizes}
     windows = {}
@@ -312,7 +315,7 @@ def main():
 
     begin = time.time()
     for n in sizes:
-        windows[n] = min(T.window_size(state["rows_total"][str(n)], args.min_rows), window_max[n])
+        windows[n] = min(max(T.window_size(state["rows_total"][str(n)], args.min_rows), window_min[n]), window_max[n])
         parts, count = [], 0
         for k, (path, _, g) in enumerate(sources(run, n, state["generation"], seed_runs)):
             if not path.exists():
@@ -404,7 +407,7 @@ def main():
             holdouts[n].add(held_rows)
             recent_held[n].append(held_rows)
             state["rows_total"][str(n)] += len(train_rows)
-            windows[n] = min(T.window_size(state["rows_total"][str(n)], args.min_rows), window_max[n])
+            windows[n] = min(max(T.window_size(state["rows_total"][str(n)], args.min_rows), window_min[n]), window_max[n])
             new_rows += len(train_rows)
             record["sizes"][str(n)] = {"selfplay": stats, "new_rows": len(train_rows), "newest": newest,
                                        "swings": swing_record, "window": windows[n],
