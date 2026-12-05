@@ -131,6 +131,7 @@ function element(name, attributes, parent) {
 const currentAnalysis = () => (state && state.analysis && state.analysis.ply === state.moves.length ? state.analysis : null);
 // The position's mean ownership, or, while a candidate is pointed at, the mean over that candidate's subtree.
 function ownershipShown() {
+  if (previewPosition()) return null;
   const analysis = currentAnalysis() || (state && state.previous_analysis);
   const row = pvMove && analysis && analysis.moves.find((m) => m.move === pvMove);
   if (row && row.ownership) return row.ownership;
@@ -154,9 +155,10 @@ function drawBoard() {
   if (!state) return svg;
 
   const pendingStone = Boolean(pendingMove && pendingMove !== "pass" && pendingBoard);
-  const line = pendingMove ? null : pvLine();
-  const board = line ? line.board : pendingStone ? pendingBoard.slice() : state.board.split("");
-  const dead = new Set(line ? [] : (state.dead || []).map(toIndex));
+  const preview = pendingMove ? null : previewPosition();
+  const line = pendingMove || preview ? null : pvLine();
+  const board = preview ? preview.board : line ? line.board : pendingStone ? pendingBoard.slice() : state.board.split("");
+  const dead = new Set(line || preview ? [] : (state.dead || []).map(toIndex));
   board.forEach((color, index) => {
     if (color === ".") return;
     const [x, y] = point(index);
@@ -177,7 +179,7 @@ function drawBoard() {
     }
   }
 
-  const last = line ? null : pendingStone ? pendingMove : pendingMove ? null : state.last;
+  const last = preview ? preview.last : line ? null : pendingStone ? pendingMove : pendingMove ? null : state.last;
   if (last && last !== "pass") {
     const index = toIndex(last);
     const [x, y] = point(index);
@@ -185,7 +187,7 @@ function drawBoard() {
   }
   // The circle also shows dimwit's choice while it searches (once the server has your move).
   const caughtUp = !pendingMove || (state.moves.length && state.moves[state.moves.length - 1][1] === pendingMove);
-  if (caughtUp && !line) drawCandidates(svg, board);
+  if (caughtUp && !line && !preview) drawCandidates(svg, board);
 
   const ghost = element("g", { class: "ghost-layer" }, svg);
   drawGhost(ghost);
@@ -389,6 +391,24 @@ function renderCandidates() {
 
 // The search's score at every searched position, from Black's side, by the number of moves played.
 let chartHover = null;  // The move number under the pointer.
+let previewPly = null;  // While the pointer is on the chart: the position the board shows instead.
+
+// The position after previewPly moves of the game, the moves to redo included; null when not previewing.
+function previewPosition() {
+  if (previewPly === null || !state || previewPly === state.moves.length) return null;
+  const game = [...state.moves, ...(state.future || [])].slice(0, previewPly);
+  let board = Array(N * N).fill(".");
+  for (const [color, move] of game) if (move !== "pass") board = place(board, toIndex(move), color).board || board;
+  return { board, last: game.length ? game[game.length - 1][1] : null };
+}
+
+// Redraws the board and its caption alone (the chart under the pointer stays).
+function showPreview(ply) {
+  if (ply === previewPly) return;
+  previewPly = ply;
+  $("board").replaceChildren(drawBoard());
+  renderEstimate();
+}
 function renderChart() {
   const box = $("score-chart");
   // Older servers send no score_history: then each played move's average score in the search before it.
@@ -448,9 +468,9 @@ function renderChart() {
     const r = svg.getBoundingClientRect();
     const px = (event.clientX - r.left) * W / r.width;
     const ply = Math.round((px - left) / (W - left - right) * xMax);
-    if (ply !== chartHover) { chartHover = ply; showHover(); }
+    if (ply !== chartHover) { chartHover = ply; showHover(); showPreview(Math.max(0, Math.min(total, ply))); }
   });
-  svg.addEventListener("pointerleave", () => { chartHover = null; showHover(); });
+  svg.addEventListener("pointerleave", () => { chartHover = null; showHover(); showPreview(null); });
   svg.addEventListener("click", (event) => {
     if (!state || state.busy || waiting) return;
     const r = svg.getBoundingClientRect();
@@ -508,8 +528,24 @@ function renderOnce() {
       "";
   }
 
-  const analysis = currentAnalysis() || state.previous_analysis;
+  renderEstimate();
+  const captures = { ...state.captures };
+  if (pendingBoard) captures[state.to_move] += pendingCaptures;
+  $("captures").textContent = `Captures: Black ${captures.B}, White ${captures.W}`;
+  renderSides();
+}
+
+// The caption under the board: the search's estimate, or which position the chart is previewing.
+function renderEstimate() {
   const estimate = $("estimate");
+  if (!state) return;
+  if (previewPosition()) {
+    const ahead = previewPly > state.moves.length ? ", ahead (to redo)" : "";
+    estimate.replaceChildren(Object.assign(document.createElement("strong"), { textContent: `Previewing move ${previewPly}` }),
+      `${ahead}: move off the chart to return, or click to go there`);
+    return;
+  }
+  const analysis = currentAnalysis() || state.previous_analysis;
   if (analysis && analysis.score !== null) {
     const strong = (text) => Object.assign(document.createElement("strong"), { textContent: text });
     estimate.replaceChildren("Search: ", strong(scoreText(analysis.score)),
@@ -518,9 +554,10 @@ function renderOnce() {
   } else {
     estimate.textContent = "";
   }
-  const captures = { ...state.captures };
-  if (pendingBoard) captures[state.to_move] += pendingCaptures;
-  $("captures").textContent = `Captures: Black ${captures.B}, White ${captures.W}`;
+}
+
+// The side panel: who plays, the buttons, the candidates and the chart.
+function renderSides() {
   $("mode").textContent = state.human === "both" ? "Two players: dimwit only analyzes." :
     `You play ${colorName(state.human)}; dimwit plays ${colorName(other(state.human))}.`;
 
