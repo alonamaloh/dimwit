@@ -160,8 +160,11 @@ of the gain may come from the low final learning rate rather than the width; tha
 - The candidate is exported once per size, each file with its own C, and gated on both sizes. It is kept
   unless the mean of the two margins is worse by more than 2 standard errors.
 - The progress checks run on each size, every 10 generations.
-- The learning rate is a constant 0.005, below the single-size ladders' 0.0125, to keep the benefit of the
-  offline run's low final rate.
+- The learning rate is a constant 0.002, well below the single-size ladders' 0.0125, to keep the benefit of
+  the offline run's low final rate. The first 12 generations trained at 0.005, and in 10 generations the
+  network lost ground against its starting point: -0.96 +/- 0.32 points per game on 13x13 and -0.55 +/- 0.15
+  on 9x9 (1,600 games each). So at generation 12 the network went back to the starting weights
+  (`--reset-from`) and continued at 0.002, keeping all the games played so far.
 - At the start, each buffer was filled from the single-size ladder's newest games (32 generations of 13x13,
   39 of 9x9; the 9x9 window grew to 3 million positions, as on its old ladder, from generation 3), so the new games replace them gradually.
 
@@ -172,12 +175,12 @@ More sizes, such as 19x19, can be added with `--sizes`.
 ```
 python/mixed_ladder.py --run runs/mixed --init runs/mixed_c192/checkpoint.pt \
   --seed-run 13:runs/main13:277 --seed-run 9:runs/main:929 \
-  --sizes 13,9 --games 500,1000 --shares 0.5,0.5 --lr 0.005 \
+  --sizes 13,9 --games 500,1000 --shares 0.5,0.5 --lr 0.002 --reset-from runs/mixed_c192/checkpoint.pt \
   --exploration 3.5,2.5 --branch-fraction 0.1,0.2 --swing-points 20,10 --swing-chain 10,5 --window-max 2000000,3000000
 ```
 
 The other settings default to the 13x13 ladder's (below). `--init` and `--seed-run` matter only for the first
-generation. `touch runs/mixed/STOP` stops it after the current generation; the same command resumes it.
+generation, and `--reset-from` acts only once per checkpoint. `touch runs/mixed/STOP` stops it after the current generation; the same command resumes it.
 
 ## Settings of the 13x13 ladder (until 2026-12-04)
 
