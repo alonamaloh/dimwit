@@ -14,6 +14,10 @@
     <header class="topbar">
       <h1>dimwit</h1>
       <p id="status" class="status" aria-live="polite">Connecting…</p>
+      <div class="view-modes" role="group" aria-label="Board display">
+        <button id="show-plain" type="button" aria-pressed="true">Plain board</button>
+        <button id="show-owner" type="button" aria-pressed="false">Ownership</button>
+      </div>
     </header>
     <div id="board" class="board"></div>
     <div class="board-foot">
@@ -23,31 +27,22 @@
   </section>
 
   <aside class="side">
-    <div class="panel">
-      <div class="row-head">
-        <h2>Who plays</h2>
-        <div class="head-buttons">
-          <button id="new-game" type="button" class="small">New game</button>
-          <button id="load-sgf" type="button" class="small">Load</button>
-          <button id="save-sgf" type="button" class="small">Save</button>
-
-        </div>
+    <div class="panel controls">
+      <div class="head-buttons">
+        <button id="new-game" type="button" class="small">New game</button>
+        <button id="load-sgf" type="button" class="small">Load</button>
+        <button id="save-sgf" type="button" class="small">Save</button>
       </div>
       <div class="segmented" role="group" aria-label="Who plays">
         <button id="mode-dimwit-black" type="button" aria-pressed="false">dimwit Black</button>
         <button id="mode-dimwit-white" type="button" aria-pressed="false">dimwit White</button>
         <button id="mode-both" type="button" aria-pressed="false">Two players</button>
       </div>
-      <div id="sizes" class="segmented sizes" role="group" aria-label="Board size" hidden>
+      <div id="sizes" class="segmented" role="group" aria-label="Board size" hidden>
         <button id="size-9" type="button" aria-pressed="false">9×9</button>
         <button id="size-13" type="button" aria-pressed="false">13×13</button>
         <button id="size-19" type="button" aria-pressed="false">19×19</button>
       </div>
-      <p id="mode" class="hint"></p>
-    </div>
-
-    <div class="panel">
-      <h2>This position</h2>
       <div class="buttons">
         <button id="pass" type="button">Pass</button>
         <button id="undo" type="button">Undo</button>
@@ -59,14 +54,10 @@
         <button id="dispute" type="button">Dispute</button>
       </div>
       <label class="check"><input id="auto" type="checkbox"> Always think</label>
-      <div class="segmented display" role="group" aria-label="Board display">
-        <button id="show-plain" type="button" aria-pressed="true">Plain board</button>
-        <button id="show-owner" type="button" aria-pressed="false">Ownership</button>
-      </div>
     </div>
 
     <div class="panel grow">
-      <h2>Candidates <span id="cand-note" class="hint inline"></span></h2>
+      <p id="cand-note" class="hint cand-note"></p>
       <div class="table-wrap">
         <table class="table" id="candidates">
           <thead><tr><th>Move</th><th>Visits</th><th>Score</th><th>Black wins</th><th>Prior</th></tr></thead>
@@ -77,7 +68,6 @@
     </div>
 
     <div class="panel">
-      <h2>Search score by move</h2>
       <div id="score-chart" class="chart"></div>
     </div>
     <p id="note" class="note"></p>

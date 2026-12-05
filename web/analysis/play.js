@@ -352,9 +352,7 @@ function renderCandidates() {
     return;
   }
   const searching = current && state.analyzing;
-  $("cand-note").textContent = current
-    ? `${colorName(analysis.to_move)} to move, ${analysis.visits.toLocaleString()} visits${searching || state.busy ? ", searching…" : ""}`
-    : `before move ${analysis.ply + 1}, ${colorName(analysis.to_move)} played ${played}`;
+  $("cand-note").textContent = `${analysis.visits.toLocaleString()} visits${current && (searching || state.busy) ? ", searching…" : ""}`;
 
   const oldRows = Array.from(body.rows);
   const byMove = new Map(oldRows.map((row) => [row.dataset.move, row]));
@@ -573,8 +571,6 @@ function renderEstimate() {
 
 // The side panel: who plays, the buttons, the candidates and the chart.
 function renderSides() {
-  $("mode").textContent = state.human === "both" ? "Two players: dimwit only analyzes." :
-    `You play ${colorName(state.human)}; dimwit plays ${colorName(other(state.human))}.`;
 
   $("scoring").hidden = !state.scoring;
   $("accept").disabled = $("dispute").disabled = !state.scoring || state.busy || waiting;
