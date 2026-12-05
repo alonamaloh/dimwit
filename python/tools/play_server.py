@@ -285,6 +285,7 @@ class Game:
             "score_history": [{"ply": ply, "score": a["score"], "winrate": a["winrate"], "to_move": a["to_move"],
                                "visits": a["visits"]} for ply, a in sorted(self.analyses.items())],
             "auto_analyze": self.auto_analyze, "analyzing": self.analyzing,
+            "future": [list(m) for m in self.future], "total_moves": len(self.moves) + len(self.future),
         }
 
     def start(self, human):
@@ -297,6 +298,7 @@ class Game:
         self.notes, self.started = {}, time.time()  # notes: the engine's estimate, by move number.
         self.estimate = self.ownership = None
         self.analyses = {}  # The search at each position, by the number of moves played before it.
+        self.future = []  # Moves taken back, the next one first, for redo (the line goes on past the board).
         self.check(self.engine.ask("clear_board"))
         self.check(self.engine.ask(f"komi {self.args.komi:g}"))
         if human == "W":
@@ -315,7 +317,7 @@ class Game:
         if move == "resign":
             self.over, self.result = True, f"{'W' if color == 'B' else 'B'}+R"
             return
-        self.moves.append((color, move))
+        self.advance(color, move)
         if "winrate" in analysis or "score" in analysis:  # With --win-weight 0 there is only a score.
             self.estimate = {"engine_win": analysis.get("winrate"), "engine_score": analysis.get("score")}
             parts = [f"score {analysis['score']:+.1f}"] if analysis.get("score") is not None else []
@@ -360,7 +362,7 @@ class Game:
         if not self.scoring:
             return "There is nothing to dispute."
         self.scoring, self.proposed, self.strict, self.dead = False, None, True, []
-        self.moves = self.moves[:-2]
+        self.moves, self.future = self.moves[:-2], []
         self.notes = {i: n for i, n in self.notes.items() if i < len(self.moves)}
         if self.moves:
             index = len(self.moves) - 1
@@ -386,39 +388,74 @@ class Game:
         ok, text = self.engine.ask(f"play {color.lower()} {move}")
         if not ok:
             return "That move is not allowed." if "illegal" in text.lower() or move != "pass" else text
-        self.moves.append((color, move))
+        self.advance(color, move)
         self.finish_if_over()
-        if not self.over and not self.scoring:
-            if self.human_to_move():
-                if self.auto_analyze:
-                    self.analyze()
-            else:
-                self.engine_move()
+        self.after_change(engine_replies=True)
         return None
 
-    def undo(self):
-        if self.human == "both":
-            if not self.moves:
-                return "There is nothing to undo."
-            self.moves.pop()
-        else:
-            if not any(color == self.human for color, _ in self.moves):
-                return "There is nothing to undo."
-            while self.moves:
-                color, _ = self.moves.pop()
-                if color == self.human:
-                    break
-        self.notes = {i: n for i, n in self.notes.items() if i < len(self.moves)}
+    def advance(self, color, move):
+        """Adds a move: the next move of the future keeps the rest of it; any other move starts a new line,
+        and the old line's searches and notes go."""
+        if self.future and self.future[0] == (color, move):
+            self.future.pop(0)
+        elif self.future:
+            self.future = []
+            self.analyses = {k: v for k, v in self.analyses.items() if k <= len(self.moves)}
+            self.notes = {i: n for i, n in self.notes.items() if i < len(self.moves)}
+        self.moves.append((color, move))
+
+    def after_change(self, engine_replies):
+        """Whose turn now: the engine moves when it is its turn (after a person's move, or with nothing left
+        to redo); with analysis on, a person's position is searched."""
+        if self.over or self.scoring:
+            return
+        if not self.human_to_move():
+            if engine_replies or not self.future:
+                self.engine_move()
+        elif self.auto_analyze:
+            self.analyze()
+
+    def resync(self):
+        """After moving through the game: the engine's board, and no result or dead stones."""
         self.over, self.result, self.dead = False, None, []
         self.scoring, self.proposed = False, None
-        self.estimate = self.ownership = None
-        self.analyses = {k: v for k, v in self.analyses.items() if k <= len(self.moves)}
-        if len(self.moves) in self.analyses:
-            self.ownership = self.analyses[len(self.moves)]["ownership"]
+        self.estimate = None
+        analysis = self.analyses.get(len(self.moves))
+        self.ownership = analysis["ownership"] if analysis else None
         self.check(self.engine.ask("clear_board"))
         for color, move in self.moves:
             self.check(self.engine.ask(f"play {color.lower()} {move}"))
+        self.finish_if_over()
+
+    def goto(self, ply):
+        """Moves through the game to the position after `ply` moves, keeping the moves after it for redo."""
+        ply = max(0, min(ply, len(self.moves) + len(self.future)))
+        if ply == len(self.moves):
+            return None
+        while len(self.moves) > ply:
+            self.future.insert(0, self.moves.pop())
+        while len(self.moves) < ply:
+            self.moves.append(self.future.pop(0))
+        self.resync()
+        self.after_change(engine_replies=False)
         return None
+
+    def redo(self):
+        if not self.future:
+            return "There is nothing to redo."
+        return self.goto(len(self.moves) + 1)
+
+    def undo(self):
+        """One move back with two players; against the engine, back to before the person's last move.
+        The moves taken back stay in the future, for redo."""
+        if self.human == "both":
+            if not self.moves:
+                return "There is nothing to undo."
+            return self.goto(len(self.moves) - 1)
+        last = max((i for i, (color, _) in enumerate(self.moves) if color == self.human), default=None)
+        if last is None:
+            return "There is nothing to undo."
+        return self.goto(last)
 
     def resign(self):
         if self.over:
@@ -503,6 +540,14 @@ class Handler(BaseHTTPRequestHandler):
                 error = game.play(move)
             elif path == "/api/undo":
                 error = game.undo()
+            elif path == "/api/redo":
+                error = game.redo()
+            elif path == "/api/goto":
+                try:
+                    ply = int(body.get("ply"))
+                except (TypeError, ValueError):
+                    return self.send(HTTPStatus.BAD_REQUEST, {"error": "ply must be a number"})
+                error = game.goto(ply)
             elif path == "/api/resign":
                 error = game.resign()
             elif path == "/api/accept":

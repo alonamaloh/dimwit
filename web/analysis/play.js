@@ -24,6 +24,7 @@ let history = new Set();   // Every position so far (positional superko).
 let historyKey = "";
 let display = "plain";     // "plain" or "ownership".
 let pvMove = null;         // The candidate whose line is drawn on the board.
+let boardCandidate = null; // The candidate under the pointer on the board, highlighted in the list.
 let message = null;
 
 const $ = (id) => document.getElementById(id);
@@ -173,7 +174,13 @@ function drawBoard() {
   drawGhost(ghost);
   svg.addEventListener("click", (event) => onBoardClick(event, svg));
   svg.addEventListener("pointermove", (event) => onPointerMove(event, svg, ghost));
-  svg.addEventListener("pointerleave", () => setHover(null, ghost));
+  svg.addEventListener("pointerleave", () => {
+    setHover(null, ghost);
+    if (boardCandidate) {
+      boardCandidate = null;
+      for (const row of document.querySelectorAll("#candidates tbody tr")) row.classList.toggle("on", row.dataset.move === pvMove);
+    }
+  });
   return svg;
 }
 
@@ -211,6 +218,10 @@ function drawCandidates(svg, board) {
   if (pvMove) {
     const row = analysis.moves.find((m) => m.move === pvMove);
     if (!row) return;
+    if (row.move !== "pass") {
+      const [cx, cy] = point(toIndex(row.move));
+      element("circle", { class: "cand-ring", cx, cy, r: STEP * 0.55 }, svg);
+    }
     let color = analysis.to_move;
     const seen = new Set();
     row.pv.forEach((vertex, i) => {
@@ -259,6 +270,21 @@ function onPointerMove(event, svg, ghost) {
   if (event.pointerType !== "mouse" && event.pointerType !== "pen") return;
   const index = myTurn() ? boardIndex(event, svg) : null;
   setHover(index !== null && tryMove(index) ? index : null, ghost);
+  // The candidate under the pointer, highlighted in the list.
+  const at = boardIndex(event, svg);
+  const vertex = at === null ? null : toVertex(at);
+  const analysis = currentAnalysis();
+  const candidate = analysis && vertex && analysis.moves.some((m) => m.move === vertex) ? vertex : null;
+  if (candidate !== boardCandidate) {
+    boardCandidate = candidate;
+    for (const row of document.querySelectorAll("#candidates tbody tr")) {
+      row.classList.toggle("on", row.dataset.move === boardCandidate || row.dataset.move === pvMove);
+    }
+    if (boardCandidate) {
+      const row = document.querySelector(`#candidates tbody tr[data-move="${boardCandidate}"]`);
+      if (row) row.scrollIntoView({ block: "nearest" });
+    }
+  }
 }
 
 function resultText(result) {
@@ -291,12 +317,13 @@ function renderCandidates() {
     : `before move ${analysis.ply + 1}, ${colorName(analysis.to_move)} played ${played}`;
   body.replaceChildren(...analysis.moves.map((m, rank) => {
     const tr = document.createElement("tr");
-    if (m.move === pvMove) tr.classList.add("on");
+    tr.dataset.move = m.move;
+    if (m.move === pvMove || m.move === boardCandidate) tr.classList.add("on");
     tr.append(cell(`${rank + 1}. ${m.move}`, m.move === played ? "played" : rank === 0 ? "best" : ""),
       cell(String(m.visits)), cell(scoreText(m.score)), cell(percent(m.winrate)), cell(percent(m.prior, 1)));
     if (current) {
-      tr.addEventListener("mouseenter", () => { pvMove = m.move; render(); });
-      tr.addEventListener("mouseleave", () => { pvMove = null; render(); });
+      tr.addEventListener("mouseenter", () => { if (pvMove !== m.move) { pvMove = m.move; render(); } });
+      tr.addEventListener("click", () => playVertex(m.move));
     }
     tr.title = m.pv.length ? `Line: ${m.pv.join(" ")}` : "";
     return tr;
@@ -320,7 +347,8 @@ function renderChart() {
   const svg = element("svg", { viewBox: `0 0 ${W} ${H}`, role: "img",
     "aria-label": points.length ? `Search score by move, ${points.length} searched positions, latest ${scoreText(points[points.length - 1].score)}` : "Search score by move: nothing searched yet" });
   const moves = state ? state.moves.length : 0;
-  const xMax = Math.max(10, moves, ...points.map((p) => p.ply));
+  const total = state && state.total_moves !== undefined ? state.total_moves : moves;
+  const xMax = Math.max(10, total, ...points.map((p) => p.ply));
   const limit = Math.max(5, ...points.map((p) => Math.abs(p.score)));
   const yMax = Math.ceil(limit / 5) * 5;
   const x = (ply) => left + (W - left - right) * ply / xMax;
@@ -343,8 +371,13 @@ function renderChart() {
     const defs = element("defs", {}, svg);
     element("rect", { x: 0, y: 0, width: W, height: y(0) }, element("clipPath", { id: "above" }, defs));
     element("rect", { x: 0, y: y(0), width: W, height: H - y(0) }, element("clipPath", { id: "below" }, defs));
-    element("path", { class: "line", d: line }, svg);
-    for (const p of points) element("circle", { class: "dot", cx: x(p.ply), cy: y(p.score), r: points.length > 60 ? 1.8 : 2.6 }, svg);
+    const past = points.filter((p) => p.ply <= moves), ahead = points.filter((p) => p.ply >= moves);
+    const path = (list) => list.map((p, i) => `${i ? "L" : "M"}${x(p.ply).toFixed(1)},${y(p.score).toFixed(1)}`).join("");
+    if (past.length) element("path", { class: "line", d: path(past) }, svg);
+    if (ahead.length > 1) element("path", { class: "line future", d: path(ahead) }, svg);
+    for (const p of points) {
+      element("circle", { class: p.ply > moves ? "dot future" : "dot", cx: x(p.ply), cy: y(p.score), r: points.length > 60 ? 1.8 : 2.6 }, svg);
+    }
   }
   const hoverLayer = element("g", {}, svg);
   const showHover = () => {
@@ -357,7 +390,7 @@ function renderChart() {
     }
     const shown = hovered || points[points.length - 1];
     $("score-tip").textContent = shown
-      ? `${hovered ? "" : "Latest: "}after move ${shown.ply} (${colorName(shown.to_move)} to move): ${scoreText(shown.score)}` +
+      ? `${hovered ? "" : "Latest: "}after move ${shown.ply}${shown.ply > moves ? " (ahead, to redo)" : ""} (${colorName(shown.to_move)} to move): ${scoreText(shown.score)}` +
         (shown.winrate !== null ? `, Black wins ${percent(shown.winrate)}` : "") + `, ${shown.visits} visits`
       : "No position searched yet.";
   };
@@ -369,6 +402,13 @@ function renderChart() {
     if (ply !== chartHover) { chartHover = ply; showHover(); }
   });
   svg.addEventListener("pointerleave", () => { chartHover = null; showHover(); });
+  svg.addEventListener("click", (event) => {
+    if (!state || state.busy || waiting) return;
+    const r = svg.getBoundingClientRect();
+    const px = (event.clientX - r.left) * W / r.width;
+    const ply = Math.max(0, Math.min(total, Math.round((px - left) / (W - left - right) * xMax)));
+    if (ply !== moves) request("/api/goto", { ply });
+  });
   box.replaceChildren(svg);
 }
 
@@ -397,6 +437,8 @@ function render() {
   } else if (humanToMove()) {
     const passed = state.last === "pass" && state.moves.length > 0 ? `${colorName(other(state.to_move))} passed. ` : "";
     status.textContent = `${passed}${colorName(state.to_move)} to move`;
+  } else if (state.future && state.future.length) {
+    status.textContent = `dimwit (${colorName(state.to_move)}) to move: Redo replays its move`;
   } else {
     status.textContent = "Waiting for dimwit…";
   }
@@ -423,6 +465,7 @@ function render() {
   $("resign").disabled = !myTurn();
   $("undo").disabled = state.busy || waiting || !state.moves.length ||
     (state.human !== "both" && !state.moves.some(([color]) => color === state.human));
+  $("redo").disabled = state.busy || waiting || !(state.future && state.future.length);
   $("analyze").disabled = !myTurn() || Boolean(currentAnalysis());
   $("auto").checked = Boolean(state.auto_analyze);
   $("auto").disabled = state.busy || waiting;
@@ -469,12 +512,30 @@ function onBoardClick(event, svg) {
     render();
     return;
   }
+  playVertex(toVertex(index));
+}
+
+// Plays a move for the side to move, from a board click or a candidate in the list.
+function playVertex(vertex) {
+  if (!myTurn()) return;
+  if (vertex === "pass") {
+    pendingMove = "pass";
+    request("/api/move", { move: "pass" });
+    return;
+  }
+  const played = tryMove(toIndex(vertex));
+  if (!played) {
+    message = "That move is not allowed.";
+    render();
+    return;
+  }
   hoverIndex = null;
   pvMove = null;
-  pendingMove = toVertex(index);
+  boardCandidate = null;
+  pendingMove = vertex;
   pendingBoard = played.board;
   pendingCaptures = played.captured;
-  request("/api/move", { move: pendingMove });
+  request("/api/move", { move: vertex });
 }
 
 async function poll() {
@@ -498,7 +559,9 @@ async function poll() {
 $("accept").addEventListener("click", () => request("/api/accept"));
 $("dispute").addEventListener("click", () => request("/api/dispute"));
 $("pass").addEventListener("click", () => { pendingMove = "pass"; request("/api/move", { move: "pass" }); });
+$("candidates").addEventListener("mouseleave", () => { if (pvMove) { pvMove = null; render(); } });
 $("undo").addEventListener("click", () => request("/api/undo"));
+$("redo").addEventListener("click", () => request("/api/redo"));
 $("analyze").addEventListener("click", () => request("/api/analyze"));
 $("auto").addEventListener("change", () => request("/api/auto_analyze", { on: $("auto").checked }));
 $("resign").addEventListener("click", () => {

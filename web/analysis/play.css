@@ -136,5 +136,10 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .chart .dot { fill: var(--accent); stroke: var(--panel); stroke-width: 1.5; }
 .chart .now { stroke: var(--accent); stroke-width: 1; opacity: 0.5; }
 .chart .cursor { stroke: var(--muted); stroke-width: 1; }
+.chart svg { cursor: pointer; }
+.chart .future { opacity: 0.35; }
+.chart .line.future { stroke-dasharray: 4 3; }
+.cand-ring { fill: none; stroke: var(--accent); stroke-width: 0.6; }
+#candidates tbody tr { cursor: pointer; }
 .note { margin: 0; font-size: 0.8rem; color: var(--muted); }
 [hidden] { display: none !important; }
