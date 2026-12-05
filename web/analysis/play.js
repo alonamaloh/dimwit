@@ -338,8 +338,7 @@ function renderCandidates() {
     for (const [, animation] of rowAnimations) animation.cancel();
     rowAnimations.clear();
     body.replaceChildren();
-    $("cand-note").textContent = !state || state.over ? "" :
-      state.human === "both" || state.auto_analyze ? "starting the search…" : "not searched: tick “Always think”";
+    $("cand-note").textContent = "";
     $("pv").textContent = "";
     return;
   }
