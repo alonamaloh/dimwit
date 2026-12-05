@@ -193,6 +193,9 @@ def main():
     parser.add_argument("--swing-generations", type=int, default=10)
     parser.add_argument("--high-opening-fraction", type=float, default=0.95)
     parser.add_argument("--bf16", type=int, default=1, help="bfloat16 autocast in training (1 = on)")
+    parser.add_argument("--reset-from", type=Path,
+                        help="once per checkpoint: go back to its weights (and optimizer), with the starting networks "
+                             "net{N}_00000 as the best again; the run's games, counters and windows are kept")
     parser.add_argument("--engine-dir", type=Path, default=ROOT / "build")
     args = parser.parse_args()
     sizes = [int(v) for v in args.sizes.split(",")]
@@ -242,6 +245,29 @@ def main():
         if state["sizes"] != sizes:
             sys.exit(f"this run uses sizes {state['sizes']}")
         print(f"resuming at generation {state['generation']}, candidate {state['candidate']}", flush=True)
+        if args.reset_from and str(args.reset_from) not in [r["from"] for r in state.get("resets", [])]:
+            init = torch.load(args.reset_from, map_location="cpu", weights_only=False)
+            if (init["variant"] if "variant" in init else init["state"]["variant"]) != variant:
+                sys.exit(f"{args.reset_from} is not a {variant}")
+            weights = init.get("ema") or init["model"]
+            model.load_state_dict(weights)
+            ema.load_state_dict(weights)
+            if "optimizer" in init:
+                optimizer.load_state_dict(init["optimizer"])
+            grad_norms.clear()
+            grad_norms.extend(init.get("grad_norms", []))
+            for n in sizes:
+                state["best"][str(n)] = str(run / "nets" / f"net{n}_00000.bin")
+                # The progress checks start a new chain from the starting network.
+                with open(run / f"checks{n}.jsonl", "a") as f:
+                    f.write(json.dumps({"generation": state["generation"] - 1, "net": f"net{n}_00000.bin",
+                                        "match": None, "reset_from": str(args.reset_from)}) + "\n")
+            state["best_history"].append(dict(state["best"]))
+            state.setdefault("resets", []).append({"from": str(args.reset_from), "generation": state["generation"],
+                                                   "lr": args.lr})
+            T.save_state(run, model, ema, optimizer, state, grad_norms)
+            print(f"reset to the weights of {args.reset_from} before generation {state['generation']}; "
+                  f"best: {state['best']}", flush=True)
     else:
         model.load_state_dict(weights)
         ema.load_state_dict(weights)
