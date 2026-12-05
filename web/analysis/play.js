@@ -530,7 +530,7 @@ function renderOnce() {
     status.classList.add("thinking");
   } else if (humanToMove()) {
     const passed = state.last === "pass" && state.moves.length > 0 ? `${colorName(other(state.to_move))} passed. ` : "";
-    status.textContent = `${passed}${colorName(state.to_move)} to move` + (state.analyzing ? " · dimwit is analyzing" : "");
+    status.textContent = `${passed}${colorName(state.to_move)} to move`;
   } else {
     const mine = state.human === "B" ? "Play Black" : "Play White";
     status.textContent = `dimwit (${colorName(state.to_move)}) to move: press ${mine} to let it` +
