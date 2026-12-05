@@ -498,7 +498,7 @@ function render() {
   } else {
     const mine = state.human === "B" ? "Play Black" : "Play White";
     status.textContent = `dimwit (${colorName(state.to_move)}) to move: press ${mine} to let it` +
-      (state.future && state.future.length ? ", or Redo" : "");
+      "";
   }
 
   const analysis = currentAnalysis() || state.previous_analysis;

@@ -562,8 +562,11 @@ class Game:
         return None
 
     def redo(self):
+        """Replays one move. Against the engine, the person then plays the side to move, as after undo."""
         if not self.future:
             return "There is nothing to redo."
+        if self.human != "both":
+            self.human = "W" if self.future[0][0] == "B" else "B"
         return self.goto(len(self.moves) + 1)
 
     def undo(self):
