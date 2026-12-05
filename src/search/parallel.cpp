@@ -418,7 +418,8 @@ struct ParallelSearch::Impl {
     // The node's pending count includes this descent, which has no child yet.
     const double others = static_cast<double>(node.pending.load(std::memory_order_relaxed)) - 1;
     const double explore =
-        params.exploration * sigma_eff * std::sqrt(visits - 1 + std::max(0.0, others) + 0.01);
+        (params.exploration + params.exploration_growth * std::log1p(visits / params.exploration_base)) * sigma_eff *
+        std::sqrt(visits - 1 + std::max(0.0, others) + 0.01);
 
     uint32_t best = kNoEdge;
     double best_score = -std::numeric_limits<double>::infinity();

@@ -18,6 +18,7 @@ const char* const kUsage =
     "  [--fpu-reduction 0.5] [--fpu-reduction-b R] [--exploration 2.5] [--exploration-b K]\n"
     "  [--fixed-sigma-prior 1] [--fixed-sigma-prior-b 1]  0: below the root, a node starts from its parent's spread (the original)\n"
     "  [--constant-sigma 0] [--constant-sigma-b 0]  when positive, the exploration scale in points (plain PUCT)\n"
+    "  [--exploration-growth 0] [--exploration-growth-b G] [--exploration-base 1000] [--exploration-base-b B]\n"
     "  [--progress 0]  prints the score of the first N, 2N, ... games as they finish (N even)\n"
     "  [--win-weight 0] [--komi 0]  K and komi, as in gtp. K > 0 needs win heads; komi decides wins\n"
     "  Settings without -b apply to both networks unless the -b form overrides them for B.\n";
@@ -77,6 +78,8 @@ int main(int argc, char** argv) {
     take_double("fixed-sigma-prior", fixed_sigma);
     cfg.search.fixed_sigma_prior = fixed_sigma != 0;
     take_double("constant-sigma", cfg.search.constant_sigma);
+    take_double("exploration-growth", cfg.search.exploration_growth);
+    take_double("exploration-base", cfg.search.exploration_base);
     take_double("win-weight", cfg.win_weight);
     take_double("komi", cfg.komi);
     cfg.search_b = cfg.search;
@@ -88,6 +91,8 @@ int main(int argc, char** argv) {
     take_double("fixed-sigma-prior-b", fixed_sigma_b);
     cfg.search_b.fixed_sigma_prior = fixed_sigma_b != 0;
     take_double("constant-sigma-b", cfg.search_b.constant_sigma);
+    take_double("exploration-growth-b", cfg.search_b.exploration_growth);
+    take_double("exploration-base-b", cfg.search_b.exploration_base);
     for (const search::Params* p : {&cfg.search, &cfg.search_b}) {
       if (!(p->policy_temperature > 0 && p->policy_temperature <= 100) ||
           !(p->uniform_prior >= 0 && p->uniform_prior < 1)) {
@@ -95,6 +100,9 @@ int main(int argc, char** argv) {
       }
       if (!(p->fpu_reduction >= 0 && p->fpu_reduction <= 10)) {
         throw std::invalid_argument("FPU reductions must be in [0, 10]");
+      }
+      if (!(p->exploration_growth >= 0 && p->exploration_base > 0)) {
+        throw std::invalid_argument("exploration growth must be >= 0 and its base positive");
       }
       if (!(p->exploration > 0 && p->exploration <= 100)) {
         throw std::invalid_argument("exploration must be in (0, 100]");

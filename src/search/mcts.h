@@ -84,6 +84,10 @@ struct Params {
   // When positive, the exploration scale (sigma_eff, in points) is this constant at every node instead of the
   // node's measured spread: plain PUCT, exploration * constant_sigma * sqrt(N) * prior / (1 + n). Zero: measured.
   double constant_sigma = 0;
+  // HighNoon's slowly growing exploration constant: at a node with N visits the constant is
+  // exploration + exploration_growth * log(1 + N / exploration_base). Zero growth: constant.
+  double exploration_growth = 0;
+  double exploration_base = 1000;
   // At a noised root, take the first-play value from the network's evaluation of the root alone,
   // instead of blending in the searched value of the moves tried so far. Otherwise a confident
   // favorite that searches badly drags the first-play value down with it, and untried moves stay
