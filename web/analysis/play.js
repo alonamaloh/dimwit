@@ -129,8 +129,11 @@ function element(name, attributes, parent) {
 
 // The analysis of the position on the board, if it was searched.
 const currentAnalysis = () => (state && state.analysis && state.analysis.ply === state.moves.length ? state.analysis : null);
+// The position's mean ownership, or, while a candidate is pointed at, the mean over that candidate's subtree.
 function ownershipShown() {
   const analysis = currentAnalysis() || (state && state.previous_analysis);
+  const row = pvMove && analysis && analysis.moves.find((m) => m.move === pvMove);
+  if (row && row.ownership) return row.ownership;
   return (analysis && analysis.ownership) || (state && state.ownership) || null;
 }
 
@@ -166,7 +169,7 @@ function drawBoard() {
       element("line", { class: "cross", x1: x - d, y1: y + d, x2: x + d, y2: y - d }, svg);
     }
   });
-  if (state && display === "ownership" && !line) drawStoneOwnership(svg, board);
+  if (state && display === "ownership") drawStoneOwnership(svg, board);
   if (line) {
     for (const [index, number] of line.numbers) {
       const [x, y] = point(index);

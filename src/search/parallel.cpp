@@ -604,6 +604,35 @@ struct ParallelSearch::Impl {
     backup(r.path, value, sign * r.score, owner);
   }
 
+  // The mean ownership over a subtree, weighted as the root's: each evaluated position once, a finished
+  // game once per visit. Called with backup_mutex held, so every visited node is fully expanded.
+  std::vector<float> subtree_ownership(uint32_t top) const {
+    std::vector<int64_t> sum(area, 0);
+    int64_t weight = 0;
+    std::vector<uint32_t> stack{top};
+    while (!stack.empty()) {
+      const uint32_t id = stack.back();
+      stack.pop_back();
+      const Node& node = nodes[id];
+      const uint32_t visits = node.visits.load(std::memory_order_acquire);
+      if (visits == 0) continue;
+      const int8_t* owner = analysis.owner(id);
+      const int64_t w = node.terminal ? visits : 1;
+      for (int i = 0; i < area; ++i) sum[i] += w * owner[i];
+      weight += w;
+      if (node.terminal) continue;
+      for (uint32_t i = 0; i < node.num_edges; ++i) {
+        const uint32_t c = edges[node.first_edge + i].child.load(std::memory_order_acquire);
+        if (c != 0) stack.push_back(c);
+      }
+    }
+    std::vector<float> out(area, 0.0f);
+    if (weight > 0) {
+      for (int i = 0; i < area; ++i) out[i] = static_cast<float>(static_cast<double>(sum[i]) / (127.0 * weight));
+    }
+    return out;
+  }
+
   // A further visit to a finished game.
   void backup_terminal(const std::vector<uint32_t>& path) {
     const uint32_t id = path.back();
@@ -691,6 +720,7 @@ struct ParallelSearch::Impl {
       move.prior = edge.prior;
       move.margin_black = analysis.margin(candidate.child) / candidate.visits;
       if (out.has_win) move.win_black = win_black(candidate.child, next);
+      move.ownership = subtree_ownership(candidate.child);
       uint32_t id = candidate.child;
       while (move.pv.size() < kMaxPvMoves) {
         const Node& node = nodes[id];

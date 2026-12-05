@@ -139,7 +139,16 @@ std::string log_analysis_json(const search::SearchAnalysis& analysis, const Anal
       if (j > 0) out += ',';
       out += "\"" + format_vertex(move.pv[j], n) + "\"";
     }
-    out += "]}";
+    out += "]";
+    if (!move.ownership.empty()) {  // The subtree's mean ownership, as the position's.
+      out += ",\"ownership\":[";
+      for (size_t i = 0; i < move.ownership.size(); ++i) {
+        if (i > 0) out += ',';
+        out += std::to_string(std::lround(move.ownership[i] * 100));
+      }
+      out += "]";
+    }
+    out += "}";
   }
   out += "]}";
   return out;

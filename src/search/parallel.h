@@ -101,6 +101,7 @@ struct MoveAnalysis {
   double margin_black = 0;
   double win_black = 0;       // In [-1, 1]. Meaningful only if SearchAnalysis::has_win.
   std::vector<go::Point> pv;  // The expected line after this move.
+  std::vector<float> ownership;  // [n*n] mean over this move's subtree, as the root's; +1 is Black's.
 };
 
 struct SearchAnalysis {

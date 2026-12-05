@@ -223,7 +223,8 @@ class Game:
                     "moves": [{"move": m["move"].upper() if m["move"].lower() != "pass" else "pass",
                                "visits": m["visits"], "score": round(m["score"], 2),
                                "winrate": None if m.get("win") is None else round(m["win"], 4),
-                               "prior": m.get("prior"), "pv": [v.upper() for v in m.get("pv", [])]}
+                               "prior": m.get("prior"), "pv": [v.upper() for v in m.get("pv", [])],
+                               "ownership": [round(v / 100, 2) for v in m["ownership"]] if m.get("ownership") else None}
                               for m in report.get("moves", [])]}
         old = self.analyses.get(ply)
         if old and old.get("session") != session and old["visits"] > analysis["visits"]:
