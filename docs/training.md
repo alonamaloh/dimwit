@@ -160,13 +160,27 @@ of the gain may come from the low final learning rate rather than the width; tha
 - The candidate is exported once per size, each file with its own C, and gated on both sizes. It is kept
   unless the mean of the two margins is worse by more than 2 standard errors.
 - The progress checks run on each size, every 10 generations.
-- The learning rate is a constant 0.002, well below the single-size ladders' 0.0125, to keep the benefit of
-  the offline run's low final rate. The first 12 generations trained at 0.005, and in 10 generations the
-  network lost ground against its starting point: -0.96 +/- 0.32 points per game on 13x13 and -0.55 +/- 0.15
-  on 9x9 (1,600 games each). So at generation 12 the network went back to the starting weights
-  (`--reset-from`) and continued at 0.002, keeping all the games played so far.
+- The learning rate is a constant 0.002, well below the single-size ladders' 0.0125, and each size trains on a
+  fixed window as wide as the offline run's: the newest 5 million 13x13 positions and 9.5 million 9x9 positions
+  (about 100 and 200 generations of the old ladders). The board inputs are stored as bytes, which halves the
+  memory; the buffers take about 15 GB.
 - At the start, each buffer was filled from the single-size ladder's newest games (32 generations of 13x13,
   39 of 9x9; the 9x9 window grew to 3 million positions, as on its old ladder, from generation 3), so the new games replace them gradually.
+
+**How those settings were chosen.** The first 12 generations trained at 0.005 on narrower windows (1.5 million
+13x13 and 2-3 million 9x9 positions, the old ladders' own). Then `python/tools/replay_mixed.py` redid the
+training of those generations from the starting network on the same games, with each generation's gate, a
+1,600-game check per size against the starting network after 10 generations, and the life-and-death tests:
+
+| After 10 generations, against the start | 13x13 | 9x9 |
+|---|---|---|
+| Narrow windows, learning rate 0.005 (the ladder as it ran) | -0.96 +/- 0.32 points | -0.55 +/- 0.15 |
+| Narrow windows, 0.002 (replay) | -0.21 +/- 0.31 | -0.47 +/- 0.15 |
+| Wide windows, 0.002 (replay) | -0.46 +/- 0.31 | +0.06 +/- 0.16 |
+
+The lower learning rate kept the 13x13 strength, and the wide window the 9x9 strength; no run changed the
+life-and-death results. From generation 13 the ladder continues from the wide replay's network
+(`--reset-from`), keeping all its games.
 
 More sizes, such as 19x19, can be added with `--sizes`.
 
@@ -175,12 +189,14 @@ More sizes, such as 19x19, can be added with `--sizes`.
 ```
 python/mixed_ladder.py --run runs/mixed --init runs/mixed_c192/checkpoint.pt \
   --seed-run 13:runs/main13:277 --seed-run 9:runs/main:929 \
-  --sizes 13,9 --games 500,1000 --shares 0.5,0.5 --lr 0.002 --reset-from runs/mixed_c192/checkpoint.pt \
-  --exploration 3.5,2.5 --branch-fraction 0.1,0.2 --swing-points 20,10 --swing-chain 10,5 --window-max 2000000,3000000
+  --sizes 13,9 --games 500,1000 --shares 0.5,0.5 --lr 0.002 --reset-from runs/mixed/replay002wide/checkpoint.pt \
+  --exploration 3.5,2.5 --branch-fraction 0.1,0.2 --swing-points 20,10 --swing-chain 10,5 \
+  --window-max 5000000,9500000 --window-min 5000000,9500000
 ```
 
 The other settings default to the 13x13 ladder's (below). `--init` and `--seed-run` matter only for the first
-generation, and `--reset-from` acts only once per checkpoint. `touch runs/mixed/STOP` stops it after the current generation; the same command resumes it.
+generation, and `--reset-from` acts only once per checkpoint. `touch runs/mixed/STOP` stops it after the current
+generation; the same command resumes it.
 
 ## Settings of the 13x13 ladder (until 2026-12-04)
 
