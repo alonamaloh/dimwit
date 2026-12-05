@@ -305,6 +305,49 @@ def policy_surprise(model, rows, device):
     return out
 
 
+def surprise_cache_file(cache_dir, path):
+    """The cache file of a generation folder's policy surprise (one file per folder, whichever run it belongs to)."""
+    return Path(cache_dir) / (str(Path(path).resolve()).strip("/").replace("/", "__") + ".npz")
+
+
+def save_surprise(cache_dir, path, rows, kl):
+    """Records each row's KL, keyed by (game_id, move_number), so a restart reuses it instead of rerunning the
+    network on the whole window (most of a reload's time) and keeps the weights the uninterrupted run had."""
+    f = surprise_cache_file(cache_dir, path)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    keys = (rows["game_id"].astype(np.uint64) << np.uint64(16)) | rows["move_number"].astype(np.uint64)
+    tmp = f.with_name(f.name + ".tmp.npz")
+    np.savez(tmp, keys=keys, kl=np.asarray(kl, np.float32))
+    os.replace(tmp, f)
+
+
+def cached_surprise(cache_dir, path, model, rows, device):
+    """policy_surprise of rows, from the cache where recorded; the rows missing from it are evaluated now (and the
+    cache completed)."""
+    f = surprise_cache_file(cache_dir, path)
+    keys = (rows["game_id"].astype(np.uint64) << np.uint64(16)) | rows["move_number"].astype(np.uint64)
+    kl = np.full(len(rows), np.nan, np.float32)
+    ck, cv = np.zeros(0, np.uint64), np.zeros(0, np.float32)
+    if f.exists():
+        with np.load(f) as c:
+            ck, cv = c["keys"], c["kl"]
+        order = np.argsort(ck)
+        ck, cv = ck[order], cv[order]
+        at = np.minimum(np.searchsorted(ck, keys), max(len(ck) - 1, 0))
+        hit = (len(ck) > 0) & (ck[at] == keys) if len(ck) else np.zeros(len(keys), bool)
+        kl[hit] = cv[at[hit]]
+    missing = np.isnan(kl)
+    if missing.any():
+        kl[missing] = policy_surprise(model, rows[missing], device)
+        # Keep what the cache had for rows not asked for this time.
+        new_keys = keys[missing]
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f.name + ".tmp.npz")
+        np.savez(tmp, keys=np.concatenate([ck, new_keys]), kl=np.concatenate([cv, kl[missing]]).astype(np.float32))
+        os.replace(tmp, f)
+    return kl
+
+
 def surprise_weights(kl, fraction):
     """KataGo's policy surprise weighting, per generation: 1 - fraction of the weight spread evenly
     and fraction in proportion to the surprise. The mean weight stays 1."""

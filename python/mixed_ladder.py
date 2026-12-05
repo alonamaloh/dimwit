@@ -339,8 +339,8 @@ def main():
     recent_held = {n: deque(maxlen=T.SCALE_GENERATIONS) for n in sizes}
     windows = {}
 
-    def weigh(rows):
-        return T.surprise_weights(T.policy_surprise(ema, rows, device), args.surprise_weight)
+    def weigh(path, rows):
+        return T.surprise_weights(T.cached_surprise(run / "surprise_cache", path, ema, rows, device), args.surprise_weight)
 
     begin = time.time()
     for n in sizes:
@@ -349,7 +349,7 @@ def main():
         for k, (path, g) in enumerate(plan):  # Oldest first, straight into the buffers.
             train_rows, held_rows = T.load_generation(path, g, rng)
             replays[n].add(train_rows, T.next_visits(path, train_rows),
-                           weigh(train_rows) if args.surprise_weight > 0 else None)
+                           weigh(path, train_rows) if args.surprise_weight > 0 else None)
             holdouts[n].add(held_rows)
             if k >= len(plan) - T.SCALE_GENERATIONS:
                 recent_held[n].append(load_held(path, g))
@@ -417,6 +417,7 @@ def main():
             train_rows, held_rows = T.load_generation(final, generation, rng)
             newest = T.evaluate(ema, train_rows, device)
             kl = T.policy_surprise(ema, train_rows, device)
+            T.save_surprise(run / "surprise_cache", final, train_rows, kl)
             weights = T.surprise_weights(kl, args.surprise_weight) if args.surprise_weight > 0 else None
             swing_record = None
             if branch_fraction[n] > 0:
