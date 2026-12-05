@@ -14,6 +14,7 @@ namespace {
 const char* const kUsage =
     "usage: match --a FILE --b FILE [--size 9] [--pairs 100] [--visits 100] [--visits-b N]\n"
     "  [--opening-moves 5] [--workers 4] [--batch 32] [--seed 1] [--json FILE]\n"
+    "  [--high-openings 0]  1: the random opening moves only on the third line or higher\n"
     "  [--policy-temperature 1] [--uniform-prior 0] [--policy-temperature-b T] [--uniform-prior-b U]\n"
     "  [--fpu-reduction 0.5] [--fpu-reduction-b R] [--exploration 2.5] [--exploration-b K]\n"
     "  [--fixed-sigma-prior 1] [--fixed-sigma-prior-b 1]  0: below the root, a node starts from its parent's spread (the original)\n"
@@ -59,6 +60,9 @@ int main(int argc, char** argv) {
     take_int("visits", cfg.visits);
     take_int("visits-b", cfg.visits_b);
     take_int("opening-moves", cfg.opening_moves);
+    int high_openings = cfg.high_openings ? 1 : 0;
+    take_int("high-openings", high_openings);
+    cfg.high_openings = high_openings != 0;
     take_int("workers", cfg.workers);
     take_int("batch", cfg.batch);
     take_int("progress", cfg.progress);

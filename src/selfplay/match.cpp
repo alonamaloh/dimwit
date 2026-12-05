@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "selfplay/match.h"
 
 #include <array>
@@ -184,8 +185,13 @@ class MatchRunner {
     go::Game position(n_, 0.0);
     std::vector<go::Point> legal;
     go::PointMask superko;
+    const auto is_low = [this](go::Point p) {
+      const int x = p % go::kStride - 1, y = p / go::kStride - 1;
+      return std::min({x, y, n_ - 1 - x, n_ - 1 - y}) < 2;  // First or second line.
+    };
     for (int i = 0; i < cfg_.opening_moves; ++i) {
       position.classify_moves(legal, superko);
+      if (cfg_.high_openings) legal.erase(std::remove_if(legal.begin(), legal.end(), is_low), legal.end());
       if (legal.empty()) break;
       position.play(legal[opening_rng() % legal.size()]);
     }

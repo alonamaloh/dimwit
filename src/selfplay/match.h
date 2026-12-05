@@ -15,6 +15,8 @@ struct MatchConfig {
   int visits = 100;
   int visits_b = 0;  // Visits for network B; 0 means the same as network A.
   int opening_moves = 5;
+  // Random opening moves only on the third line or higher (as 95% of self-play openings). Off: any legal move.
+  bool high_openings = false;
   int workers = 4;
   int batch = 32;  // Games per worker.
   int max_moves_per_point = 3;
