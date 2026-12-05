@@ -227,7 +227,7 @@ bool Search::next_leaf() {
       }
       double sigma = 0;
       const uint32_t edge = select_edge(node, sigma_prior, id == 0, sigma);
-      sigma_prior = sigma;
+      if (!params_.fixed_sigma_prior) sigma_prior = sigma;
       if (edges_[edge].child == 0) {
         edges_[edge].child = static_cast<uint32_t>(nodes_.size());
         nodes_.emplace_back();  // Invalidates node.

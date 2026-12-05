@@ -16,6 +16,7 @@ const char* const kUsage =
     "  [--opening-moves 5] [--workers 4] [--batch 32] [--seed 1] [--json FILE]\n"
     "  [--policy-temperature 1] [--uniform-prior 0] [--policy-temperature-b T] [--uniform-prior-b U]\n"
     "  [--fpu-reduction 0.5] [--fpu-reduction-b R] [--exploration 2.5] [--exploration-b K]\n"
+    "  [--fixed-sigma-prior 0] [--fixed-sigma-prior-b 0]  1: every node starts from the root's sigma prior\n"
     "  [--progress 0]  prints the score of the first N, 2N, ... games as they finish (N even)\n"
     "  [--win-weight 0] [--komi 0]  K and komi, as in gtp. K > 0 needs win heads; komi decides wins\n"
     "  Settings without -b apply to both networks unless the -b form overrides them for B.\n";
@@ -71,6 +72,9 @@ int main(int argc, char** argv) {
     take_double("uniform-prior", cfg.search.uniform_prior);
     take_double("fpu-reduction", cfg.search.fpu_reduction);
     take_double("exploration", cfg.search.exploration);
+    double fixed_sigma = cfg.search.fixed_sigma_prior ? 1 : 0;
+    take_double("fixed-sigma-prior", fixed_sigma);
+    cfg.search.fixed_sigma_prior = fixed_sigma != 0;
     take_double("win-weight", cfg.win_weight);
     take_double("komi", cfg.komi);
     cfg.search_b = cfg.search;
@@ -78,6 +82,9 @@ int main(int argc, char** argv) {
     take_double("uniform-prior-b", cfg.search_b.uniform_prior);
     take_double("fpu-reduction-b", cfg.search_b.fpu_reduction);
     take_double("exploration-b", cfg.search_b.exploration);
+    double fixed_sigma_b = cfg.search_b.fixed_sigma_prior ? 1 : 0;
+    take_double("fixed-sigma-prior-b", fixed_sigma_b);
+    cfg.search_b.fixed_sigma_prior = fixed_sigma_b != 0;
     for (const search::Params* p : {&cfg.search, &cfg.search_b}) {
       if (!(p->policy_temperature > 0 && p->policy_temperature <= 100) ||
           !(p->uniform_prior >= 0 && p->uniform_prior < 1)) {

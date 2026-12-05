@@ -511,7 +511,7 @@ struct ParallelSearch::Impl {
       next.pending.fetch_add(1, std::memory_order_relaxed);
       w.path.push_back(child);
       w.moves.push_back(edge.move);
-      sigma_prior = sigma;
+      if (!params.fixed_sigma_prior) sigma_prior = sigma;
       id = child;
     }
   }
