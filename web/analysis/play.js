@@ -182,7 +182,9 @@ function drawBoard() {
     const [x, y] = point(index);
     element("circle", { class: `last-${board[index]}`, cx: x, cy: y, r: STEP * 0.22 }, svg);
   }
-  if (!pendingMove && !line) drawCandidates(svg, board);
+  // The circle also shows dimwit's choice while it searches (once the server has your move).
+  const caughtUp = !pendingMove || (state.moves.length && state.moves[state.moves.length - 1][1] === pendingMove);
+  if (caughtUp && !line) drawCandidates(svg, board);
 
   const ghost = element("g", { class: "ghost-layer" }, svg);
   drawGhost(ghost);
@@ -258,7 +260,7 @@ function pvLine() {
 function drawCandidates(svg, board) {
   const analysis = currentAnalysis();
   if (!analysis) return;
-  if (!humanToMove() || state.over) return;
+  if (state.over || state.scoring) return;
   const top = analysis.moves[0];
   if (!top || top.move === "pass" || !top.visits) return;
   const [x, y] = point(toIndex(top.move));
