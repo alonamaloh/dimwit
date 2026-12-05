@@ -172,11 +172,6 @@ function drawBoard() {
       const [x, y] = point(index);
       element("text", { class: `pv-text-${board[index]}`, x, y }, svg).textContent = String(number);
     }
-    const ring = toIndex(line.move);
-    if (line.move !== "pass") {
-      const [x, y] = point(ring);
-      element("circle", { class: "cand-ring", cx: x, cy: y, r: STEP * 0.58 }, svg);
-    }
   }
 
   const last = line ? null : pendingStone ? pendingMove : pendingMove ? null : state.last;
@@ -241,7 +236,8 @@ function pvLine() {
   }
   const numbers = new Map();
   let color = analysis.to_move;
-  row.pv.slice(0, PV_MOVES).forEach((vertex, i) => {
+  // The engine's line starts after the candidate: the candidate is move 1.
+  [row.move, ...row.pv].slice(0, PV_MOVES).forEach((vertex, i) => {
     if (vertex.toLowerCase() !== "pass") {
       const index = toIndex(vertex);
       const played = place(board, index, color);
@@ -374,7 +370,7 @@ function renderCandidates() {
     tr.classList.toggle("on", m.move === pvMove || m.move === boardCandidate);
     tr.replaceChildren(cell(`${rank + 1}. ${m.move}`, m.move === played ? "played" : rank === 0 ? "best" : ""),
       cell(m.visits.toLocaleString()), cell(scoreText(m.score)), cell(percent(m.winrate)), cell(percent(m.prior, 1)));
-    tr.title = m.pv.length ? `Line: ${m.pv.join(" ")}` : "";
+    tr.title = `Line: ${[m.move, ...m.pv].join(" ")}`;
     if (body.rows[index] !== tr) body.insertBefore(tr, body.rows[index] || null);
     return tr;
   });
@@ -391,7 +387,7 @@ function renderCandidates() {
     }
   }
   const row = pvMove && analysis.moves.find((m) => m.move === pvMove);
-  $("pv").textContent = row ? `Line: ${row.pv.slice(0, PV_MOVES).join(" ")}` :
+  $("pv").textContent = row ? `Line: ${[row.move, ...row.pv].slice(0, PV_MOVES).join(" ")}` :
     "Point at a candidate to see its line on the board.";
 }
 
