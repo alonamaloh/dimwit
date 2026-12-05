@@ -143,7 +143,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .chart svg { cursor: pointer; }
 .chart .future { opacity: 0.35; }
 .chart .line.future { stroke-dasharray: 4 3; }
-.cand-ring { fill: none; stroke: var(--accent); stroke-width: 0.6; }
+.top-move { fill: none; stroke: #8b3fd9; stroke-width: 0.55; stroke-dasharray: 1.1 0.8; }
 #candidates tbody tr { cursor: pointer; }
 .note { margin: 0; font-size: 0.8rem; color: var(--muted); }
 [hidden] { display: none !important; }

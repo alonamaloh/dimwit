@@ -11,7 +11,6 @@ const STARS = {
 };
 const STONE_RADIUS = 0.47;  // In steps.
 const LABEL_BAND = 3.2;     // Room for a label between the edge stones and the side of the board.
-const CANDIDATES_ON_BOARD = 8;
 
 let N = 9, MARGIN = 7, STEP = (100 - 2 * MARGIN) / (N - 1);
 let state = null;
@@ -255,17 +254,15 @@ function pvLine() {
   return { board, numbers, move: row.move };
 }
 
-// The search's top candidates as numbered marks (1 is the most visited), or one candidate's line.
+// The search's most visited move, circled.
 function drawCandidates(svg, board) {
   const analysis = currentAnalysis();
   if (!analysis) return;
   if (!humanToMove() || state.over) return;
-  analysis.moves.slice(0, CANDIDATES_ON_BOARD).forEach((m, rank) => {
-    if (m.move === "pass" || !m.visits) return;
-    const [x, y] = point(toIndex(m.move));
-    element("circle", { class: rank === 0 ? "cand best" : "cand", cx: x, cy: y, r: STEP * 0.3 }, svg);
-    element("text", { class: "cand-text", x, y }, svg).textContent = String(rank + 1);
-  });
+  const top = analysis.moves[0];
+  if (!top || top.move === "pass" || !top.visits) return;
+  const [x, y] = point(toIndex(top.move));
+  element("circle", { class: "top-move", cx: x, cy: y, r: STEP * 0.36 }, svg);
 }
 
 function drawGhost(ghost) {
