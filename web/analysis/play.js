@@ -224,32 +224,29 @@ function drawStoneOwnership(svg, board, skip) {
   });
 }
 
-// The candidate's line played out from the position it was searched in: the board after it, with each
-// stone of the line numbered (a stone later captured is gone, as in the game).
+// The candidate's line as a sequence: its moves numbered on top of the position it was searched in, nothing
+// captured. It stops before a move onto a point already taken (after a capture within the line).
 function pvLine() {
   if (!pvMove || !state) return null;
   const analysis = currentAnalysis() || state.previous_analysis;
   const row = analysis && analysis.moves.find((m) => m.move === pvMove);
   if (!row) return null;
-  let board = Array(N * N).fill(".");
+  const board = Array(N * N).fill(".");
   for (const [color, move] of state.moves.slice(0, analysis.ply)) {
-    if (move !== "pass") board = place(board, toIndex(move), color).board || board;
+    if (move === "pass") continue;
+    const played = place(board, toIndex(move), color).board;
+    if (played) board.splice(0, board.length, ...played);
   }
   const numbers = new Map();
   let color = analysis.to_move;
-  // The engine's line starts after the candidate: the candidate is move 1.
-  [row.move, ...row.pv].slice(0, PV_MOVES).forEach((vertex, i) => {
-    if (vertex.toLowerCase() !== "pass") {
-      const index = toIndex(vertex);
-      const played = place(board, index, color);
-      if (played.board) {
-        board = played.board;
-        for (const [q, n] of numbers) if (board[q] === ".") numbers.delete(q);
-        numbers.set(index, i + 1);
-      }
-    }
-    color = other(color);
-  });
+  const line = [row.move, ...row.pv].slice(0, PV_MOVES);
+  for (let i = 0; i < line.length; i++, color = other(color)) {
+    if (line[i].toLowerCase() === "pass") continue;
+    const index = toIndex(line[i]);
+    if (board[index] !== ".") break;
+    board[index] = color;
+    numbers.set(index, i + 1);
+  }
   return { board, numbers, move: row.move };
 }
 
