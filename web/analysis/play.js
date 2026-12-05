@@ -662,8 +662,9 @@ $("resign").addEventListener("click", () => {
 $("show-plain").addEventListener("click", () => { display = "plain"; render(); });
 $("show-owner").addEventListener("click", () => { display = "ownership"; render(); });
 $("new-game").addEventListener("click", () => {
-  if (state && state.moves.length > 0 && !state.over && !confirm("Start a new game? You will play Black.")) return;
-  request("/api/new", { color: "B" });
+  if (state && state.moves.length > 0 && !state.over && !confirm("Start a new game?")) return;
+  // Two players stay two players; otherwise you play Black.
+  request("/api/new", { color: state && state.human === "both" ? "both" : "B" });
 });
 for (const [id, human] of [["mode-black", "B"], ["mode-white", "W"], ["mode-both", "both"]]) {
   // The highlighted side again lets dimwit move when it is waiting at its turn.
