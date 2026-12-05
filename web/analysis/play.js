@@ -133,7 +133,9 @@ const currentAnalysis = () => (state && state.analysis && state.analysis.ply ===
 function ownershipShown() {
   if (previewPosition()) return null;
   const analysis = currentAnalysis() || (state && state.previous_analysis);
-  const row = pvMove && analysis && analysis.moves.find((m) => m.move === pvMove);
+  // A candidate pointed at in the list, or on the board: the mean over its subtree.
+  const pointed = pvMove || boardCandidate;
+  const row = pointed && analysis && analysis.moves.find((m) => m.move === pointed);
   if (row && row.ownership) return row.ownership;
   return (analysis && analysis.ownership) || (state && state.ownership) || null;
 }
@@ -298,6 +300,8 @@ function onPointerMove(event, svg, ghost) {
     for (const row of document.querySelectorAll("#candidates tbody tr")) {
       row.classList.toggle("on", row.dataset.move === boardCandidate || row.dataset.move === pvMove);
     }
+    // In the ownership view the shading follows the candidate under the pointer.
+    if (display === "ownership") $("board").replaceChildren(drawBoard());
   }
 }
 
@@ -692,6 +696,7 @@ $("board").addEventListener("pointerleave", () => {
   if (boardCandidate) {
     boardCandidate = null;
     for (const row of document.querySelectorAll("#candidates tbody tr")) row.classList.toggle("on", row.dataset.move === pvMove);
+    if (display === "ownership") $("board").replaceChildren(drawBoard());
   }
 });
 
