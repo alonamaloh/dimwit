@@ -78,8 +78,9 @@ struct Params {
   double fpu_reduction = 0.5;        // In standard deviations. Zero at a noised root.
   // True: every node starts from the root's sigma prior (board size / 3), so a node is searched the same wherever
   // it sits, and a subtree grown while pondering or before tree reuse means what a fresh search would. False (the
-  // original): below the root each node starts from its parent's measured spread.
-  bool fixed_sigma_prior = false;
+  // original): below the root each node starts from its parent's measured spread. Default true since 2026-12-05
+  // (the user's choice, after CGOS game 284637 and a 1,600-game match: +0.29 +/- 0.24 points per game).
+  bool fixed_sigma_prior = true;
   // At a noised root, take the first-play value from the network's evaluation of the root alone,
   // instead of blending in the searched value of the moves tried so far. Otherwise a confident
   // favorite that searches badly drags the first-play value down with it, and untried moves stay

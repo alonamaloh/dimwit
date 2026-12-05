@@ -28,7 +28,7 @@ const char* const kUsage =
     "  [--policy-temperature 1] [--uniform-prior 0]  priors are (1 - U) * softmax(logits / T)\n"
     "  + U / legal moves\n"
     "  [--exploration 2.5]  how much the search explores, per standard deviation of value\n"
-    "  [--fixed-sigma-prior 0]  1: every node starts from the root's sigma prior, as the root does\n"
+    "  [--fixed-sigma-prior 1]  0: below the root, a node starts from its parent's spread (the original)\n"
     "  [--fpu-reduction 0.5]  first-play value of an unvisited move: the node's value minus R value\n"
     "  standard deviations, scaled by the square root of the visited prior\n"
     "  [--ponder 0]  keep searching while the opponent thinks. Needs a clock and no --visits\n"
