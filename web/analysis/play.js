@@ -25,6 +25,7 @@ let display = "plain";     // "plain" or "ownership".
 let pvMove = null;         // The candidate whose line is drawn on the board.
 let boardCandidate = null; // The candidate under the pointer on the board, highlighted in the list.
 let listHovered = false;   // While the pointer is on the list, its order holds still.
+let listPointer = null;    // Where the pointer is on the list, to find its row again after a redraw.
 const PV_MOVES = 12;       // How much of a candidate's line the board shows.
 let message = null;
 
@@ -463,7 +464,23 @@ function renderChart() {
   box.replaceChildren(svg);
 }
 
+// The candidate row under a still pointer can change (a move played, rows updated): find it again.
+function refreshListHover() {
+  if (!listHovered || !listPointer) return false;
+  const at = document.elementFromPoint(listPointer[0], listPointer[1]);
+  const row = at && at.closest("#candidates tbody tr");
+  const move = row ? row.dataset.move : null;
+  if (move === pvMove) return false;
+  pvMove = move;
+  return true;
+}
+
 function render() {
+  renderOnce();
+  if (refreshListHover()) renderOnce();
+}
+
+function renderOnce() {
   $("board").replaceChildren(drawBoard());
   const status = $("status");
   status.className = "status";
@@ -649,6 +666,7 @@ $("pass").addEventListener("click", () => { pendingMove = "pass"; request("/api/
 // The row under the pointer, found from where the pointer is (rows may have moved under it).
 $("candidates").tBodies[0].addEventListener("pointermove", (event) => {
   listHovered = true;
+  listPointer = [event.clientX, event.clientY];
   const row = event.target.closest("tr");
   const move = row ? row.dataset.move : null;
   if (move && move !== pvMove) { pvMove = move; render(); }
