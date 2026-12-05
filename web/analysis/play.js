@@ -306,21 +306,70 @@ function renderCandidates() {
     current ? "Point at a candidate to see its line on the board." : "";
 }
 
-function renderRecord() {
-  const wrap = $("record").parentElement;
-  const atBottom = wrap.scrollTop + wrap.clientHeight >= wrap.scrollHeight - 4;
-  const body = $("record").tBodies[0];
-  body.replaceChildren(...(state ? state.move_stats : []).map((m) => {
-    const tr = document.createElement("tr");
-    const differs = m.best && m.best !== m.move;
-    tr.append(cell(`${m.ply} ${m.color === "B" ? "●" : "○"}`), cell(m.move, "played"),
-      cell(m.analyzed ? `${m.visits} / ${m.searched_visits}` : "—", m.analyzed ? "" : "muted"),
-      cell(m.analyzed ? scoreText(m.score) : "—", m.analyzed ? "" : "muted"),
-      cell(m.analyzed ? percent(m.prior, 1) : "—", m.analyzed ? "" : "muted"),
-      cell(m.analyzed ? (differs ? m.best : "same") : "—", differs ? "best" : "muted"));
-    return tr;
-  }));
-  if (atBottom) wrap.scrollTop = wrap.scrollHeight;
+// The search's score at every searched position, from Black's side, by the number of moves played.
+let chartHover = null;  // The move number under the pointer.
+function renderChart() {
+  const box = $("score-chart");
+  // Older servers send no score_history: then each played move's average score in the search before it.
+  const series = !state ? [] : state.score_history ? state.score_history :
+    state.move_stats.filter((m) => m.analyzed && m.score !== null).map((m) => ({
+      ply: m.ply, score: m.score, winrate: m.winrate, to_move: other(m.color), visits: m.visits }));
+  const points = series.filter((p) => p.score !== null);
+  const W = Math.max(200, box.clientWidth), H = box.clientHeight || 180;
+  const left = 34, right = 8, top = 8, bottom = 20;
+  const svg = element("svg", { viewBox: `0 0 ${W} ${H}`, role: "img",
+    "aria-label": points.length ? `Search score by move, ${points.length} searched positions, latest ${scoreText(points[points.length - 1].score)}` : "Search score by move: nothing searched yet" });
+  const moves = state ? state.moves.length : 0;
+  const xMax = Math.max(10, moves, ...points.map((p) => p.ply));
+  const limit = Math.max(5, ...points.map((p) => Math.abs(p.score)));
+  const yMax = Math.ceil(limit / 5) * 5;
+  const x = (ply) => left + (W - left - right) * ply / xMax;
+  const y = (score) => top + (H - top - bottom) * (yMax - score) / (2 * yMax);
+  for (const value of [yMax, yMax / 2, 0, -yMax / 2, -yMax]) {
+    element("line", { class: value === 0 ? "zero" : "axis", x1: left, x2: W - right, y1: y(value), y2: y(value) }, svg);
+    element("text", { class: "tick", x: left - 5, y: y(value) + 4, "text-anchor": "end" }, svg).textContent =
+      value === 0 ? "0" : value > 0 ? `B+${value}` : `W+${-value}`;
+  }
+  const step = xMax <= 20 ? 5 : xMax <= 60 ? 10 : 20;
+  for (let ply = 0; ply <= xMax; ply += step) {
+    element("text", { class: "tick", x: x(ply), y: H - 5, "text-anchor": "middle" }, svg).textContent = String(ply);
+  }
+  element("line", { class: "now", x1: x(moves), x2: x(moves), y1: top, y2: H - bottom }, svg);
+  if (points.length) {
+    const line = points.map((p, i) => `${i ? "L" : "M"}${x(p.ply).toFixed(1)},${y(p.score).toFixed(1)}`).join("");
+    const base = `L${x(points[points.length - 1].ply).toFixed(1)},${y(0).toFixed(1)}L${x(points[0].ply).toFixed(1)},${y(0).toFixed(1)}Z`;
+    element("path", { class: "area-B", d: line + base, "clip-path": "url(#above)" }, svg);
+    element("path", { class: "area-W", d: line + base, "clip-path": "url(#below)" }, svg);
+    const defs = element("defs", {}, svg);
+    element("rect", { x: 0, y: 0, width: W, height: y(0) }, element("clipPath", { id: "above" }, defs));
+    element("rect", { x: 0, y: y(0), width: W, height: H - y(0) }, element("clipPath", { id: "below" }, defs));
+    element("path", { class: "line", d: line }, svg);
+    for (const p of points) element("circle", { class: "dot", cx: x(p.ply), cy: y(p.score), r: points.length > 60 ? 1.8 : 2.6 }, svg);
+  }
+  const hoverLayer = element("g", {}, svg);
+  const showHover = () => {
+    hoverLayer.replaceChildren();
+    const hovered = chartHover === null ? null : points.reduce((best, p) =>
+      (best === null || Math.abs(p.ply - chartHover) < Math.abs(best.ply - chartHover) ? p : best), null);
+    if (hovered) {
+      element("line", { class: "cursor", x1: x(hovered.ply), x2: x(hovered.ply), y1: top, y2: H - bottom }, hoverLayer);
+      element("circle", { class: "dot", cx: x(hovered.ply), cy: y(hovered.score), r: 4.5 }, hoverLayer);
+    }
+    const shown = hovered || points[points.length - 1];
+    $("score-tip").textContent = shown
+      ? `${hovered ? "" : "Latest: "}after move ${shown.ply} (${colorName(shown.to_move)} to move): ${scoreText(shown.score)}` +
+        (shown.winrate !== null ? `, Black wins ${percent(shown.winrate)}` : "") + `, ${shown.visits} visits`
+      : "No position searched yet.";
+  };
+  showHover();
+  svg.addEventListener("pointermove", (event) => {
+    const r = svg.getBoundingClientRect();
+    const px = (event.clientX - r.left) * W / r.width;
+    const ply = Math.round((px - left) / (W - left - right) * xMax);
+    if (ply !== chartHover) { chartHover = ply; showHover(); }
+  });
+  svg.addEventListener("pointerleave", () => { chartHover = null; showHover(); });
+  box.replaceChildren(svg);
 }
 
 function render() {
@@ -381,7 +430,7 @@ function render() {
   $("show-plain").setAttribute("aria-pressed", String(display === "plain"));
   $("show-owner").setAttribute("aria-pressed", String(display === "ownership"));
   renderCandidates();
-  renderRecord();
+  renderChart();
   $("note").textContent = `${N}×${N}, komi ${state.komi}, area scoring` +
     (state.strict ? " (Tromp-Taylor: stones on the board at the end count)" :
      "; after two passes you accept or dispute the dead stones") +
@@ -464,6 +513,7 @@ for (const [id, color] of [["new-black", "B"], ["new-white", "W"], ["new-both", 
   });
 }
 
+window.addEventListener("resize", () => { if (state) renderChart(); });
 render();
 poll();
 setInterval(poll, 1500);

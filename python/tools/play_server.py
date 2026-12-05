@@ -282,6 +282,8 @@ class Game:
             "scoring": self.scoring, "proposed": self.proposed, "strict": self.strict, "error": error,
             "analysis": self.analyses.get(len(self.moves)), "move_stats": self.move_stats(),
             "previous_analysis": self.analyses.get(len(self.moves) - 1),
+            "score_history": [{"ply": ply, "score": a["score"], "winrate": a["winrate"], "to_move": a["to_move"],
+                               "visits": a["visits"]} for ply, a in sorted(self.analyses.items())],
             "auto_analyze": self.auto_analyze, "analyzing": self.analyzing,
         }
 

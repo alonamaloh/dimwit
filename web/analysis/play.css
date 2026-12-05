@@ -117,7 +117,6 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .pv { min-height: 1.2em; }
 
 .table-wrap { overflow: auto; min-height: 0; flex: 1 1 auto; }
-.record { max-height: 100%; }
 .table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .table th, .table td { padding: 4px 8px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--rule); }
 .table th { position: sticky; top: 0; background: var(--panel); color: var(--muted); font-weight: 600; font-size: 0.8rem; }
@@ -126,5 +125,16 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .table td.played { font-weight: 700; }
 .table td.best { color: var(--best); }
 .table td.muted { color: var(--muted); }
+.chart { position: relative; height: 180px; }
+.chart svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.chart .axis { stroke: var(--rule); stroke-width: 1; }
+.chart .zero { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+.chart .tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart .area-B { fill: #111; opacity: 0.14; }
+.chart .area-W { fill: #999; opacity: 0.18; }
+.chart .line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; }
+.chart .dot { fill: var(--accent); stroke: var(--panel); stroke-width: 1.5; }
+.chart .now { stroke: var(--accent); stroke-width: 1; opacity: 0.5; }
+.chart .cursor { stroke: var(--muted); stroke-width: 1; }
 .note { margin: 0; font-size: 0.8rem; color: var(--muted); }
 [hidden] { display: none !important; }
