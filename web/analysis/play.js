@@ -525,8 +525,7 @@ function render() {
   $("accept").disabled = $("dispute").disabled = !state.scoring || state.busy || waiting;
   $("pass").disabled = !myTurn();
   $("resign").disabled = !myTurn();
-  $("undo").disabled = state.busy || waiting || !state.moves.length ||
-    (state.human !== "both" && !state.moves.some(([color]) => color === state.human));
+  $("undo").disabled = state.busy || waiting || !state.moves.length;
   $("redo").disabled = state.busy || waiting || !(state.future && state.future.length);
   $("auto").checked = Boolean(state.auto_analyze) || state.human === "both";
   $("auto").disabled = state.busy || waiting || state.human === "both";

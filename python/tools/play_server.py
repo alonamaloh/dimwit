@@ -171,6 +171,7 @@ class Game:
         self.auto_analyze = False
         self.check(self.ask(f"boardsize {N}"))
         self.start("B")
+        self.resume()
         if args.analysis_dir:
             threading.Thread(target=self.follow_log, daemon=True).start()
 
@@ -341,6 +342,7 @@ class Game:
         self.version += 1
         if not busy:
             self.save()
+            self.keep_state()
         board, captures = replay(self.moves)
         moves = [m for _, m in self.moves]
         self.snapshot = {
@@ -357,6 +359,51 @@ class Game:
             "analyzing": bool(self.live and self.live[0] == len(self.moves) and not busy),
             "future": [list(m) for m in self.future], "total_moves": len(self.moves) + len(self.future),
         }
+
+    def state_path(self):
+        return ROOT / "runs" / "play" / f"state_{self.args.port}.json"
+
+    def keep_state(self):
+        """The game as a file, so a restarted server goes on with it (see resume)."""
+        if not self.args.keep_game or not getattr(self, "resumed", False):
+            return  # Not before the saved game has been read back.
+        data = {"size": N, "human": self.human, "moves": self.moves, "future": self.future, "strict": self.strict,
+                "over": self.over, "result": self.result, "started": self.started, "auto_analyze": self.auto_analyze,
+                "analyses": {str(k): v for k, v in self.analyses.items()}}
+        path = self.state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(path)
+
+    def resume(self):
+        """Goes on with the game this server had before it was restarted."""
+        path = self.state_path()
+        try:
+            if not self.args.keep_game or not path.exists():
+                return
+            data = json.loads(path.read_text())
+            if data.get("size") != N:
+                return
+            self.human, self.started = data["human"], data["started"]
+            self.moves = [tuple(m) for m in data["moves"]]
+            self.future = [tuple(m) for m in data["future"]]
+            self.auto_analyze = bool(data.get("auto_analyze"))
+            self.analyses = {int(k): v for k, v in data.get("analyses", {}).items()}
+            self.strict = bool(data.get("strict"))
+            if self.strict:
+                self.check(self.ask("dimwit-human_scoring off"))
+            self.resync()
+            if data.get("over") and not self.over:  # A resignation.
+                self.over, self.result = True, data.get("result")
+            print(f"resumed the game: {len(self.moves)} moves, {len(self.future)} to redo", flush=True)
+            self.after_change(engine_replies=False)
+            self.publish()
+        except Exception as e:  # A bad file: start afresh.
+            print(f"could not resume the game: {e}", flush=True)
+        finally:
+            self.resumed = True
+            self.keep_state()
 
     def start(self, human):
         self.human, self.moves, self.over, self.result, self.dead = human, [], False, None, []
@@ -512,16 +559,13 @@ class Game:
         return self.goto(len(self.moves) + 1)
 
     def undo(self):
-        """One move back with two players; against the engine, back to before the person's last move.
-        The moves taken back stay in the future, for redo."""
-        if self.human == "both":
-            if not self.moves:
-                return "There is nothing to undo."
-            return self.goto(len(self.moves) - 1)
-        last = max((i for i, (color, _) in enumerate(self.moves) if color == self.human), default=None)
-        if last is None:
+        """Takes back one move, kept in the future for redo. Against the engine, the person then plays the side
+        to move: undo toggles between playing Black and playing White."""
+        if not self.moves:
             return "There is nothing to undo."
-        return self.goto(last)
+        if self.human != "both":
+            self.human = self.moves[-1][0]
+        return self.goto(len(self.moves) - 1)
 
     def resign(self):
         if self.over:
@@ -655,6 +699,8 @@ def main():
                              "or disputes the dead stones; 0: Tromp-Taylor scoring throughout")
     parser.add_argument("--ui", default="play", choices=("play", "analysis"),
                         help="play: the phone page; analysis: the computer page with the search's numbers")
+    parser.add_argument("--keep-game", type=int, default=1,
+                        help="1: keep the game in runs/play/state_PORT.json and go on with it after a restart")
     parser.add_argument("--analysis-dir", type=Path,
                         help="where the engine logs its searches, followed for live updates (default with --ui "
                              "analysis: runs/play/analysis_PORT); needs an engine with dimwit-analyze")
