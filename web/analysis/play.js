@@ -138,12 +138,12 @@ const currentAnalysis = () => (state && state.analysis && state.analysis.ply ===
 // The position's mean ownership, or, while a candidate is pointed at, the mean over that candidate's subtree.
 function ownershipShown() {
   if (previewPosition()) return null;
-  const analysis = currentAnalysis() || (state && state.previous_analysis);
+  const analysis = currentAnalysis();
   // A candidate pointed at in the list, or on the board: the mean over its subtree.
   const pointed = pvMove || boardCandidate;
   const row = pointed && analysis && analysis.moves.find((m) => m.move === pointed);
   if (row && row.ownership) return row.ownership;
-  return (analysis && analysis.ownership) || (state && state.ownership) || null;
+  return (analysis && analysis.ownership) || null;  // Only the position on the board's own search.
 }
 
 function drawBoard() {
@@ -235,7 +235,7 @@ function drawStoneOwnership(svg, board, skip) {
 // captured. It stops before a move onto a point already taken (after a capture within the line).
 function pvLine() {
   if (!pvMove || !state) return null;
-  const analysis = currentAnalysis() || state.previous_analysis;
+  const analysis = currentAnalysis();
   const row = analysis && analysis.moves.find((m) => m.move === pvMove);
   if (!row) return null;
   const board = Array(N * N).fill(".");
@@ -330,10 +330,10 @@ const rowAnimations = new Map();
 // was to where it goes (as on Tumbleweed's analysis page).
 function renderCandidates() {
   const body = $("candidates").tBodies[0];
+  // Only the search of the position on the board: an unsearched position shows an empty list.
   const current = currentAnalysis();
-  const previous = !current && state ? state.previous_analysis : null;
-  const analysis = current || previous;
-  const played = previous ? state.moves[state.moves.length - 1][1] : null;
+  const analysis = current;
+  const played = null;
   if (!analysis) {
     for (const [, animation] of rowAnimations) animation.cancel();
     rowAnimations.clear();
@@ -552,7 +552,7 @@ function renderEstimate() {
       `${ahead}: move off the chart to return, or click to go there`);
     return;
   }
-  const analysis = currentAnalysis() || state.previous_analysis;
+  const analysis = currentAnalysis();
   if (analysis && analysis.score !== null) {
     const strong = (text) => Object.assign(document.createElement("strong"), { textContent: text });
     estimate.replaceChildren("Search: ", strong(scoreText(analysis.score)),
