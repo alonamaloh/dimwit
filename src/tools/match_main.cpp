@@ -19,6 +19,7 @@ const char* const kUsage =
     "  [--fixed-sigma-prior 1] [--fixed-sigma-prior-b 1]  0: below the root, a node starts from its parent's spread (the original)\n"
     "  [--constant-sigma 0] [--constant-sigma-b 0]  when positive, the exploration scale in points (plain PUCT)\n"
     "  [--exploration-growth 0] [--exploration-growth-b G] [--exploration-base 1000] [--exploration-base-b B]\n"
+    "  [--sigma-min 0.5] [--sigma-min-b S]  floor on the exploration scale, in points\n"
     "  [--progress 0]  prints the score of the first N, 2N, ... games as they finish (N even)\n"
     "  [--win-weight 0] [--komi 0]  K and komi, as in gtp. K > 0 needs win heads; komi decides wins\n"
     "  Settings without -b apply to both networks unless the -b form overrides them for B.\n";
@@ -78,6 +79,7 @@ int main(int argc, char** argv) {
     take_double("fixed-sigma-prior", fixed_sigma);
     cfg.search.fixed_sigma_prior = fixed_sigma != 0;
     take_double("constant-sigma", cfg.search.constant_sigma);
+    take_double("sigma-min", cfg.search.sigma_min);
     take_double("exploration-growth", cfg.search.exploration_growth);
     take_double("exploration-base", cfg.search.exploration_base);
     take_double("win-weight", cfg.win_weight);
@@ -91,6 +93,7 @@ int main(int argc, char** argv) {
     take_double("fixed-sigma-prior-b", fixed_sigma_b);
     cfg.search_b.fixed_sigma_prior = fixed_sigma_b != 0;
     take_double("constant-sigma-b", cfg.search_b.constant_sigma);
+    take_double("sigma-min-b", cfg.search_b.sigma_min);
     take_double("exploration-growth-b", cfg.search_b.exploration_growth);
     take_double("exploration-base-b", cfg.search_b.exploration_base);
     for (const search::Params* p : {&cfg.search, &cfg.search_b}) {
