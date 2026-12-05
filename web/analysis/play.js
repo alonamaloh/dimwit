@@ -334,7 +334,7 @@ function renderCandidates() {
     rowAnimations.clear();
     body.replaceChildren();
     $("cand-note").textContent = !state || state.over ? "" :
-      state.human === "both" || state.auto_analyze ? "starting the search…" : "not searched: tick “Analyze while I think”";
+      state.human === "both" || state.auto_analyze ? "starting the search…" : "not searched: tick “Always think”";
     $("pv").textContent = "";
     return;
   }
