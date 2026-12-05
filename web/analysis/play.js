@@ -532,8 +532,7 @@ function renderOnce() {
     const passed = state.last === "pass" && state.moves.length > 0 ? `${colorName(other(state.to_move))} passed. ` : "";
     status.textContent = `${passed}${colorName(state.to_move)} to move`;
   } else {
-    const mine = state.human === "B" ? "Play Black" : "Play White";
-    status.textContent = `dimwit (${colorName(state.to_move)}) to move: press ${mine} to let it` +
+    status.textContent = `dimwit (${colorName(state.to_move)}) to move: press dimwit ${colorName(state.to_move)} or space to let it` +
       "";
   }
 
@@ -579,7 +578,8 @@ function renderSides() {
   $("auto").checked = Boolean(state.auto_analyze) || state.human === "both";
   $("auto").disabled = state.busy || waiting || state.human === "both";
   $("new-game").disabled = state.busy || waiting;
-  for (const [id, human] of [["mode-black", "B"], ["mode-white", "W"], ["mode-both", "both"]]) {
+  // The buttons name dimwit's side: "dimwit Black" means the person plays White.
+  for (const [id, human] of [["mode-dimwit-black", "W"], ["mode-dimwit-white", "B"], ["mode-both", "both"]]) {
     $(id).disabled = state.busy || waiting;
     $(id).setAttribute("aria-pressed", String(state.human === human));
   }
@@ -773,7 +773,7 @@ $("new-game").addEventListener("click", () => {
   // Two players stay two players; otherwise you play Black.
   request("/api/new", { color: state && state.human === "both" ? "both" : "B" });
 });
-for (const [id, human] of [["mode-black", "B"], ["mode-white", "W"], ["mode-both", "both"]]) {
+for (const [id, human] of [["mode-dimwit-black", "W"], ["mode-dimwit-white", "B"], ["mode-both", "both"]]) {
   // The highlighted side again lets dimwit move when it is waiting at its turn.
   $(id).addEventListener("click", () => request("/api/mode", { human }));
 }
