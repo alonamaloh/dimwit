@@ -787,7 +787,6 @@ $("show-owner").addEventListener("click", () => setDisplay("ownership"));
 // at its last move, in the game of its board size.
 function loadSgf(text) {
   if (!text.trim()) return;
-  if (state && state.moves.length > 0 && !state.over && !confirm("Load this game? The current one ends (it is saved).")) return;
   $("load-dialog").close();
   $("sgf-text").value = "";
   request("/api/load", { sgf: text });
