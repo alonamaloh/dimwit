@@ -26,12 +26,21 @@
     <div class="panel">
       <div class="row-head">
         <h2>Who plays</h2>
-        <button id="new-game" type="button" class="small">New game</button>
+        <div class="head-buttons">
+          <button id="new-game" type="button" class="small">New game</button>
+          <button id="load-sgf" type="button" class="small">Load</button>
+          <button id="save-sgf" type="button" class="small">Save</button>
+
+        </div>
       </div>
       <div class="segmented" role="group" aria-label="Who plays">
         <button id="mode-dimwit-black" type="button" aria-pressed="false">dimwit Black</button>
         <button id="mode-dimwit-white" type="button" aria-pressed="false">dimwit White</button>
         <button id="mode-both" type="button" aria-pressed="false">Two players</button>
+      </div>
+      <div id="sizes" class="segmented sizes" role="group" aria-label="Board size" hidden>
+        <button id="size-9" type="button" aria-pressed="false">9×9</button>
+        <button id="size-13" type="button" aria-pressed="false">13×13</button>
       </div>
       <p id="mode" class="hint"></p>
     </div>
@@ -73,5 +82,17 @@
     <p id="note" class="note"></p>
   </aside>
 </div>
+<dialog id="load-dialog" class="load-dialog" aria-labelledby="load-title">
+  <h2 id="load-title">Load a game</h2>
+  <p class="hint">Choose an SGF file, or type or paste a game's SGF text below.</p>
+  <button id="load-file" type="button">Choose file…</button>
+  <input id="sgf-file" type="file" accept=".sgf,application/x-go-sgf" hidden>
+  <label for="sgf-text" class="hint">SGF text</label>
+  <textarea id="sgf-text" rows="10" spellcheck="false" placeholder="(;GM[1]SZ[9]KM[7];B[ee];W[cc] …)"></textarea>
+  <div class="buttons">
+    <button id="load-cancel" type="button">Cancel</button>
+    <button id="load-go" type="button">Load</button>
+  </div>
+</dialog>
 </body>
 </html>

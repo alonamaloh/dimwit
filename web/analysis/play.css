@@ -99,8 +99,16 @@ h2 { font-size: 0.8rem; margin: 0 0 8px; text-transform: uppercase; letter-spaci
 .row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .row-head h2 { margin: 0; }
 button.small { flex: 0 0 auto; min-height: 28px; padding: 3px 12px; }
+.head-buttons { display: flex; gap: 6px; }
+a.button-link {
+  display: inline-flex; align-items: center; min-height: 28px; padding: 3px 12px;
+  border: 1px solid var(--button-border); border-radius: 7px; background: var(--button); color: var(--ink);
+  font-weight: 600; text-decoration: none;
+}
+a.button-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #candidates tbody tr { position: relative; background: var(--panel); }
 .segmented.display { margin-top: 10px; }
+.segmented.sizes { margin-top: 8px; }
 button {
   flex: 1 1 0;
   min-height: 34px;
@@ -147,4 +155,18 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .top-move { fill: none; stroke: #8b3fd9; stroke-width: 0.55; stroke-dasharray: 1.1 0.8; }
 #candidates tbody tr { cursor: pointer; }
 .note { margin: 0; font-size: 0.8rem; color: var(--muted); }
+.load-dialog {
+  width: min(560px, calc(100vw - 32px)); padding: 16px; border: 1px solid var(--rule); border-radius: 10px;
+  background: var(--panel); color: var(--ink);
+}
+.load-dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
+.load-dialog h2 { margin: 0 0 4px; font-size: 1rem; text-transform: none; letter-spacing: 0; color: var(--ink); }
+.load-dialog > button { width: 100%; margin: 10px 0; }
+.load-dialog label { display: block; margin: 4px 0; }
+.load-dialog textarea {
+  box-sizing: border-box; width: 100%; resize: vertical; padding: 8px; border: 1px solid var(--button-border);
+  border-radius: 7px; background: var(--page); color: var(--ink); font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace;
+}
+.load-dialog .buttons { margin-top: 12px; justify-content: flex-end; }
+.load-dialog .buttons button { flex: 0 0 auto; padding: 6px 18px; }
 [hidden] { display: none !important; }

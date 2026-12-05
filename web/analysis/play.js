@@ -49,7 +49,7 @@ function setState(data) {
   state = data;
   N = data.size;
   layout();
-  const key = JSON.stringify(data.moves);
+  const key = data.size + JSON.stringify(data.moves);
   if (key !== historyKey) {
     historyKey = key;
     pvMove = null;
@@ -585,6 +585,14 @@ function renderSides() {
   $("auto").checked = Boolean(state.auto_analyze) || state.human === "both";
   $("auto").disabled = state.busy || waiting || state.human === "both";
   $("new-game").disabled = state.busy || waiting;
+  $("load-sgf").disabled = state.busy || waiting;
+  const sizes = state.sizes || [state.size];
+  $("sizes").hidden = sizes.length < 2;
+  for (const size of [9, 13]) {
+    $(`size-${size}`).hidden = !sizes.includes(size);
+    $(`size-${size}`).disabled = state.busy || waiting;
+    $(`size-${size}`).setAttribute("aria-pressed", String(state.size === size));
+  }
   // The buttons name dimwit's side: "dimwit Black" means the person plays White.
   for (const [id, human] of [["mode-dimwit-black", "W"], ["mode-dimwit-white", "B"], ["mode-both", "both"]]) {
     $(id).disabled = state.busy || waiting;
@@ -739,7 +747,7 @@ $("redo").addEventListener("click", () => request("/api/redo"));
 // P passes, and space makes dimwit play now.
 document.addEventListener("keydown", (event) => {
   if (event.altKey || event.ctrlKey || event.metaKey || (event.shiftKey && event.key !== "P")) return;
-  if (event.target.closest("input, textarea, select")) return;
+  if (event.target.closest("input, textarea, select, dialog")) return;
   if (event.key === " ") {
     // Space: dimwit plays now. During its search, its top move so far; on a person's turn it takes the side to
     // move (with two players, the search's top move is played).
@@ -775,6 +783,69 @@ $("resign").addEventListener("click", () => {
 });
 $("show-plain").addEventListener("click", () => setDisplay("plain"));
 $("show-owner").addEventListener("click", () => setDisplay("ownership"));
+// Load: a small window to choose a file or type or paste SGF text. The server opens the game with two players,
+// at its last move, in the game of its board size.
+function loadSgf(text) {
+  if (!text.trim()) return;
+  if (state && state.moves.length > 0 && !state.over && !confirm("Load this game? The current one ends (it is saved).")) return;
+  $("load-dialog").close();
+  $("sgf-text").value = "";
+  request("/api/load", { sgf: text });
+}
+$("load-sgf").addEventListener("click", () => { $("load-dialog").showModal(); $("sgf-text").focus(); });
+$("load-cancel").addEventListener("click", () => $("load-dialog").close());
+$("load-go").addEventListener("click", () => loadSgf($("sgf-text").value));
+$("load-file").addEventListener("click", () => $("sgf-file").click());
+$("sgf-file").addEventListener("change", async () => {
+  const file = $("sgf-file").files[0];
+  $("sgf-file").value = "";
+  if (!file) return;
+  if (file.size > 400000) { message = "That file is too large for a game record."; $("load-dialog").close(); render(); return; }
+  loadSgf(await file.text());
+});
+
+// Save: a Save dialog where the browser has one (Chrome), else a download.
+$("save-sgf").addEventListener("click", async () => {
+  let text;
+  try {
+    const response = await fetch("/api/sgf", { cache: "no-store" });
+    if (!response.ok) throw new Error(String(response.status));
+    text = await response.text();
+  } catch (error) {
+    message = "Could not get the game from the computer.";
+    render();
+    return;
+  }
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
+  const name = `dimwit_${N}x${N}_${stamp}.sgf`;
+  if (window.showSaveFilePicker) {
+    try {
+      const handle = await window.showSaveFilePicker({
+        suggestedName: name, types: [{ description: "Go game (SGF)", accept: { "application/x-go-sgf": [".sgf"] } }],
+      });
+      const writable = await handle.createWritable();
+      await writable.write(text);
+      await writable.close();
+      return;
+    } catch (error) {
+      if (error && error.name === "AbortError") return;  // The dialog was cancelled.
+    }
+  }
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([text], { type: "application/x-go-sgf" }));
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+});
+
+for (const size of [9, 13]) {
+  $(`size-${size}`).addEventListener("click", () => {
+    if (state && state.size !== size) request("/api/size", { size });
+  });
+}
+
 $("new-game").addEventListener("click", () => {
   if (state && state.moves.length > 0 && !state.over && !confirm("Start a new game?")) return;
   // Two players stay two players; otherwise you play Black.

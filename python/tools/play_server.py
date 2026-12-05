@@ -36,7 +36,6 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
 }
-N = 9  # The board size: --size sets it.
 COLUMNS = "ABCDEFGHJKLMNOPQRST"
 VERTEX = re.compile(r"[A-HJ-T][1-9][0-9]?")
 OWNERSHIP_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
@@ -46,34 +45,128 @@ ALLOWED_NETWORKS = [ipaddress.ip_network(n) for n in
                      "fd00::/8", "fe80::/10")]
 
 
+def colorname(color):
+    return "Black" if color == "B" else "White"
+
+
+def parse_sgf(text, n):
+    """The root properties and the main line of an SGF game: [(color, "D4" or "pass")], or None for a game with
+    setup stones. At each branch it follows the first variation."""
+    pos = 0
+
+    def skip():
+        nonlocal pos
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+
+    def node():
+        nonlocal pos
+        pos += 1  # The ";".
+        props = {}
+        while True:
+            skip()
+            start = pos
+            while pos < len(text) and text[pos].isalpha():
+                pos += 1
+            name = "".join(c for c in text[start:pos] if c.isupper())
+            if not name:
+                return props
+            values = []
+            while True:
+                skip()
+                if pos >= len(text) or text[pos] != "[":
+                    break
+                pos += 1
+                value = []
+                while pos < len(text) and text[pos] != "]":
+                    if text[pos] == "\\" and pos + 1 < len(text):
+                        pos += 1
+                    value.append(text[pos])
+                    pos += 1
+                if pos >= len(text):
+                    raise ValueError("a property value is not closed")
+                pos += 1
+                values.append("".join(value))
+            props.setdefault(name, values)
+
+    def tree():
+        """The nodes of a game tree's main line."""
+        nonlocal pos
+        skip()
+        if pos >= len(text) or text[pos] != "(":
+            raise ValueError("no game found")
+        pos += 1
+        nodes, main = [], None
+        while True:
+            skip()
+            if pos >= len(text):
+                raise ValueError("the game is not closed")
+            if text[pos] == ";":
+                nodes.append(node())
+            elif text[pos] == "(":
+                child = tree()
+                if main is None:
+                    main = child
+            elif text[pos] == ")":
+                pos += 1
+                return nodes + (main or [])
+            else:
+                raise ValueError(f"unexpected {text[pos]!r}")
+
+    start = text.find("(")
+    if start < 0:
+        raise ValueError("no game found")
+    pos = start
+    nodes = tree()
+    if not nodes:
+        raise ValueError("no game found")
+    root = {k: v[0] for k, v in nodes[0].items() if v}
+    if any(key in props for props in nodes for key in ("AB", "AW", "AE")):
+        return root, None
+    letters = "abcdefghijklmnopqrs"
+    line = []
+    for props in nodes:
+        for color in ("B", "W"):
+            if color not in props:
+                continue
+            value = props[color][0] if props[color] else ""
+            if value == "" or (value == "tt" and n <= 19):
+                line.append((color, "pass"))
+            elif len(value) == 2 and value[0] in letters[:n] and value[1] in letters[:n]:
+                line.append((color, to_vertex(letters.index(value[1]) * n + letters.index(value[0]), n)))
+            else:
+                raise ValueError(f"the move {color}[{value}] is off the board")
+    return root, line
+
+
 def sgf_text(text):
     return text.replace("\\", "\\\\").replace("]", "\\]")
 
 
-def is_vertex(text):
+def is_vertex(text, n):
     """True if the text names a point on the board."""
-    return bool(VERTEX.fullmatch(text)) and COLUMNS.index(text[0]) < N and int(text[1:]) <= N
+    return bool(VERTEX.fullmatch(text)) and COLUMNS.index(text[0]) < n and int(text[1:]) <= n
 
 
-def to_index(vertex):
-    return (N - int(vertex[1:])) * N + COLUMNS.index(vertex[0])
+def to_index(vertex, n):
+    return (n - int(vertex[1:])) * n + COLUMNS.index(vertex[0])
 
 
-def to_vertex(index):
-    return f"{COLUMNS[index % N]}{N - index // N}"
+def to_vertex(index, n):
+    return f"{COLUMNS[index % n]}{n - index // n}"
 
 
-def neighbors(index):
-    x, y = index % N, index // N
+def neighbors(index, n):
+    x, y = index % n, index // n
     for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-        if 0 <= x + dx < N and 0 <= y + dy < N:
-            yield (y + dy) * N + x + dx
+        if 0 <= x + dx < n and 0 <= y + dy < n:
+            yield (y + dy) * n + x + dx
 
 
-def chain(board, index):
+def chain(board, index, n):
     color, stones, liberties, todo = board[index], {index}, set(), [index]
     while todo:
-        for q in neighbors(todo.pop()):
+        for q in neighbors(todo.pop(), n):
             if board[q] == ".":
                 liberties.add(q)
             elif board[q] == color and q not in stones:
@@ -82,17 +175,17 @@ def chain(board, index):
     return stones, liberties
 
 
-def replay(moves):
+def replay(moves, n):
     """The board after the moves, one character per point, and the stones each color has captured."""
-    board, captures = ["."] * (N * N), {"B": 0, "W": 0}
+    board, captures = ["."] * (n * n), {"B": 0, "W": 0}
     for color, move in moves:
         if move == "pass":
             continue
-        index = to_index(move)
+        index = to_index(move, n)
         board[index] = color
-        for q in neighbors(index):
+        for q in neighbors(index, n):
             if board[q] not in (".", color):
-                stones, liberties = chain(board, q)
+                stones, liberties = chain(board, q, n)
                 if not liberties:
                     for s in stones:
                         board[s] = "."
@@ -100,19 +193,19 @@ def replay(moves):
     return board, captures
 
 
-def area_result(board, komi, dead=()):
+def area_result(board, komi, n, dead=()):
     """Area score after removing the dead stones, as text like B+3 and Black's margin."""
     board = list(board)
     for index in dead:
         board[index] = "."
     area = {"B": board.count("B"), "W": board.count("W")}
     seen = set()
-    for start in range(N * N):
+    for start in range(n * n):
         if board[start] != "." or start in seen:
             continue
         region, touches, todo = {start}, set(), [start]
         while todo:
-            for q in neighbors(todo.pop()):
+            for q in neighbors(todo.pop(), n):
                 if board[q] == ".":
                     if q not in region:
                         region.add(q)
@@ -155,14 +248,19 @@ class Gtp:
 class Game:
     """The game everyone sees. Moves change it only while holding self.lock."""
 
-    def __init__(self, args):
-        self.args = args
+    def __init__(self, args, n, weights, komi):
+        """One game of one board size, with its own engine (the server keeps one per size)."""
+        self.args, self.n, self.weights, self.komi = args, n, weights, komi
+        # Each size has its own analysis log and saved game; 9x9 keeps the names from before sizes.
+        suffix = "" if n == 9 else f"_{n}"
+        self.analysis_dir = (Path(f"{args.analysis_dir}{suffix}") if args.analysis_dir else None)
+        self.state_file = ROOT / "runs" / "play" / f"state_{args.port}{suffix}.json"
         self.lock = threading.Lock()
-        command = [str(args.binary), "--weights", str(args.weights), "--size", str(N), "--komi", f"{args.komi:g}",
+        command = [str(args.binary), "--weights", str(weights), "--size", str(n), "--komi", f"{komi:g}",
                    "--win-weight", f"{args.win_weight:g}", "--seed", "1", "--move-seconds", f"{args.seconds:g}",
                    "--send-analysis", "1", "--quiet", "1", "--human-scoring", "1" if args.human_scoring else "0",
-                   *(["--analysis-dir", str(args.analysis_dir), "--monitor-ms", str(args.report_ms)]
-                     if args.analysis_dir else []),
+                   *(["--analysis-dir", str(self.analysis_dir), "--monitor-ms", str(args.report_ms)]
+                     if self.analysis_dir else []),
                    *args.engine_flags.split()]
         self.engine = Gtp(command)
         self.publish_lock = threading.Lock()
@@ -171,10 +269,10 @@ class Game:
         self.session = 0     # Counts the searches, so one search's reports replace each other.
         self.snapshot = {}
         self.auto_analyze = False
-        self.check(self.ask(f"boardsize {N}"))
+        self.check(self.ask(f"boardsize {self.n}"))
         self.start("B")
         self.resume()
-        if args.analysis_dir:
+        if self.analysis_dir:
             threading.Thread(target=self.follow_log, daemon=True).start()
 
     def ask(self, command):
@@ -189,7 +287,7 @@ class Game:
     def follow_log(self):
         """Reads the engine's analysis log as it grows: about once a second, the search's candidates and
         ownership for the position it is searching."""
-        directory, started = Path(self.args.analysis_dir), time.time()
+        directory, started = self.analysis_dir, time.time()
         current, offset, partial = None, 0, ""
         while True:
             time.sleep(0.05)
@@ -281,7 +379,7 @@ class Game:
         black_win = lambda v: None if v is None else round(v if color == "B" else 1 - v, 4)
         owner = raw.get("ownership")
         ownership = ([round(sign * (OWNERSHIP_CHARS.index(c) / 31 - 1), 2) for c in owner]
-                     if isinstance(owner, str) and len(owner) == N * N else None)
+                     if isinstance(owner, str) and len(owner) == self.n * self.n else None)
         analysis = {"ply": len(self.moves), "to_move": color, "visits": raw.get("visits"),
                     "score": black(raw.get("score")), "winrate": black_win(raw.get("winrate")), "chosen": move,
                     "ownership": ownership,
@@ -293,7 +391,7 @@ class Game:
 
     def analyze(self):
         """Searches the position until the next command, reporting as it goes (the engine's dimwit-analyze)."""
-        if self.over or self.scoring or not self.human_to_move() or not self.args.analysis_dir:
+        if self.over or self.scoring or not self.human_to_move() or not self.analysis_dir:
             return
         self.check(self.ask("dimwit-analyze"))
 
@@ -357,29 +455,72 @@ class Game:
                           "best": analysis["moves"][0]["move"] if analysis and analysis["moves"] else None})
         return stats
 
-    def save(self):
-        """Writes the game so far as SGF; each game has one file, rewritten as it goes."""
-        if not self.moves:
-            return
-        engine = "dimwit (" + self.args.weights.name + ")"
-        props = [f"GM[1]FF[4]CA[UTF-8]AP[dimwit play_server]SZ[{N}]KM[{self.args.komi:g}]RU[Tromp-Taylor]",
+    def sgf(self, with_future=False):
+        """The game as SGF text; with_future adds the moves ahead of the board (to redo) to the main line."""
+        engine = "dimwit (" + self.weights.name + ")"
+        props = [f"GM[1]FF[4]CA[UTF-8]AP[dimwit play_server]SZ[{self.n}]KM[{self.komi:g}]RU[Tromp-Taylor]",
                  f"DT[{time.strftime('%Y-%m-%d', time.localtime(self.started))}]",
                  f"PB[{'Human' if self.human in ('B', 'both') else sgf_text(engine)}]",
                  f"PW[{'Human' if self.human in ('W', 'both') else sgf_text(engine)}]",
                  f"C[{sgf_text(f'{self.args.seconds:g} s per move, win weight {self.args.win_weight:g}')}]"]
-        if self.over and self.result:
+        if self.over and self.result and not (with_future and self.future):
             props.append(f"RE[{'0' if self.result == 'Draw' else self.result}]")
         nodes = []
-        for i, (color, move) in enumerate(self.moves):
-            point = "" if move == "pass" else "abcdefghijklmnopqrs"[to_index(move) % N] + \
-                "abcdefghijklmnopqrs"[to_index(move) // N]
+        line = self.moves + (self.future if with_future else [])
+        for i, (color, move) in enumerate(line):
+            point = "" if move == "pass" else "abcdefghijklmnopqrs"[to_index(move, self.n) % self.n] + \
+                "abcdefghijklmnopqrs"[to_index(move, self.n) // self.n]
             note = self.notes.get(i)
+            analysis = self.analyses.get(i)
+            if analysis and analysis.get("score") is not None and not note:
+                note = f"dimwit before this move: {analysis['score']:+.1f} for Black, {analysis['visits']} visits"
             nodes.append(f";{color}[{point}]" + (f"C[{sgf_text(note)}]" if note else ""))
-        if self.dead:
+        if self.dead and not (with_future and self.future):
             nodes.append(f";C[{sgf_text('Counted as dead: ' + ' '.join(self.dead))}]")
+        return "(;" + "".join(props) + "\n" + "\n".join(nodes) + ")\n"
+
+    def save(self):
+        """Writes the game so far as SGF; each game has one file, rewritten as it goes."""
+        if not self.moves:
+            return
         GAMES.mkdir(parents=True, exist_ok=True)
-        path = GAMES / f"{time.strftime('%Y%m%d_%H%M%S', time.localtime(self.started))}_{N}x{N}.sgf"
-        path.write_text("(;" + "".join(props) + "\n" + "\n".join(nodes) + ")\n")
+        path = GAMES / f"{time.strftime('%Y%m%d_%H%M%S', time.localtime(self.started))}_{self.n}x{self.n}.sgf"
+        path.write_text(self.sgf())
+
+    def load_sgf(self, text):
+        """Opens a game from SGF text (its main line), with two players, at its last move. Returns an error or None."""
+        size_match = re.search(r"SZ\s*\[\s*(\d+)", text)
+        if size_match and size_match.group(1) != str(self.n):
+            size = size_match.group(1)
+            return f"This game is {size}x{size}; this page plays {self.n}x{self.n}."
+        try:
+            props, line = parse_sgf(text, self.n)
+        except ValueError as e:
+            return f"This file could not be read as SGF: {e}"
+        size = props.get("SZ", "19")
+        if size != str(self.n):
+            return f"This game is {size}x{size}; this page plays {self.n}x{self.n}."
+        if line is None:
+            return "This game has setup stones (such as handicap), which the page cannot load yet."
+        note = None
+        if "KM" in props:
+            try:
+                if float(props["KM"]) != self.komi:
+                    note = f"Loaded. Its komi is {props['KM']}; this page scores with komi {self.komi:g}."
+            except ValueError:
+                pass
+        self.start("both")
+        self.moves = []
+        for color, move in line:
+            ok, _ = self.ask(f"play {color.lower()} {move}")
+            if not ok:
+                bad = len(self.moves) + 1
+                self.start("both")
+                return f"Move {bad} ({colorname(color)} {move}) is not legal under these rules; nothing was loaded."
+            self.moves.append((color, move))
+        self.resync()
+        self.after_change(engine_replies=False)
+        return note
 
     def publish(self, busy=False, error=None):
         with self.publish_lock:
@@ -390,10 +531,10 @@ class Game:
         if not busy:
             self.save()
             self.keep_state()
-        board, captures = replay(self.moves)
+        board, captures = replay(self.moves, self.n)
         moves = [m for _, m in self.moves]
         self.snapshot = {
-            "size": N, "komi": self.args.komi, "seconds": self.args.seconds, "human": self.human,
+            "size": self.n, "komi": self.komi, "seconds": self.args.seconds, "human": self.human,
             "to_move": self.to_move(), "moves": [list(m) for m in self.moves], "board": "".join(board),
             "last": moves[-1] if moves else None, "captures": captures, "busy": busy, "over": self.over,
             "result": self.result, "dead": self.dead, "estimate": self.estimate, "ownership": self.ownership,
@@ -408,13 +549,13 @@ class Game:
         }
 
     def state_path(self):
-        return ROOT / "runs" / "play" / f"state_{self.args.port}.json"
+        return self.state_file
 
     def keep_state(self):
         """The game as a file, so a restarted server goes on with it (see resume)."""
         if not self.args.keep_game or not getattr(self, "resumed", False):
             return  # Not before the saved game has been read back.
-        data = {"size": N, "human": self.human, "moves": self.moves, "future": self.future, "strict": self.strict,
+        data = {"size": self.n, "human": self.human, "moves": self.moves, "future": self.future, "strict": self.strict,
                 "over": self.over, "result": self.result, "started": self.started, "auto_analyze": self.auto_analyze,
                 "analyses": {str(k): v for k, v in self.analyses.items()}}
         path = self.state_path()
@@ -430,7 +571,7 @@ class Game:
             if not self.args.keep_game or not path.exists():
                 return
             data = json.loads(path.read_text())
-            if data.get("size") != N:
+            if data.get("size") != self.n:
                 return
             self.human, self.started = data["human"], data["started"]
             self.moves = [tuple(m) for m in data["moves"]]
@@ -464,7 +605,7 @@ class Game:
         self.analyses = {}  # The search at each position, by the number of moves played before it.
         self.future = []  # Moves taken back, the next one first, for redo (the line goes on past the board).
         self.check(self.ask("clear_board"))
-        self.check(self.ask(f"komi {self.args.komi:g}"))
+        self.check(self.ask(f"komi {self.komi:g}"))
         self.after_change(engine_replies=True)
         self.publish()
 
@@ -488,7 +629,7 @@ class Game:
                 parts.append(f"{analysis['visits']} visits")
             self.notes[len(self.moves) - 1] = "dimwit: " + ", ".join(parts)
         owner = analysis.get("ownership")
-        if isinstance(owner, str) and len(owner) == N * N:
+        if isinstance(owner, str) and len(owner) == self.n * self.n:
             sign = 1 if color == "B" else -1  # The string is from the engine's point of view.
             self.ownership = [round(sign * (OWNERSHIP_CHARS.index(c) / 31 - 1), 2) for c in owner]
         self.finish_if_over()
@@ -502,9 +643,9 @@ class Game:
                 self.dead = []
             else:
                 dead_text = self.check(self.ask("final_status_list dead"))
-                self.dead = [to_vertex(to_index(v)) for v in dead_text.upper().split() if is_vertex(v)]
-            board, _ = replay(self.moves)
-            result, _ = area_result(board, self.args.komi, [to_index(v) for v in self.dead])
+                self.dead = [to_vertex(to_index(v, self.n), self.n) for v in dead_text.upper().split() if is_vertex(v, self.n)]
+            board, _ = replay(self.moves, self.n)
+            result, _ = area_result(board, self.komi, self.n, [to_index(v, self.n) for v in self.dead])
             if self.dead:
                 self.scoring, self.proposed = True, result
             else:
@@ -636,8 +777,40 @@ class Game:
 
 
 class Handler(BaseHTTPRequestHandler):
-    game = None
+    games = {}   # One game per board size.
+    size = 9     # The size the page shows.
+    size_file = None
     web = WEB
+
+    @property
+    def game(self):
+        return Handler.games[Handler.size]
+
+    def snap(self, game):
+        return dict(game.snapshot, sizes=sorted(Handler.games))
+
+    @staticmethod
+    def switch(size):
+        """Shows another board size: the other game's analysis pauses (one search on the GPU at a time) and this
+        game's resumes if it is on."""
+        if size == Handler.size or size not in Handler.games:
+            return
+        old, new = Handler.games[Handler.size], Handler.games[size]
+        if old.live and not old.snapshot.get("busy") and old.lock.acquire(blocking=False):
+            try:
+                old.check(old.ask("protocol_version"))  # Any command ends the engine's search.
+                old.publish()
+            finally:
+                old.lock.release()
+        Handler.size = size
+        if Handler.size_file:
+            Handler.size_file.write_text(str(size))
+        if new.lock.acquire(blocking=False):
+            try:
+                new.after_change(engine_replies=False)
+                new.publish()
+            finally:
+                new.lock.release()
 
     def log_message(self, *args):
         pass
@@ -666,7 +839,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
         path = self.path.split("?", 1)[0]
         if path == "/api/state":
-            return self.send(HTTPStatus.OK, self.game.snapshot)
+            return self.send(HTTPStatus.OK, self.snap(self.game))
+        if path == "/api/sgf":  # The whole game, moves to redo included, as a download.
+            data = self.game.sgf(with_future=True).encode()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/x-go-sgf; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="dimwit_{time.strftime("%Y%m%d_%H%M")}.sgf"')
+            self.send_header("Content-Length", str(len(data)))
+            for key, value in SECURITY_HEADERS.items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path in ASSETS:
             name, content_type = ASSETS[path]
             return self.send(HTTPStatus.OK, (Handler.web / name).read_bytes(), content_type)
@@ -676,18 +860,36 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return self.send(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
         length = int(self.headers.get("Content-Length") or 0)
-        if length > 1000:
+        if length > (500_000 if self.path.startswith("/api/load") else 1000):
             return self.send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "too large"})
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
         except ValueError:
             return self.send(HTTPStatus.BAD_REQUEST, {"error": "bad request"})
+        path = self.path.split("?", 1)[0]
+        if path == "/api/size":
+            try:
+                size = int(body.get("size"))
+            except (TypeError, ValueError):
+                size = None
+            if size not in Handler.games:
+                return self.send(HTTPStatus.BAD_REQUEST, {"error": f"sizes: {sorted(Handler.games)}"})
+            Handler.switch(size)
+            return self.send(HTTPStatus.OK, self.snap(self.game))
+        if path == "/api/load":  # A file opens in the game of its size.
+            found = re.search(r"SZ\s*\[\s*(\d+)", str(body.get("sgf", "")))
+            size = int(found.group(1)) if found else 19
+            if size not in Handler.games:
+                return self.send(HTTPStatus.OK, dict(self.snap(self.game), error=(
+                    f"This game is {size}x{size}; this page plays " +
+                    " and ".join(f"{n}x{n}" for n in sorted(Handler.games)) + ".")))
+            Handler.switch(size)
         game = self.game
-        if self.path.split("?", 1)[0] == "/api/space" and game.snapshot.get("busy"):
+        if path == "/api/space" and game.snapshot.get("busy"):
             game.play_now()  # Without the lock: the request that searches holds it.
-            return self.send(HTTPStatus.OK, game.snapshot)
+            return self.send(HTTPStatus.OK, self.snap(game))
         if not game.lock.acquire(blocking=False):
-            return self.send(HTTPStatus.CONFLICT, dict(game.snapshot, error="dimwit is still thinking."))
+            return self.send(HTTPStatus.CONFLICT, dict(self.snap(game), error="dimwit is still thinking."))
         try:
             path, error = self.path.split("?", 1)[0], None
             if path == "/api/new":
@@ -714,7 +916,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/move":
                 move = str(body.get("move", "")).strip()
                 move = "pass" if move.lower() == "pass" else move.upper()
-                if move != "pass" and not is_vertex(move):
+                if move != "pass" and not is_vertex(move, game.n):
                     return self.send(HTTPStatus.BAD_REQUEST, {"error": "bad move"})
                 error = game.play(move)
             elif path == "/api/undo":
@@ -723,6 +925,8 @@ class Handler(BaseHTTPRequestHandler):
                 error = game.redo()
             elif path == "/api/space":
                 error = game.space()
+            elif path == "/api/load":
+                error = game.load_sgf(str(body.get("sgf", "")))
             elif path == "/api/goto":
                 try:
                     ply = int(body.get("ply"))
@@ -738,16 +942,15 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self.send(HTTPStatus.NOT_FOUND, {"error": "not found"})
             game.publish(error=error)
-            self.send(HTTPStatus.OK, game.snapshot)
+            self.send(HTTPStatus.OK, self.snap(game))
         except Exception as e:  # Keep serving; the page shows the problem.
             game.publish(error=f"Something went wrong: {e}")
-            self.send(HTTPStatus.INTERNAL_SERVER_ERROR, game.snapshot)
+            self.send(HTTPStatus.INTERNAL_SERVER_ERROR, self.snap(game))
         finally:
             game.lock.release()
 
 
 def main():
-    global N
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8770)
@@ -755,6 +958,9 @@ def main():
     parser.add_argument("--weights", type=Path, default=ROOT / "deploy" / "cgos" / "net_00375_k20.bin")
     parser.add_argument("--size", type=int, default=9, choices=(9, 13, 19))
     parser.add_argument("--komi", type=float, default=7)
+    parser.add_argument("--weights13", type=Path,
+                        help="also a 13x13 game with this network (its win head made for 13x13), switched on the page")
+    parser.add_argument("--komi13", type=float, default=7.5)
     parser.add_argument("--win-weight", type=float, default=20)
     parser.add_argument("--seconds", type=float, default=5)
     parser.add_argument("--engine-flags", default="--policy-temperature 1.4 --uniform-prior 0.02")
@@ -775,11 +981,26 @@ def main():
     args = parser.parse_args()
     if args.analysis_dir is None and args.ui == "analysis":
         args.analysis_dir = ROOT / "runs" / "play" / f"analysis_{args.port}"
-    N = args.size
     Handler.web = ROOT / "web" / args.ui
-    Handler.game = Game(args)
+    Handler.games = {args.size: Game(args, args.size, args.weights, args.komi)}
+    if args.weights13 and args.size != 13:
+        Handler.games[13] = Game(args, 13, args.weights13, args.komi13)
+    Handler.size = args.size
+    Handler.size_file = ROOT / "runs" / "play" / f"size_{args.port}.txt"
+    try:
+        remembered = int(Handler.size_file.read_text())
+        if remembered in Handler.games:
+            Handler.size = remembered
+    except (OSError, ValueError):
+        pass
+    # Only the size on the page searches: the other game's analysis waits until it is shown.
+    for size, game in Handler.games.items():
+        if size != Handler.size and game.live:
+            game.check(game.ask("protocol_version"))
+            game.publish()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"serving on http://{args.host}:{args.port}/ with {args.weights.name}", flush=True)
+    print(f"serving on http://{args.host}:{args.port}/ with {', '.join(g.weights.name for g in Handler.games.values())}",
+          flush=True)
     server.serve_forever()
 
 
