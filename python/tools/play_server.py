@@ -262,7 +262,7 @@ class Game:
                    *(["--analysis-dir", str(self.analysis_dir), "--monitor-ms", str(args.report_ms)]
                      if self.analysis_dir else []),
                    *args.engine_flags.split()]
-        self.engine = Gtp(command)
+        self.command, self.engine = command, None  # Started on the first command (see ask), stopped by suspend.
         self.publish_lock = threading.Lock()
         self.version, self.boot = 0, f"{time.time():.3f}"  # The page keeps the newest state of this server.
         self.live = None     # (ply, color to move) of the search the engine is running now, if any.
@@ -282,7 +282,36 @@ class Game:
         if searches:
             self.session += 1
         self.live = (len(self.moves), self.to_move()) if searches else None
+        if self.engine is None:
+            self.launch()
         return self.engine.ask(command)
+
+    def launch(self):
+        """Starts the engine and puts the game on its board (after suspend, or at the start)."""
+        self.engine = Gtp(self.command)
+        for command in (f"boardsize {self.n}", f"komi {self.komi:g}", "clear_board"):
+            ok, text = self.engine.ask(command)
+            if not ok:
+                raise RuntimeError(f"the engine refused: {text}")
+        if self.args.human_scoring:
+            self.engine.ask("dimwit-human_scoring " + ("off" if getattr(self, "strict", False) else "on"))
+        for color, move in getattr(self, "moves", []):
+            self.engine.ask(f"play {color.lower()} {move}")
+
+    def suspend(self):
+        """Stops the engine, freeing its GPU memory, while another board size is shown; the game stays."""
+        if self.engine is None:
+            return
+        self.live = None
+        try:
+            self.engine.ask("quit")
+        except RuntimeError:
+            pass
+        try:
+            self.engine.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.engine.process.kill()
+        self.engine = None
 
     def follow_log(self):
         """Reads the engine's analysis log as it grows: about once a second, the search's candidates and
@@ -427,7 +456,8 @@ class Game:
     def play_now(self):
         """During dimwit's search: ends it at once, so it plays its top move so far (the engine's SIGUSR1)."""
         try:
-            self.engine.process.send_signal(signal.SIGUSR1)
+            if self.engine is not None:
+                self.engine.process.send_signal(signal.SIGUSR1)
         except (ProcessLookupError, OSError):
             pass
 
@@ -791,17 +821,18 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def switch(size):
-        """Shows another board size: the other game's analysis pauses (one search on the GPU at a time) and this
-        game's resumes if it is on."""
+        """Shows another board size: the other game's engine stops (one engine on the GPU per page) and this game's
+        starts again, resuming its analysis if it is on."""
         if size == Handler.size or size not in Handler.games:
             return
         old, new = Handler.games[Handler.size], Handler.games[size]
-        if old.live and not old.snapshot.get("busy") and old.lock.acquire(blocking=False):
-            try:
-                old.check(old.ask("protocol_version"))  # Any command ends the engine's search.
-                old.publish()
-            finally:
-                old.lock.release()
+        if old.snapshot.get("busy") or not old.lock.acquire(blocking=False):
+            return  # dimwit is searching its move on this board: switch afterwards.
+        try:
+            old.suspend()  # Only the size shown keeps an engine on the GPU.
+            old.publish()
+        finally:
+            old.lock.release()
         Handler.size = size
         if Handler.size_file:
             Handler.size_file.write_text(str(size))
@@ -993,10 +1024,10 @@ def main():
             Handler.size = remembered
     except (OSError, ValueError):
         pass
-    # Only the size on the page searches: the other game's analysis waits until it is shown.
+    # Only the size on the page keeps an engine: the other starts when it is shown.
     for size, game in Handler.games.items():
-        if size != Handler.size and game.live:
-            game.check(game.ask("protocol_version"))
+        if size != Handler.size:
+            game.suspend()
             game.publish()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"serving on http://{args.host}:{args.port}/ with {', '.join(g.weights.name for g in Handler.games.values())}",
