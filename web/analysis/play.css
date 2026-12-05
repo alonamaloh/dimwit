@@ -95,6 +95,10 @@ h2 { font-size: 0.8rem; margin: 0 0 8px; text-transform: uppercase; letter-spaci
 .panel { background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 12px; min-width: 0; }
 .panel.grow { display: flex; flex-direction: column; min-height: 0; flex: 1 1 0; }
 .buttons, .segmented { display: flex; gap: 6px; flex-wrap: wrap; }
+.row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.row-head h2 { margin: 0; }
+button.small { flex: 0 0 auto; min-height: 28px; padding: 3px 12px; }
+#candidates tbody tr { position: relative; background: var(--panel); }
 .segmented.display { margin-top: 10px; }
 button {
   flex: 1 1 0;

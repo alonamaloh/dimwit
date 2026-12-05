@@ -160,12 +160,79 @@ class Game:
         command = [str(args.binary), "--weights", str(args.weights), "--size", str(N), "--komi", f"{args.komi:g}",
                    "--win-weight", f"{args.win_weight:g}", "--seed", "1", "--move-seconds", f"{args.seconds:g}",
                    "--send-analysis", "1", "--quiet", "1", "--human-scoring", "1" if args.human_scoring else "0",
+                   *(["--analysis-dir", str(args.analysis_dir)] if args.analysis_dir else []),
                    *args.engine_flags.split()]
         self.engine = Gtp(command)
-        self.check(self.engine.ask(f"boardsize {N}"))
+        self.publish_lock = threading.Lock()
+        self.version, self.boot = 0, f"{time.time():.3f}"  # The page keeps the newest state of this server.
+        self.live = None     # (ply, color to move) of the search the engine is running now, if any.
+        self.session = 0     # Counts the searches, so one search's reports replace each other.
         self.snapshot = {}
-        self.auto_analyze, self.analyzing = False, False
+        self.auto_analyze = False
+        self.check(self.ask(f"boardsize {N}"))
         self.start("B")
+        if args.analysis_dir:
+            threading.Thread(target=self.follow_log, daemon=True).start()
+
+    def ask(self, command):
+        """Every engine command: a search command marks the position its reports belong to; any other
+        command ends the engine's search (the engine stops pondering at each command)."""
+        searches = command.split()[0] in ("dimwit-analyze", "cgos-genmove_analyze")
+        if searches:
+            self.session += 1
+        self.live = (len(self.moves), self.to_move()) if searches else None
+        return self.engine.ask(command)
+
+    def follow_log(self):
+        """Reads the engine's analysis log as it grows: about once a second, the search's candidates and
+        ownership for the position it is searching."""
+        directory, started = Path(self.args.analysis_dir), time.time()
+        current, offset, partial = None, 0, ""
+        while True:
+            time.sleep(0.2)
+            try:
+                files = [f for f in directory.glob("*.jsonl") if f.stat().st_mtime >= started - 1]
+                if not files:
+                    continue
+                newest = max(files, key=lambda f: f.stat().st_mtime)
+                if newest != current:
+                    current, offset, partial = newest, 0, ""
+                with open(current) as f:
+                    f.seek(offset)
+                    text = f.read()
+                    offset = f.tell()
+                lines = (partial + text).split("\n")
+                partial = lines.pop()
+                for line in lines:
+                    if line.startswith('{"type":"analysis"'):
+                        self.take_report(json.loads(line))
+            except Exception as e:  # Keep following; a bad line or a vanished file is not fatal.
+                print(f"analysis log: {e}", flush=True)
+
+    def take_report(self, report):
+        live, session = self.live, self.session
+        if not live or report.get("ply") != live[0] or report.get("to_move") != live[1] or not report.get("visits"):
+            return
+        ply = live[0]
+        black_win = report.get("win")
+        analysis = {"ply": ply, "to_move": live[1], "visits": report["visits"], "score": round(report["score"], 2),
+                    "winrate": None if black_win is None else round(black_win, 4), "chosen": None,
+                    "ownership": [round(v / 100, 2) for v in report.get("ownership", [])] or None,
+                    "session": session, "seconds": report.get("seconds"),
+                    "moves": [{"move": m["move"].upper() if m["move"].lower() != "pass" else "pass",
+                               "visits": m["visits"], "score": round(m["score"], 2),
+                               "winrate": None if m.get("win") is None else round(m["win"], 4),
+                               "prior": m.get("prior"), "pv": [v.upper() for v in m.get("pv", [])]}
+                              for m in report.get("moves", [])]}
+        old = self.analyses.get(ply)
+        if old and old.get("session") != session and old["visits"] > analysis["visits"]:
+            return  # A deeper earlier search of this position stays until this one catches up.
+        if self.live != live or len(self.moves) != ply:
+            return
+        self.analyses[ply] = analysis
+        if analysis["ownership"]:
+            self.ownership = analysis["ownership"]
+        self.publish(busy=self.snapshot.get("busy", False), error=self.snapshot.get("error"))
 
     @staticmethod
     def check(reply):
@@ -213,22 +280,18 @@ class Game:
         return move, raw, analysis
 
     def analyze(self):
-        """Searches the position without playing: the engine's move, then undo."""
-        if self.over or self.scoring or len(self.moves) in self.analyses:
+        """Searches the position until the next command, reporting as it goes (the engine's dimwit-analyze)."""
+        if self.over or self.scoring or not self.human_to_move() or not self.args.analysis_dir:
             return
-        color = self.to_move()
-        self.analyzing = True
-        self.publish(busy=True)
-        try:
-            text = self.check(self.engine.ask(f"cgos-genmove_analyze {color.lower()}"))
-            move, _, analysis = self.read_analysis(text, color)
-            if move != "resign":  # The search's move, a pass too, was played: take it back.
-                self.check(self.engine.ask("undo"))
-            if analysis:
-                self.analyses[len(self.moves)] = analysis
-                self.ownership = analysis["ownership"] or self.ownership
-        finally:
-            self.analyzing = False
+        self.check(self.ask("dimwit-analyze"))
+
+    def set_mode(self, human):
+        """Who plays which side, from now on: the game goes on. The engine moves if it is now its turn."""
+        self.human = human
+        self.after_change(engine_replies=True)
+        wanted = self.human == "both" or self.auto_analyze
+        if self.live and self.human_to_move() and not wanted:
+            self.check(self.ask("protocol_version"))  # Any command ends the engine's search.
 
     def move_stats(self):
         """For each move played: its visits, average score, win rate and prior in the search at its position,
@@ -271,7 +334,13 @@ class Game:
         path.write_text("(;" + "".join(props) + "\n" + "\n".join(nodes) + ")\n")
 
     def publish(self, busy=False, error=None):
-        self.save()
+        with self.publish_lock:
+            self.publish_locked(busy, error)
+
+    def publish_locked(self, busy, error):
+        self.version += 1
+        if not busy:
+            self.save()
         board, captures = replay(self.moves)
         moves = [m for _, m in self.moves]
         self.snapshot = {
@@ -284,7 +353,8 @@ class Game:
             "previous_analysis": self.analyses.get(len(self.moves) - 1),
             "score_history": [{"ply": ply, "score": a["score"], "winrate": a["winrate"], "to_move": a["to_move"],
                                "visits": a["visits"]} for ply, a in sorted(self.analyses.items())],
-            "auto_analyze": self.auto_analyze, "analyzing": self.analyzing,
+            "auto_analyze": self.auto_analyze, "version": self.version, "boot": self.boot,
+            "analyzing": bool(self.live and self.live[0] == len(self.moves) and not busy),
             "future": [list(m) for m in self.future], "total_moves": len(self.moves) + len(self.future),
         }
 
@@ -294,23 +364,20 @@ class Game:
         # (scoring). A dispute takes the two passes back and plays on under Tromp-Taylor scoring.
         self.scoring, self.proposed, self.strict = False, None, not self.args.human_scoring
         if self.args.human_scoring:
-            self.check(self.engine.ask("dimwit-human_scoring on"))
+            self.check(self.ask("dimwit-human_scoring on"))
         self.notes, self.started = {}, time.time()  # notes: the engine's estimate, by move number.
         self.estimate = self.ownership = None
         self.analyses = {}  # The search at each position, by the number of moves played before it.
         self.future = []  # Moves taken back, the next one first, for redo (the line goes on past the board).
-        self.check(self.engine.ask("clear_board"))
-        self.check(self.engine.ask(f"komi {self.args.komi:g}"))
-        if human == "W":
-            self.engine_move()
-        elif self.auto_analyze:
-            self.analyze()
+        self.check(self.ask("clear_board"))
+        self.check(self.ask(f"komi {self.args.komi:g}"))
+        self.after_change(engine_replies=True)
         self.publish()
 
     def engine_move(self):
         color = self.to_move()
         self.publish(busy=True)
-        text = self.check(self.engine.ask(f"cgos-genmove_analyze {color.lower()}"))
+        text = self.check(self.ask(f"cgos-genmove_analyze {color.lower()}"))
         move, analysis, searched = self.read_analysis(text, color)
         if searched:
             self.analyses[len(self.moves)] = searched
@@ -331,8 +398,7 @@ class Game:
             sign = 1 if color == "B" else -1  # The string is from the engine's point of view.
             self.ownership = [round(sign * (OWNERSHIP_CHARS.index(c) / 31 - 1), 2) for c in owner]
         self.finish_if_over()
-        if self.auto_analyze and not self.over and not self.scoring:
-            self.analyze()
+        self.after_change(engine_replies=False)
 
     def finish_if_over(self):
         """After two passes: Tromp-Taylor scoring once disputed (everything on the board counts);
@@ -341,7 +407,7 @@ class Game:
             if self.strict:
                 self.dead = []
             else:
-                dead_text = self.check(self.engine.ask("final_status_list dead"))
+                dead_text = self.check(self.ask("final_status_list dead"))
                 self.dead = [to_vertex(to_index(v)) for v in dead_text.upper().split() if is_vertex(v)]
             board, _ = replay(self.moves)
             result, _ = area_result(board, self.args.komi, [to_index(v) for v in self.dead])
@@ -368,10 +434,10 @@ class Game:
             index = len(self.moves) - 1
             text = "Dead stones disputed after two passes; play resumed under Tromp-Taylor scoring."
             self.notes[index] = (self.notes[index] + ". " if self.notes.get(index) else "") + text
-        self.check(self.engine.ask("dimwit-human_scoring off"))
-        self.check(self.engine.ask("clear_board"))
+        self.check(self.ask("dimwit-human_scoring off"))
+        self.check(self.ask("clear_board"))
         for color, move in self.moves:
-            self.check(self.engine.ask(f"play {color.lower()} {move}"))
+            self.check(self.ask(f"play {color.lower()} {move}"))
         self.analyses = {k: v for k, v in self.analyses.items() if k <= len(self.moves)}
         if not self.human_to_move():
             self.engine_move()
@@ -385,7 +451,7 @@ class Game:
         if not self.human_to_move():
             return "It is not your turn."
         color = self.to_move()
-        ok, text = self.engine.ask(f"play {color.lower()} {move}")
+        ok, text = self.ask(f"play {color.lower()} {move}")
         if not ok:
             return "That move is not allowed." if "illegal" in text.lower() or move != "pass" else text
         self.advance(color, move)
@@ -412,7 +478,7 @@ class Game:
         if not self.human_to_move():
             if engine_replies or not self.future:
                 self.engine_move()
-        elif self.auto_analyze:
+        elif self.auto_analyze or self.human == "both":
             self.analyze()
 
     def resync(self):
@@ -422,9 +488,9 @@ class Game:
         self.estimate = None
         analysis = self.analyses.get(len(self.moves))
         self.ownership = analysis["ownership"] if analysis else None
-        self.check(self.engine.ask("clear_board"))
+        self.check(self.ask("clear_board"))
         for color, move in self.moves:
-            self.check(self.engine.ask(f"play {color.lower()} {move}"))
+            self.check(self.ask(f"play {color.lower()} {move}"))
         self.finish_if_over()
 
     def goto(self, ply):
@@ -532,6 +598,13 @@ class Handler(BaseHTTPRequestHandler):
                 game.auto_analyze = bool(body.get("on"))
                 if game.auto_analyze and game.human_to_move():
                     game.analyze()
+                elif not game.auto_analyze and game.human != "both" and game.live:
+                    game.check(game.ask("protocol_version"))  # Any command ends the engine's search.
+            elif path == "/api/mode":
+                human = body.get("human")
+                if human not in ("B", "W", "both"):
+                    return self.send(HTTPStatus.BAD_REQUEST, {"error": "human must be B, W or both"})
+                game.set_mode(human)
             elif path == "/api/move":
                 move = str(body.get("move", "")).strip()
                 move = "pass" if move.lower() == "pass" else move.upper()
@@ -582,7 +655,12 @@ def main():
                              "or disputes the dead stones; 0: Tromp-Taylor scoring throughout")
     parser.add_argument("--ui", default="play", choices=("play", "analysis"),
                         help="play: the phone page; analysis: the computer page with the search's numbers")
+    parser.add_argument("--analysis-dir", type=Path,
+                        help="where the engine logs its searches, followed for live updates (default with --ui "
+                             "analysis: runs/play/analysis_PORT); needs an engine with dimwit-analyze")
     args = parser.parse_args()
+    if args.analysis_dir is None and args.ui == "analysis":
+        args.analysis_dir = ROOT / "runs" / "play" / f"analysis_{args.port}"
     N = args.size
     Handler.web = ROOT / "web" / args.ui
     Handler.game = Game(args)

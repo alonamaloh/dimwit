@@ -112,7 +112,7 @@ class Engine {
   };
   TimeBudget time_budget(go::Color color) const;
   void charge_clock(go::Color color, double seconds);
-  void start_pondering();
+  void start_pondering(bool requested = false);
   void stop_pondering();
   bool knows_command(const std::string& name) const;
   void write_log_header();

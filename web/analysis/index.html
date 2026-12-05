@@ -24,11 +24,14 @@
 
   <aside class="side">
     <div class="panel">
-      <h2>New game</h2>
-      <div class="segmented" role="group" aria-label="New game">
-        <button id="new-black" type="button">Play Black</button>
-        <button id="new-white" type="button">Play White</button>
-        <button id="new-both" type="button">Two players</button>
+      <div class="row-head">
+        <h2>Who plays</h2>
+        <button id="new-game" type="button" class="small">New game</button>
+      </div>
+      <div class="segmented" role="group" aria-label="Who plays">
+        <button id="mode-black" type="button" aria-pressed="false">Play Black</button>
+        <button id="mode-white" type="button" aria-pressed="false">Play White</button>
+        <button id="mode-both" type="button" aria-pressed="false">Two players</button>
       </div>
       <p id="mode" class="hint"></p>
     </div>
@@ -40,13 +43,12 @@
         <button id="undo" type="button">Undo</button>
         <button id="redo" type="button">Redo</button>
         <button id="resign" type="button">Resign</button>
-        <button id="analyze" type="button">Analyze</button>
       </div>
       <div id="scoring" class="buttons" hidden>
         <button id="accept" type="button">Accept</button>
         <button id="dispute" type="button">Dispute</button>
       </div>
-      <label class="check"><input id="auto" type="checkbox"> Analyze every position where a person is to move</label>
+      <label class="check"><input id="auto" type="checkbox"> Analyze while I think, against dimwit (always with two players)</label>
       <div class="segmented display" role="group" aria-label="Board display">
         <button id="show-plain" type="button" aria-pressed="true">Plain board</button>
         <button id="show-owner" type="button" aria-pressed="false">Ownership</button>

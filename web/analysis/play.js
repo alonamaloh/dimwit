@@ -25,6 +25,8 @@ let historyKey = "";
 let display = "plain";     // "plain" or "ownership".
 let pvMove = null;         // The candidate whose line is drawn on the board.
 let boardCandidate = null; // The candidate under the pointer on the board, highlighted in the list.
+let listHovered = false;   // While the pointer is on the list, its order holds still.
+const PV_MOVES = 12;       // How much of a candidate's line the board shows.
 let message = null;
 
 const $ = (id) => document.getElementById(id);
@@ -35,7 +37,9 @@ function layout() {
 }
 const labelOffset = () => (MARGIN - STONE_RADIUS * STEP) / 2;
 
+// Keeps the newest state from this server; an older answer that arrives late is ignored.
 function setState(data) {
+  if (state && data.boot === state.boot && data.version < state.version) return false;
   state = data;
   N = data.size;
   layout();
@@ -52,6 +56,7 @@ function setState(data) {
       history.add(board.join(""));
     }
   }
+  return true;
 }
 
 function neighbors(index) {
@@ -146,8 +151,9 @@ function drawBoard() {
   if (!state) return svg;
 
   const pendingStone = Boolean(pendingMove && pendingMove !== "pass" && pendingBoard);
-  const board = pendingStone ? pendingBoard.slice() : state.board.split("");
-  const dead = new Set((state.dead || []).map(toIndex));
+  const line = pendingMove ? null : pvLine();
+  const board = line ? line.board : pendingStone ? pendingBoard.slice() : state.board.split("");
+  const dead = new Set(line ? [] : (state.dead || []).map(toIndex));
   board.forEach((color, index) => {
     if (color === ".") return;
     const [x, y] = point(index);
@@ -160,15 +166,26 @@ function drawBoard() {
       element("line", { class: "cross", x1: x - d, y1: y + d, x2: x + d, y2: y - d }, svg);
     }
   });
-  if (state && display === "ownership") drawStoneOwnership(svg, board);
+  if (state && display === "ownership" && !line) drawStoneOwnership(svg, board);
+  if (line) {
+    for (const [index, number] of line.numbers) {
+      const [x, y] = point(index);
+      element("text", { class: `pv-text-${board[index]}`, x, y }, svg).textContent = String(number);
+    }
+    const ring = toIndex(line.move);
+    if (line.move !== "pass") {
+      const [x, y] = point(ring);
+      element("circle", { class: "cand-ring", cx: x, cy: y, r: STEP * 0.58 }, svg);
+    }
+  }
 
-  const last = pendingStone ? pendingMove : pendingMove ? null : state.last;
+  const last = line ? null : pendingStone ? pendingMove : pendingMove ? null : state.last;
   if (last && last !== "pass") {
     const index = toIndex(last);
     const [x, y] = point(index);
     element("circle", { class: `last-${board[index]}`, cx: x, cy: y, r: STEP * 0.22 }, svg);
   }
-  if (!pendingMove) drawCandidates(svg, board);
+  if (!pendingMove && !line) drawCandidates(svg, board);
 
   const ghost = element("g", { class: "ghost-layer" }, svg);
   drawGhost(ghost);
@@ -211,30 +228,38 @@ function drawStoneOwnership(svg, board) {
   });
 }
 
+// The candidate's line played out from the position it was searched in: the board after it, with each
+// stone of the line numbered (a stone later captured is gone, as in the game).
+function pvLine() {
+  if (!pvMove || !state) return null;
+  const analysis = currentAnalysis() || state.previous_analysis;
+  const row = analysis && analysis.moves.find((m) => m.move === pvMove);
+  if (!row) return null;
+  let board = Array(N * N).fill(".");
+  for (const [color, move] of state.moves.slice(0, analysis.ply)) {
+    if (move !== "pass") board = place(board, toIndex(move), color).board || board;
+  }
+  const numbers = new Map();
+  let color = analysis.to_move;
+  row.pv.slice(0, PV_MOVES).forEach((vertex, i) => {
+    if (vertex.toLowerCase() !== "pass") {
+      const index = toIndex(vertex);
+      const played = place(board, index, color);
+      if (played.board) {
+        board = played.board;
+        for (const [q, n] of numbers) if (board[q] === ".") numbers.delete(q);
+        numbers.set(index, i + 1);
+      }
+    }
+    color = other(color);
+  });
+  return { board, numbers, move: row.move };
+}
+
 // The search's top candidates as numbered marks (1 is the most visited), or one candidate's line.
 function drawCandidates(svg, board) {
   const analysis = currentAnalysis();
   if (!analysis) return;
-  if (pvMove) {
-    const row = analysis.moves.find((m) => m.move === pvMove);
-    if (!row) return;
-    if (row.move !== "pass") {
-      const [cx, cy] = point(toIndex(row.move));
-      element("circle", { class: "cand-ring", cx, cy, r: STEP * 0.55 }, svg);
-    }
-    let color = analysis.to_move;
-    const seen = new Set();
-    row.pv.forEach((vertex, i) => {
-      if (vertex !== "PASS" && vertex !== "pass" && !seen.has(vertex) && board[toIndex(vertex)] === ".") {
-        seen.add(vertex);
-        const [x, y] = point(toIndex(vertex));
-        element("circle", { class: `pv-${color}`, cx: x, cy: y, r: STEP * STONE_RADIUS }, svg);
-        element("text", { class: `pv-text-${color}`, x, y }, svg).textContent = String(i + 1);
-      }
-      color = other(color);
-    });
-    return;
-  }
   if (!humanToMove() || state.over) return;
   analysis.moves.slice(0, CANDIDATES_ON_BOARD).forEach((m, rank) => {
     if (m.move === "pass" || !m.visits) return;
@@ -280,10 +305,6 @@ function onPointerMove(event, svg, ghost) {
     for (const row of document.querySelectorAll("#candidates tbody tr")) {
       row.classList.toggle("on", row.dataset.move === boardCandidate || row.dataset.move === pvMove);
     }
-    if (boardCandidate) {
-      const row = document.querySelector(`#candidates tbody tr[data-move="${boardCandidate}"]`);
-      if (row) row.scrollIntoView({ block: "nearest" });
-    }
   }
 }
 
@@ -300,6 +321,12 @@ function cell(text, className) {
   return td;
 }
 
+const ROW_SLIDE_MS = 360;
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+const rowAnimations = new Map();
+
+// The search's candidates. Rows are kept per move, so when the order changes each one slides from where it
+// was to where it goes (as on Tumbleweed's analysis page).
 function renderCandidates() {
   const body = $("candidates").tBodies[0];
   const current = currentAnalysis();
@@ -307,30 +334,65 @@ function renderCandidates() {
   const analysis = current || previous;
   const played = previous ? state.moves[state.moves.length - 1][1] : null;
   if (!analysis) {
+    for (const [, animation] of rowAnimations) animation.cancel();
+    rowAnimations.clear();
     body.replaceChildren();
-    $("cand-note").textContent = state && !state.over ? "not searched yet: press Analyze" : "";
+    $("cand-note").textContent = !state || state.over ? "" :
+      state.human === "both" || state.auto_analyze ? "starting the search…" : "not searched: tick “Analyze while I think”";
     $("pv").textContent = "";
     return;
   }
+  const searching = current && state.analyzing;
   $("cand-note").textContent = current
-    ? `${colorName(analysis.to_move)} to move, ${analysis.visits} visits`
+    ? `${colorName(analysis.to_move)} to move, ${analysis.visits.toLocaleString()} visits${searching || state.busy ? ", searching…" : ""}`
     : `before move ${analysis.ply + 1}, ${colorName(analysis.to_move)} played ${played}`;
-  body.replaceChildren(...analysis.moves.map((m, rank) => {
-    const tr = document.createElement("tr");
-    tr.dataset.move = m.move;
-    if (m.move === pvMove || m.move === boardCandidate) tr.classList.add("on");
-    tr.append(cell(`${rank + 1}. ${m.move}`, m.move === played ? "played" : rank === 0 ? "best" : ""),
-      cell(String(m.visits)), cell(scoreText(m.score)), cell(percent(m.winrate)), cell(percent(m.prior, 1)));
-    if (current) {
-      tr.addEventListener("mouseenter", () => { if (pvMove !== m.move) { pvMove = m.move; render(); } });
-      tr.addEventListener("click", () => playVertex(m.move));
+
+  const oldRows = Array.from(body.rows);
+  const byMove = new Map(oldRows.map((row) => [row.dataset.move, row]));
+  // While the pointer is on the list, rows keep their places (new ones join at the end).
+  const ranked = analysis.moves.map((m, rank) => ({ ...m, rank }));
+  const order = listHovered && oldRows.length && oldRows.every((row) => ranked.some((m) => m.move === row.dataset.move))
+    ? [...oldRows.map((row) => ranked.find((m) => m.move === row.dataset.move)),
+       ...ranked.filter((m) => !byMove.has(m.move))]
+    : ranked;
+  const reordered = oldRows.length !== order.length || order.some((m, i) => oldRows[i].dataset.move !== m.move);
+  const animate = reordered && !reducedMotion.matches;
+  // Where each row is now (mid-slide included), before the reorder.
+  const oldTops = animate ? new Map(oldRows.map((row) => [row.dataset.move, row.getBoundingClientRect().top])) : null;
+  for (const [, animation] of rowAnimations) animation.cancel();
+  rowAnimations.clear();
+  const wanted = new Set(order.map((m) => m.move));
+  for (const row of oldRows) if (!wanted.has(row.dataset.move)) row.remove();
+  const rows = order.map((m, index) => {
+    const rank = m.rank;
+    let tr = byMove.get(m.move);
+    if (!tr) {
+      tr = document.createElement("tr");
+      tr.dataset.move = m.move;
+      tr.addEventListener("click", () => { if (currentAnalysis()) playVertex(tr.dataset.move); });
     }
+    tr.classList.toggle("on", m.move === pvMove || m.move === boardCandidate);
+    tr.replaceChildren(cell(`${rank + 1}. ${m.move}`, m.move === played ? "played" : rank === 0 ? "best" : ""),
+      cell(m.visits.toLocaleString()), cell(scoreText(m.score)), cell(percent(m.winrate)), cell(percent(m.prior, 1)));
     tr.title = m.pv.length ? `Line: ${m.pv.join(" ")}` : "";
+    if (body.rows[index] !== tr) body.insertBefore(tr, body.rows[index] || null);
     return tr;
-  }));
+  });
+  if (animate) {
+    // Measure all new positions first, then start the slides.
+    const slides = rows.map((row) => ({ row, delta: oldTops.get(row.dataset.move) - row.getBoundingClientRect().top }));
+    for (const { row, delta } of slides) {
+      if (!Number.isFinite(delta) || Math.abs(delta) < 0.5 || typeof row.animate !== "function") continue;
+      row.style.zIndex = delta > 0 ? "2" : "1";  // Rising rows pass over falling ones.
+      const animation = row.animate([{ transform: `translateY(${delta}px)` }, { transform: "translateY(0)" }],
+        { duration: ROW_SLIDE_MS, easing: "cubic-bezier(.2,.7,.2,1)" });
+      rowAnimations.set(row, animation);
+      animation.onfinish = () => { row.style.zIndex = ""; rowAnimations.delete(row); };
+    }
+  }
   const row = pvMove && analysis.moves.find((m) => m.move === pvMove);
-  $("pv").textContent = row ? `Line after ${row.move}: ${row.pv.join(" ")}` :
-    current ? "Point at a candidate to see its line on the board." : "";
+  $("pv").textContent = row ? `Line: ${row.pv.slice(0, PV_MOVES).join(" ")}` :
+    "Point at a candidate to see its line on the board.";
 }
 
 // The search's score at every searched position, from Black's side, by the number of moves played.
@@ -428,15 +490,15 @@ function render() {
     status.textContent = `Game over: ${resultText(state.result)}`;
   } else if (state.scoring) {
     status.textContent = `Both passed. With the × stones dead: ${resultText(state.proposed)}`;
-  } else if (state.analyzing || (waiting && !pendingMove)) {
-    status.textContent = "dimwit is analyzing…";
+  } else if (waiting && !pendingMove && !state.busy) {
+    status.textContent = "Working…";
     status.classList.add("thinking");
   } else if (thinking) {
     status.textContent = "dimwit is thinking…";
     status.classList.add("thinking");
   } else if (humanToMove()) {
     const passed = state.last === "pass" && state.moves.length > 0 ? `${colorName(other(state.to_move))} passed. ` : "";
-    status.textContent = `${passed}${colorName(state.to_move)} to move`;
+    status.textContent = `${passed}${colorName(state.to_move)} to move` + (state.analyzing ? " · dimwit is analyzing" : "");
   } else if (state.future && state.future.length) {
     status.textContent = `dimwit (${colorName(state.to_move)}) to move: Redo replays its move`;
   } else {
@@ -466,10 +528,13 @@ function render() {
   $("undo").disabled = state.busy || waiting || !state.moves.length ||
     (state.human !== "both" && !state.moves.some(([color]) => color === state.human));
   $("redo").disabled = state.busy || waiting || !(state.future && state.future.length);
-  $("analyze").disabled = !myTurn() || Boolean(currentAnalysis());
-  $("auto").checked = Boolean(state.auto_analyze);
-  $("auto").disabled = state.busy || waiting;
-  for (const id of ["new-black", "new-white", "new-both"]) $(id).disabled = state.busy || waiting;
+  $("auto").checked = Boolean(state.auto_analyze) || state.human === "both";
+  $("auto").disabled = state.busy || waiting || state.human === "both";
+  $("new-game").disabled = state.busy || waiting;
+  for (const [id, human] of [["mode-black", "B"], ["mode-white", "W"], ["mode-both", "both"]]) {
+    $(id).disabled = state.busy || waiting;
+    $(id).setAttribute("aria-pressed", String(state.human === human));
+  }
   $("show-plain").setAttribute("aria-pressed", String(display === "plain"));
   $("show-owner").setAttribute("aria-pressed", String(display === "ownership"));
   renderCandidates();
@@ -538,45 +603,61 @@ function playVertex(vertex) {
   request("/api/move", { move: vertex });
 }
 
+// Polls often, also while a request is pending, so the search's progress shows as it goes.
+let polling = false;
 async function poll() {
-  if (waiting) return;
+  if (polling) return;
+  polling = true;
   try {
     const response = await fetch("/api/state", { cache: "no-store" });
     const data = await response.json();
-    if (waiting) return;
-    const changed = !state || JSON.stringify(data) !== JSON.stringify(state);
-    setState(data);
-    if (message === "Lost the connection to the computer.") message = null;
-    if (changed) render();
+    const changed = !state || data.version !== state.version || data.boot !== state.boot;
+    if (setState(data) && changed) {
+      if (message === "Lost the connection to the computer.") message = null;
+      render();
+    }
   } catch (error) {
     if (!waiting) {
       message = "Lost the connection to the computer.";
       render();
     }
+  } finally {
+    polling = false;
   }
 }
 
 $("accept").addEventListener("click", () => request("/api/accept"));
 $("dispute").addEventListener("click", () => request("/api/dispute"));
 $("pass").addEventListener("click", () => { pendingMove = "pass"; request("/api/move", { move: "pass" }); });
-$("candidates").addEventListener("mouseleave", () => { if (pvMove) { pvMove = null; render(); } });
+// The row under the pointer, found from where the pointer is (rows may have moved under it).
+$("candidates").tBodies[0].addEventListener("pointermove", (event) => {
+  listHovered = true;
+  const row = event.target.closest("tr");
+  const move = row ? row.dataset.move : null;
+  if (move && move !== pvMove) { pvMove = move; render(); }
+});
+$("candidates").tBodies[0].addEventListener("pointerleave", () => {
+  listHovered = false;
+  pvMove = null;
+  render();
+});
 $("undo").addEventListener("click", () => request("/api/undo"));
 $("redo").addEventListener("click", () => request("/api/redo"));
-$("analyze").addEventListener("click", () => request("/api/analyze"));
 $("auto").addEventListener("change", () => request("/api/auto_analyze", { on: $("auto").checked }));
 $("resign").addEventListener("click", () => {
   if (confirm(`Resign for ${colorName(state.to_move)}?`)) request("/api/resign");
 });
 $("show-plain").addEventListener("click", () => { display = "plain"; render(); });
 $("show-owner").addEventListener("click", () => { display = "ownership"; render(); });
-for (const [id, color] of [["new-black", "B"], ["new-white", "W"], ["new-both", "both"]]) {
-  $(id).addEventListener("click", () => {
-    if (state && state.moves.length > 0 && !state.over && !confirm("Start a new game?")) return;
-    request("/api/new", { color });
-  });
+$("new-game").addEventListener("click", () => {
+  if (state && state.moves.length > 0 && !state.over && !confirm("Start a new game? You will play Black.")) return;
+  request("/api/new", { color: "B" });
+});
+for (const [id, human] of [["mode-black", "B"], ["mode-white", "W"], ["mode-both", "both"]]) {
+  $(id).addEventListener("click", () => { if (!state || state.human !== human) request("/api/mode", { human }); });
 }
 
 window.addEventListener("resize", () => { if (state) renderChart(); });
 render();
 poll();
-setInterval(poll, 1500);
+setInterval(poll, 400);

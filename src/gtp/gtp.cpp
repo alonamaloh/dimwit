@@ -36,7 +36,7 @@ constexpr const char* kCommands[] = {
     "quit",             "boardsize",     "clear_board", "komi",        "play",
     "genmove",          "reg_genmove",   "undo",      "showboard",     "final_score",
     "final_status",     "final_status_list", "time_settings", "time_left", "cgos-gameover",
-    "cgos-opponent_name", "cgos-opponent_rating", "dimwit-human_scoring",
+    "cgos-opponent_name", "cgos-opponent_rating", "dimwit-human_scoring", "dimwit-analyze",
 };
 constexpr double kHumanPassBonus = 0.5;  // Points: passing wins ties, never a real point of area.
 
@@ -241,9 +241,13 @@ void Engine::stop_monitor() {
   monitor_thread_.join();
 }
 
-void Engine::start_pondering() {
-  if (!options_.ponder || options_.visits != 0 || game_.is_over()) return;
-  if (initial_clock_.seconds <= 0 && options_.move_seconds <= 0) return;
+void Engine::start_pondering(bool requested) {
+  // dimwit-analyze asks for it whatever the options: a search of the position, reported by the monitor.
+  if (game_.is_over()) return;
+  if (!requested) {
+    if (!options_.ponder || options_.visits != 0) return;
+    if (initial_clock_.seconds <= 0 && options_.move_seconds <= 0) return;
+  }
   ponder_stop_.store(false);
   ponder_started_ = std::chrono::steady_clock::now();
   start_monitor("ponder");
@@ -421,6 +425,8 @@ std::string Engine::handle_line(std::string_view line) {
   }
   if (reply.ok && (tokens[start] == "genmove" || tokens[start] == "cgos-genmove_analyze")) {
     start_pondering();
+  } else if (reply.ok && tokens[start] == "dimwit-analyze") {
+    start_pondering(true);  // Until the next command, which stops it.
   }
   return (reply.ok ? "=" : "?") + id + " " + reply.text + "\n\n";
 }
@@ -462,6 +468,10 @@ Engine::Reply Engine::dispatch(const std::string& command, const std::vector<std
   if (command == "final_status") return cmd_final_status(args);
   if (command == "final_status_list") return cmd_final_status_list(args);
   if (command == "dimwit-human_scoring") return cmd_human_scoring(args);
+  if (command == "dimwit-analyze") {  // Searches the position until the next command; needs --analysis-dir.
+    if (!log_) return {false, "dimwit-analyze needs --analysis-dir"};
+    return {true, ""};
+  }
   if (command == "time_settings") return cmd_time_settings(args);
   if (command == "time_left") return cmd_time_left(args);
   if (command == "cgos-gameover") {  // Being a command, it also ends pondering.
