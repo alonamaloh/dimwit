@@ -188,15 +188,6 @@ function drawBoard() {
 
   const ghost = element("g", { class: "ghost-layer" }, svg);
   drawGhost(ghost);
-  svg.addEventListener("click", (event) => onBoardClick(event, svg));
-  svg.addEventListener("pointermove", (event) => onPointerMove(event, svg, ghost));
-  svg.addEventListener("pointerleave", () => {
-    setHover(null, ghost);
-    if (boardCandidate) {
-      boardCandidate = null;
-      for (const row of document.querySelectorAll("#candidates tbody tr")) row.classList.toggle("on", row.dataset.move === pvMove);
-    }
-  });
   return svg;
 }
 
@@ -631,6 +622,26 @@ async function poll() {
 function pollLoop() {
   poll().finally(() => setTimeout(pollLoop, pollDelay));
 }
+
+// The board's SVG is redrawn with every update (several times a second), so its events are handled on the
+// container, which stays, and a move is played when the button goes down: a click whose press and release
+// land on two different drawings would be dropped by the browser.
+const boardSvg = () => $("board").querySelector("svg");
+const ghostLayer = () => $("board").querySelector(".ghost-layer");
+$("board").addEventListener("pointerdown", (event) => {
+  if (event.button !== 0 || !boardSvg()) return;
+  onBoardClick(event, boardSvg());
+});
+$("board").addEventListener("pointermove", (event) => {
+  if (boardSvg()) onPointerMove(event, boardSvg(), ghostLayer());
+});
+$("board").addEventListener("pointerleave", () => {
+  if (ghostLayer()) setHover(null, ghostLayer());
+  if (boardCandidate) {
+    boardCandidate = null;
+    for (const row of document.querySelectorAll("#candidates tbody tr")) row.classList.toggle("on", row.dataset.move === pvMove);
+  }
+});
 
 $("accept").addEventListener("click", () => request("/api/accept"));
 $("dispute").addEventListener("click", () => request("/api/dispute"));
