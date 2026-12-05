@@ -233,7 +233,15 @@ class Game:
         self.analyses[ply] = analysis
         if analysis["ownership"]:
             self.ownership = analysis["ownership"]
-        self.publish(busy=self.snapshot.get("busy", False), error=self.snapshot.get("error"))
+        busy = self.snapshot.get("busy", False)
+        # Analysis (not the engine's own move) stops at the visit limit: any command ends the engine's search.
+        if not busy and analysis["visits"] >= self.args.analysis_visits and self.lock.acquire(blocking=False):
+            try:
+                if self.live == live:
+                    self.check(self.ask("protocol_version"))
+            finally:
+                self.lock.release()
+        self.publish(busy=busy, error=self.snapshot.get("error"))
 
     @staticmethod
     def check(reply):
@@ -699,6 +707,8 @@ def main():
                              "or disputes the dead stones; 0: Tromp-Taylor scoring throughout")
     parser.add_argument("--ui", default="play", choices=("play", "analysis"),
                         help="play: the phone page; analysis: the computer page with the search's numbers")
+    parser.add_argument("--analysis-visits", type=int, default=300_000,
+                        help="analysis of a position stops after this many visits (the engine's own moves keep their time)")
     parser.add_argument("--keep-game", type=int, default=1,
                         help="1: keep the game in runs/play/state_PORT.json and go on with it after a restart")
     parser.add_argument("--analysis-dir", type=Path,

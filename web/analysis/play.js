@@ -638,6 +638,15 @@ $("candidates").tBodies[0].addEventListener("pointerleave", () => {
 });
 $("undo").addEventListener("click", () => request("/api/undo"));
 $("redo").addEventListener("click", () => request("/api/redo"));
+// Left arrow undoes and right arrow redoes, like the buttons (not while typing or with a modifier key).
+document.addEventListener("keydown", (event) => {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (event.target.closest("input, textarea, select")) return;
+  const button = event.key === "ArrowLeft" ? $("undo") : event.key === "ArrowRight" ? $("redo") : null;
+  if (!button) return;
+  event.preventDefault();
+  if (!button.disabled) button.click();
+});
 $("auto").addEventListener("change", () => request("/api/auto_analyze", { on: $("auto").checked }));
 $("resign").addEventListener("click", () => {
   if (confirm(`Resign for ${colorName(state.to_move)}?`)) request("/api/resign");
