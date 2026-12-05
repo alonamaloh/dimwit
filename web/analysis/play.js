@@ -638,10 +638,18 @@ $("candidates").tBodies[0].addEventListener("pointerleave", () => {
 });
 $("undo").addEventListener("click", () => request("/api/undo"));
 $("redo").addEventListener("click", () => request("/api/redo"));
-// Left arrow undoes and right arrow redoes, like the buttons (not while typing or with a modifier key).
+// Left arrow undoes, right arrow redoes and space lets dimwit move (not while typing or with a modifier key).
 document.addEventListener("keydown", (event) => {
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   if (event.target.closest("input, textarea, select")) return;
+  if (event.key === " ") {
+    // Space: dimwit plays the side to move, now (you take the other side).
+    event.preventDefault();
+    if (state && !state.over && !state.scoring && !state.busy && !waiting) {
+      request("/api/mode", { human: other(state.to_move) });
+    }
+    return;
+  }
   const button = event.key === "ArrowLeft" ? $("undo") : event.key === "ArrowRight" ? $("redo") : null;
   if (!button) return;
   event.preventDefault();
