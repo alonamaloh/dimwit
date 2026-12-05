@@ -359,11 +359,13 @@ function renderCandidates() {
     if (!tr) {
       tr = document.createElement("tr");
       tr.dataset.move = m.move;
-      tr.addEventListener("click", () => { if (currentAnalysis()) playVertex(tr.dataset.move); });
     }
     tr.classList.toggle("on", m.move === pvMove || m.move === boardCandidate);
-    tr.replaceChildren(cell(`${rank + 1}. ${m.move}`, m.move === played ? "played" : rank === 0 ? "best" : ""),
-      cell(m.visits.toLocaleString()), cell(scoreText(m.score)), cell(percent(m.winrate)), cell(percent(m.prior, 1)));
+    // The cells are updated in place, so a press on one is not lost to a redraw.
+    const texts = [`${rank + 1}. ${m.move}`, m.visits.toLocaleString(), scoreText(m.score), percent(m.winrate), percent(m.prior, 1)];
+    while (tr.cells.length < texts.length) tr.append(document.createElement("td"));
+    texts.forEach((text, i) => { if (tr.cells[i].textContent !== text) tr.cells[i].textContent = text; });
+    tr.cells[0].className = m.move === played ? "played" : rank === 0 ? "best" : "";
     tr.title = `Line: ${[m.move, ...m.pv].join(" ")}`;
     if (body.rows[index] !== tr) body.insertBefore(tr, body.rows[index] || null);
     return tr;
@@ -671,6 +673,12 @@ $("candidates").tBodies[0].addEventListener("pointermove", (event) => {
   const row = event.target.closest("tr");
   const move = row ? row.dataset.move : null;
   if (move && move !== pvMove) { pvMove = move; render(); }
+});
+// A candidate is played when the button goes down on its row (handled here, on the list, which stays).
+$("candidates").tBodies[0].addEventListener("pointerdown", (event) => {
+  if (event.button !== 0 || !currentAnalysis()) return;
+  const row = event.target.closest("tr");
+  if (row && row.dataset.move) playVertex(row.dataset.move);
 });
 $("candidates").tBodies[0].addEventListener("pointerleave", () => {
   listHovered = false;
