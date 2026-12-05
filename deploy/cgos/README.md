@@ -25,6 +25,16 @@ NET=net_c192_00693_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prio
     deploy/cgos/setup.sh dimwit-693
 ```
 
+Engine options worth knowing for CGOS (2026-12-05):
+
+- `--resign-settled 1` resigns when the game is settled and lost: ending it now, with the stones the network
+  judges dead removed (as a person would score it), is worth the searched move, and that result loses. So the
+  bot does not fill territory in a lost game. Replays of our CGOS games: lost games resign about 30% before
+  the end; won games never.
+- `--fixed-sigma-prior` is on by default since a0bcf14 (every node starts from the root's sigma prior). A bot
+  rebuilt after that changes its search; add `--fixed-sigma-prior 0` to keep the earlier one.
+- The terminal's "value for mover" includes komi since 3b05f5a, so 0 means an even game.
+
 The bots play 9x9 unless `SIZE=13` is set the first time. That picks the 13x13 server (port 6813,
 10 minutes per side) and komi 7.5, and needs a network made for 13x13. Later runs remember it:
 
