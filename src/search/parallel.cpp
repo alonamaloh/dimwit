@@ -403,7 +403,8 @@ struct ParallelSearch::Impl {
     const double variance = (w0 * sigma_prior * sigma_prior + node.m2.load(std::memory_order_relaxed)) /
                             (w0 + visits);
     sigma = std::sqrt(variance);
-    const double sigma_eff = std::sqrt(variance + params.sigma_min * params.sigma_min);
+    const double sigma_eff = params.constant_sigma > 0 ? params.constant_sigma
+                                                       : std::sqrt(variance + params.sigma_min * params.sigma_min);
 
     const Edge* run = &edges[node.first_edge];
     double visited_prior = 0;

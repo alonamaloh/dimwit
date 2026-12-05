@@ -17,6 +17,7 @@ const char* const kUsage =
     "  [--temperature 0] [--opening-moves 5] [--max-moves-per-point 3] [--seed 1]\n"
     "  [--positions-per-file 50000] [--exploration 2.5] [--sigma-min 0.5]\n"
     "  [--fixed-sigma-prior 1]  0: below the root, a node starts from its parent's spread (the original)\n"
+    "  [--constant-sigma 0]  when positive, the exploration scale in points at every node (plain PUCT)\n"
     "  [--fpu-reduction 0.5] [--root-fpu-net 0] [--variance-prior-weight 2]\n"
     "  [--dirichlet-total-alpha 10.83] [--dirichlet-weight 0.25] [--policy-temperature 1]\n"
     "  [--uniform-prior 0] [--forced-playouts 0] [--start-positions FILE] [--start-fraction 0]\n"
@@ -95,6 +96,7 @@ int main(int argc, char** argv) {
     double fixed_sigma_prior = cfg.search.fixed_sigma_prior ? 1 : 0;
     take("fixed-sigma-prior", fixed_sigma_prior);
     cfg.search.fixed_sigma_prior = fixed_sigma_prior != 0;
+    take("constant-sigma", cfg.search.constant_sigma);
     take("variance-prior-weight", cfg.search.variance_prior_weight);
     take("dirichlet-total-alpha", cfg.search.dirichlet_total_alpha);
     take("dirichlet-weight", cfg.search.dirichlet_weight);

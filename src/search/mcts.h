@@ -81,6 +81,9 @@ struct Params {
   // original): below the root each node starts from its parent's measured spread. Default true since 2026-12-05
   // (the user's choice, after CGOS game 284637 and a 1,600-game match: +0.29 +/- 0.24 points per game).
   bool fixed_sigma_prior = true;
+  // When positive, the exploration scale (sigma_eff, in points) is this constant at every node instead of the
+  // node's measured spread: plain PUCT, exploration * constant_sigma * sqrt(N) * prior / (1 + n). Zero: measured.
+  double constant_sigma = 0;
   // At a noised root, take the first-play value from the network's evaluation of the root alone,
   // instead of blending in the searched value of the moves tried so far. Otherwise a confident
   // favorite that searches badly drags the first-play value down with it, and untried moves stay

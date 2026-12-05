@@ -29,6 +29,7 @@ const char* const kUsage =
     "  + U / legal moves\n"
     "  [--exploration 2.5]  how much the search explores, per standard deviation of value\n"
     "  [--fixed-sigma-prior 1]  0: below the root, a node starts from its parent's spread (the original)\n"
+    "  [--constant-sigma 0]  when positive, the exploration scale in points at every node (plain PUCT)\n"
     "  [--fpu-reduction 0.5]  first-play value of an unvisited move: the node's value minus R value\n"
     "  standard deviations, scaled by the square root of the visited prior\n"
     "  [--ponder 0]  keep searching while the opponent thinks. Needs a clock and no --visits\n"
@@ -120,6 +121,12 @@ int main(int argc, char** argv) {
       }
     });
     take("fixed-sigma-prior", [&](const std::string& v) { options.search.fixed_sigma_prior = v != "0"; });
+    take("constant-sigma", [&](const std::string& v) {
+      options.search.constant_sigma = std::stod(v);
+      if (!(options.search.constant_sigma >= 0 && options.search.constant_sigma <= 100)) {
+        throw std::invalid_argument("--constant-sigma must be in [0, 100]");
+      }
+    });
     take("exploration", [&](const std::string& v) {
       options.search.exploration = std::stod(v);
       if (!(options.search.exploration > 0 && options.search.exploration <= 100)) {

@@ -151,7 +151,8 @@ double Search::exploration_term(const Node& node, double sigma_prior, double* si
   const double w0 = params_.variance_prior_weight;
   const double variance = (w0 * sigma_prior * sigma_prior + node.m2) / (w0 + node.visits);
   if (sigma) *sigma = std::sqrt(variance);
-  const double sigma_eff = std::sqrt(variance + params_.sigma_min * params_.sigma_min);
+  const double sigma_eff = params_.constant_sigma > 0 ? params_.constant_sigma
+                                                     : std::sqrt(variance + params_.sigma_min * params_.sigma_min);
   return params_.exploration * sigma_eff * std::sqrt(static_cast<double>(node.visits - 1) + 0.01);
 }
 
@@ -159,7 +160,8 @@ uint32_t Search::select_edge(const Node& node, double sigma_prior, bool is_root,
   const double explore = exploration_term(node, sigma_prior, &sigma);
   const double w0 = params_.variance_prior_weight;
   const double variance = (w0 * sigma_prior * sigma_prior + node.m2) / (w0 + node.visits);
-  const double sigma_eff = std::sqrt(variance + params_.sigma_min * params_.sigma_min);
+  const double sigma_eff = params_.constant_sigma > 0 ? params_.constant_sigma
+                                                     : std::sqrt(variance + params_.sigma_min * params_.sigma_min);
 
   const Edge* edges = edges_.data() + node.first_edge;
   double visited_prior = 0;
