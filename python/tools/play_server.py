@@ -248,16 +248,16 @@ class Gtp:
 class Game:
     """The game everyone sees. Moves change it only while holding self.lock."""
 
-    def __init__(self, args, n, weights, komi):
+    def __init__(self, args, n, weights, komi, win_weight):
         """One game of one board size, with its own engine (the server keeps one per size)."""
-        self.args, self.n, self.weights, self.komi = args, n, weights, komi
+        self.args, self.n, self.weights, self.komi, self.win_weight = args, n, weights, komi, win_weight
         # Each size has its own analysis log and saved game; 9x9 keeps the names from before sizes.
         suffix = "" if n == 9 else f"_{n}"
         self.analysis_dir = (Path(f"{args.analysis_dir}{suffix}") if args.analysis_dir else None)
         self.state_file = ROOT / "runs" / "play" / f"state_{args.port}{suffix}.json"
         self.lock = threading.Lock()
         command = [str(args.binary), "--weights", str(weights), "--size", str(n), "--komi", f"{komi:g}",
-                   "--win-weight", f"{args.win_weight:g}", "--seed", "1", "--move-seconds", f"{args.seconds:g}",
+                   "--win-weight", f"{win_weight:g}", "--seed", "1", "--move-seconds", f"{args.seconds:g}",
                    "--send-analysis", "1", "--quiet", "1", "--human-scoring", "1" if args.human_scoring else "0",
                    *(["--analysis-dir", str(self.analysis_dir), "--monitor-ms", str(args.report_ms)]
                      if self.analysis_dir else []),
@@ -492,7 +492,7 @@ class Game:
                  f"DT[{time.strftime('%Y-%m-%d', time.localtime(self.started))}]",
                  f"PB[{'Human' if self.human in ('B', 'both') else sgf_text(engine)}]",
                  f"PW[{'Human' if self.human in ('W', 'both') else sgf_text(engine)}]",
-                 f"C[{sgf_text(f'{self.args.seconds:g} s per move, win weight {self.args.win_weight:g}')}]"]
+                 f"C[{sgf_text(f'{self.args.seconds:g} s per move, win weight {self.win_weight:g}')}]"]
         if self.over and self.result and not (with_future and self.future):
             props.append(f"RE[{'0' if self.result == 'Draw' else self.result}]")
         nodes = []
@@ -992,6 +992,9 @@ def main():
     parser.add_argument("--weights13", type=Path,
                         help="also a 13x13 game with this network (its win head made for 13x13), switched on the page")
     parser.add_argument("--komi13", type=float, default=7.5)
+    parser.add_argument("--weights19", type=Path,
+                        help="also a 19x19 game with this network; it plays pure score (no win head is measured for 19x19)")
+    parser.add_argument("--komi19", type=float, default=7.5)
     parser.add_argument("--win-weight", type=float, default=20)
     parser.add_argument("--seconds", type=float, default=5)
     parser.add_argument("--engine-flags", default="--policy-temperature 1.4 --uniform-prior 0.02")
@@ -1013,9 +1016,11 @@ def main():
     if args.analysis_dir is None and args.ui == "analysis":
         args.analysis_dir = ROOT / "runs" / "play" / f"analysis_{args.port}"
     Handler.web = ROOT / "web" / args.ui
-    Handler.games = {args.size: Game(args, args.size, args.weights, args.komi)}
+    Handler.games = {args.size: Game(args, args.size, args.weights, args.komi, args.win_weight)}
     if args.weights13 and args.size != 13:
-        Handler.games[13] = Game(args, 13, args.weights13, args.komi13)
+        Handler.games[13] = Game(args, 13, args.weights13, args.komi13, args.win_weight)
+    if args.weights19 and args.size != 19:
+        Handler.games[19] = Game(args, 19, args.weights19, args.komi19, 0.0)
     Handler.size = args.size
     Handler.size_file = ROOT / "runs" / "play" / f"size_{args.port}.txt"
     try:

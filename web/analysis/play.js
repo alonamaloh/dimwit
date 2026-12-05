@@ -588,7 +588,7 @@ function renderSides() {
   $("load-sgf").disabled = state.busy || waiting;
   const sizes = state.sizes || [state.size];
   $("sizes").hidden = sizes.length < 2;
-  for (const size of [9, 13]) {
+  for (const size of [9, 13, 19]) {
     $(`size-${size}`).hidden = !sizes.includes(size);
     $(`size-${size}`).disabled = state.busy || waiting;
     $(`size-${size}`).setAttribute("aria-pressed", String(state.size === size));
@@ -839,7 +839,7 @@ $("save-sgf").addEventListener("click", async () => {
   setTimeout(() => URL.revokeObjectURL(link.href), 10000);
 });
 
-for (const size of [9, 13]) {
+for (const size of [9, 13, 19]) {
   $(`size-${size}`).addEventListener("click", () => {
     if (state && state.size !== size) request("/api/size", { size });
   });
