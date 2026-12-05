@@ -166,6 +166,7 @@ function drawBoard() {
     const [x, y] = point(index);
     const classes = ["stone", `stone-${color}`];
     if (dead.has(index)) classes.push("dead");
+    if (line && line.numbers.has(index)) classes.push("pv-stone");  // A move of the line, not yet played.
     element("circle", { class: classes.join(" "), cx: x, cy: y, r: STEP * STONE_RADIUS }, svg);
     if (dead.has(index)) {
       const d = STEP * 0.2;

@@ -75,6 +75,7 @@ h2 { font-size: 0.8rem; margin: 0 0 8px; text-transform: uppercase; letter-spaci
 .stone-W { fill: #fafafa; stroke: #555; stroke-width: 0.3; }
 .stone.ghost { opacity: 0.45; pointer-events: none; }
 .stone.dead { opacity: 0.45; }
+.stone.pv-stone { opacity: 0.6; }
 .last-B { fill: none; stroke: #fff; stroke-width: 0.6; }
 .last-W { fill: none; stroke: #111; stroke-width: 0.6; }
 .cross { stroke: var(--danger); stroke-width: 0.7; stroke-linecap: round; }
