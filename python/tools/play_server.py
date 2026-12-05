@@ -600,6 +600,15 @@ class Game:
         self.after_change(engine_replies=False)
         return None
 
+    def jump(self, ply):
+        """A jump through the game (the chart, Home, End): as after undo and redo, the person then plays the side
+        to move, so dimwit is never left waiting at its turn."""
+        error = self.goto(ply)
+        if error is None and self.human != "both" and not self.human_to_move():
+            self.human = self.to_move()
+            self.after_change(engine_replies=False)
+        return error
+
     def redo(self):
         """Replays one move. Against the engine, the person then plays the side to move, as after undo."""
         if not self.future:
@@ -719,7 +728,7 @@ class Handler(BaseHTTPRequestHandler):
                     ply = int(body.get("ply"))
                 except (TypeError, ValueError):
                     return self.send(HTTPStatus.BAD_REQUEST, {"error": "ply must be a number"})
-                error = game.goto(ply)
+                error = game.jump(ply)
             elif path == "/api/resign":
                 error = game.resign()
             elif path == "/api/accept":

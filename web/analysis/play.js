@@ -532,8 +532,7 @@ function renderOnce() {
     const passed = state.last === "pass" && state.moves.length > 0 ? `${colorName(other(state.to_move))} passed. ` : "";
     status.textContent = `${passed}${colorName(state.to_move)} to move`;
   } else {
-    status.textContent = `dimwit (${colorName(state.to_move)}) to move: press dimwit ${colorName(state.to_move)} or space to let it` +
-      "";
+    status.textContent = `dimwit (${colorName(state.to_move)}) to move`;
   }
 
   renderEstimate();
