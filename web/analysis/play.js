@@ -440,11 +440,12 @@ function renderChart() {
       element("line", { class: "cursor", x1: x(hovered.ply), x2: x(hovered.ply), y1: top, y2: H - bottom }, hoverLayer);
       element("circle", { class: "dot", cx: x(hovered.ply), cy: y(hovered.score), r: 4.5 }, hoverLayer);
     }
-    const shown = hovered || points[points.length - 1];
-    $("score-tip").textContent = shown
-      ? `${hovered ? "" : "Latest: "}after move ${shown.ply}${shown.ply > moves ? " (ahead, to redo)" : ""} (${colorName(shown.to_move)} to move): ${scoreText(shown.score)}` +
-        (shown.winrate !== null ? `, Black wins ${percent(shown.winrate)}` : "") + `, ${shown.visits} visits`
-      : "No position searched yet.";
+    // Only while the pointer is on the chart: that position's numbers.
+    $("score-tip").textContent = hovered
+      ? `After move ${hovered.ply}${hovered.ply > moves ? " (ahead, to redo)" : ""}, ${colorName(hovered.to_move)} to move: ` +
+        `${scoreText(hovered.score)}` + (hovered.winrate !== null ? `, Black wins ${percent(hovered.winrate)}` : "") +
+        `, ${hovered.visits.toLocaleString()} visits`
+      : "";
   };
   showHover();
   svg.addEventListener("pointermove", (event) => {
