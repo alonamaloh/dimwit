@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WEB = ROOT / "web" / "play"
+WEB = ROOT / "web" / "play"  # --ui analysis serves web/analysis instead: the computer page with the search's numbers.
 GAMES = ROOT / "runs" / "play" / "games"  # Every game, as SGF, rewritten after each change.
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -164,6 +164,7 @@ class Game:
         self.engine = Gtp(command)
         self.check(self.engine.ask(f"boardsize {N}"))
         self.snapshot = {}
+        self.auto_analyze, self.analyzing = False, False
         self.start("B")
 
     @staticmethod
@@ -176,6 +177,75 @@ class Game:
     def to_move(self):
         return "B" if len(self.moves) % 2 == 0 else "W"
 
+    def human_to_move(self):
+        """Whether a person plays the side to move: always with two players (human "both")."""
+        return self.human in ("both", self.to_move())
+
+    def engine_color(self):
+        return None if self.human == "both" else ("W" if self.human == "B" else "B")
+
+    def read_analysis(self, text, color):
+        """The search's answer, from Black's point of view: the move it chose and the analysis (or None)."""
+        move, raw = None, {}
+        for line in text.splitlines():
+            if line.startswith("{"):
+                raw = json.loads(line)
+            elif line.startswith("play "):
+                move = line.split()[1]
+        if move is None:  # A plain genmove answer, without analysis.
+            move = text.split()[-1]
+        move = move.lower() if move.lower() in ("pass", "resign") else move.upper()
+        if not raw.get("moves"):
+            return move, raw, None
+        sign = 1 if color == "B" else -1  # The engine reports from the mover's point of view.
+        black = lambda v: None if v is None else round(sign * v, 2)
+        black_win = lambda v: None if v is None else round(v if color == "B" else 1 - v, 4)
+        owner = raw.get("ownership")
+        ownership = ([round(sign * (OWNERSHIP_CHARS.index(c) / 31 - 1), 2) for c in owner]
+                     if isinstance(owner, str) and len(owner) == N * N else None)
+        analysis = {"ply": len(self.moves), "to_move": color, "visits": raw.get("visits"),
+                    "score": black(raw.get("score")), "winrate": black_win(raw.get("winrate")), "chosen": move,
+                    "ownership": ownership,
+                    "moves": [{"move": m["move"].upper() if m["move"].lower() != "pass" else "pass",
+                               "visits": m.get("visits"), "score": black(m.get("score")),
+                               "winrate": black_win(m.get("winrate")), "prior": m.get("prior"),
+                               "pv": (m.get("pv") or "").upper().split()} for m in raw["moves"]]}
+        return move, raw, analysis
+
+    def analyze(self):
+        """Searches the position without playing: the engine's move, then undo."""
+        if self.over or self.scoring or len(self.moves) in self.analyses:
+            return
+        color = self.to_move()
+        self.analyzing = True
+        self.publish(busy=True)
+        try:
+            text = self.check(self.engine.ask(f"cgos-genmove_analyze {color.lower()}"))
+            move, _, analysis = self.read_analysis(text, color)
+            if move != "resign":  # The search's move, a pass too, was played: take it back.
+                self.check(self.engine.ask("undo"))
+            if analysis:
+                self.analyses[len(self.moves)] = analysis
+                self.ownership = analysis["ownership"] or self.ownership
+        finally:
+            self.analyzing = False
+
+    def move_stats(self):
+        """For each move played: its visits, average score, win rate and prior in the search at its position,
+        when that position was searched."""
+        stats = []
+        for ply, (color, move) in enumerate(self.moves):
+            analysis, row = self.analyses.get(ply), None
+            if analysis:
+                row = next((m for m in analysis["moves"] if m["move"] == move), None)
+            stats.append({"ply": ply + 1, "color": color, "move": move, "analyzed": analysis is not None,
+                          "searched_visits": analysis["visits"] if analysis else None,
+                          "visits": row["visits"] if row else (0 if analysis else None),
+                          "score": row["score"] if row else None, "winrate": row["winrate"] if row else None,
+                          "prior": row["prior"] if row else None,
+                          "best": analysis["moves"][0]["move"] if analysis and analysis["moves"] else None})
+        return stats
+
     def save(self):
         """Writes the game so far as SGF; each game has one file, rewritten as it goes."""
         if not self.moves:
@@ -183,8 +253,8 @@ class Game:
         engine = "dimwit (" + self.args.weights.name + ")"
         props = [f"GM[1]FF[4]CA[UTF-8]AP[dimwit play_server]SZ[{N}]KM[{self.args.komi:g}]RU[Tromp-Taylor]",
                  f"DT[{time.strftime('%Y-%m-%d', time.localtime(self.started))}]",
-                 f"PB[{'Human' if self.human == 'B' else sgf_text(engine)}]",
-                 f"PW[{'Human' if self.human == 'W' else sgf_text(engine)}]",
+                 f"PB[{'Human' if self.human in ('B', 'both') else sgf_text(engine)}]",
+                 f"PW[{'Human' if self.human in ('W', 'both') else sgf_text(engine)}]",
                  f"C[{sgf_text(f'{self.args.seconds:g} s per move, win weight {self.args.win_weight:g}')}]"]
         if self.over and self.result:
             props.append(f"RE[{'0' if self.result == 'Draw' else self.result}]")
@@ -210,6 +280,9 @@ class Game:
             "last": moves[-1] if moves else None, "captures": captures, "busy": busy, "over": self.over,
             "result": self.result, "dead": self.dead, "estimate": self.estimate, "ownership": self.ownership,
             "scoring": self.scoring, "proposed": self.proposed, "strict": self.strict, "error": error,
+            "analysis": self.analyses.get(len(self.moves)), "move_stats": self.move_stats(),
+            "previous_analysis": self.analyses.get(len(self.moves) - 1),
+            "auto_analyze": self.auto_analyze, "analyzing": self.analyzing,
         }
 
     def start(self, human):
@@ -221,27 +294,24 @@ class Game:
             self.check(self.engine.ask("dimwit-human_scoring on"))
         self.notes, self.started = {}, time.time()  # notes: the engine's estimate, by move number.
         self.estimate = self.ownership = None
+        self.analyses = {}  # The search at each position, by the number of moves played before it.
         self.check(self.engine.ask("clear_board"))
         self.check(self.engine.ask(f"komi {self.args.komi:g}"))
         if human == "W":
             self.engine_move()
+        elif self.auto_analyze:
+            self.analyze()
         self.publish()
 
     def engine_move(self):
         color = self.to_move()
         self.publish(busy=True)
         text = self.check(self.engine.ask(f"cgos-genmove_analyze {color.lower()}"))
-        move, analysis = None, {}
-        for line in text.splitlines():
-            if line.startswith("{"):
-                analysis = json.loads(line)
-            elif line.startswith("play "):
-                move = line.split()[1]
-        if move is None:  # A plain genmove answer, without analysis.
-            move = text.split()[-1]
-        move = move.lower() if move.lower() in ("pass", "resign") else move.upper()
+        move, analysis, searched = self.read_analysis(text, color)
+        if searched:
+            self.analyses[len(self.moves)] = searched
         if move == "resign":
-            self.over, self.result = True, f"{self.human}+R"
+            self.over, self.result = True, f"{'W' if color == 'B' else 'B'}+R"
             return
         self.moves.append((color, move))
         if "winrate" in analysis or "score" in analysis:  # With --win-weight 0 there is only a score.
@@ -257,6 +327,8 @@ class Game:
             sign = 1 if color == "B" else -1  # The string is from the engine's point of view.
             self.ownership = [round(sign * (OWNERSHIP_CHARS.index(c) / 31 - 1), 2) for c in owner]
         self.finish_if_over()
+        if self.auto_analyze and not self.over and not self.scoring:
+            self.analyze()
 
     def finish_if_over(self):
         """After two passes: Tromp-Taylor scoring once disputed (everything on the board counts);
@@ -296,7 +368,8 @@ class Game:
         self.check(self.engine.ask("clear_board"))
         for color, move in self.moves:
             self.check(self.engine.ask(f"play {color.lower()} {move}"))
-        if self.to_move() != self.human:
+        self.analyses = {k: v for k, v in self.analyses.items() if k <= len(self.moves)}
+        if not self.human_to_move():
             self.engine_move()
         return None
 
@@ -305,28 +378,41 @@ class Game:
             return "The game is over."
         if self.scoring:
             return "Accept or dispute the dead stones first."
-        if self.to_move() != self.human:
+        if not self.human_to_move():
             return "It is not your turn."
-        ok, text = self.engine.ask(f"play {self.human.lower()} {move}")
+        color = self.to_move()
+        ok, text = self.engine.ask(f"play {color.lower()} {move}")
         if not ok:
             return "That move is not allowed." if "illegal" in text.lower() or move != "pass" else text
-        self.moves.append((self.human, move))
+        self.moves.append((color, move))
         self.finish_if_over()
-        if not self.over:
-            self.engine_move()
+        if not self.over and not self.scoring:
+            if self.human_to_move():
+                if self.auto_analyze:
+                    self.analyze()
+            else:
+                self.engine_move()
         return None
 
     def undo(self):
-        if not any(color == self.human for color, _ in self.moves):
-            return "There is nothing to undo."
-        while self.moves:
-            color, _ = self.moves.pop()
-            if color == self.human:
-                break
+        if self.human == "both":
+            if not self.moves:
+                return "There is nothing to undo."
+            self.moves.pop()
+        else:
+            if not any(color == self.human for color, _ in self.moves):
+                return "There is nothing to undo."
+            while self.moves:
+                color, _ = self.moves.pop()
+                if color == self.human:
+                    break
         self.notes = {i: n for i, n in self.notes.items() if i < len(self.moves)}
         self.over, self.result, self.dead = False, None, []
         self.scoring, self.proposed = False, None
         self.estimate = self.ownership = None
+        self.analyses = {k: v for k, v in self.analyses.items() if k <= len(self.moves)}
+        if len(self.moves) in self.analyses:
+            self.ownership = self.analyses[len(self.moves)]["ownership"]
         self.check(self.engine.ask("clear_board"))
         for color, move in self.moves:
             self.check(self.engine.ask(f"play {color.lower()} {move}"))
@@ -335,13 +421,15 @@ class Game:
     def resign(self):
         if self.over:
             return "The game is over."
-        self.over, self.result = True, f"{'W' if self.human == 'B' else 'B'}+R"
+        loser = self.to_move() if self.human == "both" else self.human
+        self.over, self.result = True, f"{'W' if loser == 'B' else 'B'}+R"
         self.scoring, self.dead = False, []
         return None
 
 
 class Handler(BaseHTTPRequestHandler):
     game = None
+    web = WEB
 
     def log_message(self, *args):
         pass
@@ -373,7 +461,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(HTTPStatus.OK, self.game.snapshot)
         if path in ASSETS:
             name, content_type = ASSETS[path]
-            return self.send(HTTPStatus.OK, (WEB / name).read_bytes(), content_type)
+            return self.send(HTTPStatus.OK, (Handler.web / name).read_bytes(), content_type)
         self.send(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     def do_POST(self):
@@ -393,9 +481,18 @@ class Handler(BaseHTTPRequestHandler):
             path, error = self.path.split("?", 1)[0], None
             if path == "/api/new":
                 color = body.get("color")
-                if color not in ("B", "W"):
-                    return self.send(HTTPStatus.BAD_REQUEST, {"error": "color must be B or W"})
+                if color not in ("B", "W", "both"):
+                    return self.send(HTTPStatus.BAD_REQUEST, {"error": "color must be B, W or both"})
                 game.start(color)
+            elif path == "/api/analyze":
+                if not game.human_to_move() and not game.over:
+                    error = "dimwit is about to move."
+                else:
+                    game.analyze()
+            elif path == "/api/auto_analyze":
+                game.auto_analyze = bool(body.get("on"))
+                if game.auto_analyze and game.human_to_move():
+                    game.analyze()
             elif path == "/api/move":
                 move = str(body.get("move", "")).strip()
                 move = "pass" if move.lower() == "pass" else move.upper()
@@ -436,8 +533,11 @@ def main():
     parser.add_argument("--human-scoring", type=int, default=1,
                         help="1: the engine passes when people would, and after two passes the human accepts "
                              "or disputes the dead stones; 0: Tromp-Taylor scoring throughout")
+    parser.add_argument("--ui", default="play", choices=("play", "analysis"),
+                        help="play: the phone page; analysis: the computer page with the search's numbers")
     args = parser.parse_args()
     N = args.size
+    Handler.web = ROOT / "web" / args.ui
     Handler.game = Game(args)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"serving on http://{args.host}:{args.port}/ with {args.weights.name}", flush=True)

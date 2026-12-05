@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>dimwit analysis board</title>
+<link rel="stylesheet" href="play.css">
+<script src="play.js" defer></script>
+</head>
+<body>
+<div class="app">
+  <section class="board-column">
+    <header class="topbar">
+      <h1>dimwit</h1>
+      <p id="status" class="status" aria-live="polite">Connecting…</p>
+    </header>
+    <div id="board" class="board"></div>
+    <div class="board-foot">
+      <p id="estimate" class="estimate"></p>
+      <p id="captures" class="captures"></p>
+    </div>
+  </section>
+
+  <aside class="side">
+    <div class="panel">
+      <h2>New game</h2>
+      <div class="segmented" role="group" aria-label="New game">
+        <button id="new-black" type="button">Play Black</button>
+        <button id="new-white" type="button">Play White</button>
+        <button id="new-both" type="button">Two players</button>
+      </div>
+      <p id="mode" class="hint"></p>
+    </div>
+
+    <div class="panel">
+      <h2>This position</h2>
+      <div class="buttons">
+        <button id="pass" type="button">Pass</button>
+        <button id="undo" type="button">Undo</button>
+        <button id="resign" type="button">Resign</button>
+        <button id="analyze" type="button">Analyze</button>
+      </div>
+      <div id="scoring" class="buttons" hidden>
+        <button id="accept" type="button">Accept</button>
+        <button id="dispute" type="button">Dispute</button>
+      </div>
+      <label class="check"><input id="auto" type="checkbox"> Analyze every position where a person is to move</label>
+      <div class="segmented display" role="group" aria-label="Board display">
+        <button id="show-plain" type="button" aria-pressed="true">Plain board</button>
+        <button id="show-owner" type="button" aria-pressed="false">Ownership</button>
+      </div>
+    </div>
+
+    <div class="panel grow">
+      <h2>Candidates <span id="cand-note" class="hint inline"></span></h2>
+      <div class="table-wrap">
+        <table class="table" id="candidates">
+          <thead><tr><th>Move</th><th>Visits</th><th>Score</th><th>Black wins</th><th>Prior</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p id="pv" class="hint pv"></p>
+    </div>
+
+    <div class="panel grow">
+      <h2>Moves</h2>
+      <div class="table-wrap record">
+        <table class="table" id="record">
+          <thead><tr><th>#</th><th>Move</th><th>Visits</th><th>Score</th><th>Prior</th><th>Search's choice</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+    <p id="note" class="note"></p>
+  </aside>
+</div>
+</body>
+</html>
