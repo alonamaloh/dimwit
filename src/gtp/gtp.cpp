@@ -599,11 +599,15 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
   }
   if (options_.verbose) {
     const search::SearchStats& stats = search_->last_stats();
+    // The search's utility counts raw area (komi only enters through the win term). Shown with komi applied, so
+    // that 0 means an even game: the utility is linear in the margin, so this is a constant shift.
+    const search::Utility u = utility();
+    const double komi_shift = u.value(-u.komi_for(*color), 0.0) - u.value(0.0, 0.0);
     std::fprintf(stderr, "%s %s: %d visits (%ld new), value for mover %+.1f, %.2fs, "
                  "%.0f evals/s, mean batch %.1f, tree %.0f MB%s%s%s\n",
                  *color == go::kBlack ? "B" : "W", format_vertex(move, n_).c_str(),
                  search_->root_visits(), stats.evaluations + stats.terminal_visits,
-                 search_->root_value(), seconds, stats.evaluations / std::max(seconds, 1e-9),
+                 search_->root_value() + komi_shift, seconds, stats.evaluations / std::max(seconds, 1e-9),
                  stats.batches ? static_cast<double>(stats.evaluations) / stats.batches : 0.0,
                  static_cast<double>(search_->tree_bytes()) / (1 << 20),
                  // Searches nearly always stop early, so only the exception is worth a note.
