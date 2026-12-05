@@ -194,8 +194,9 @@ def main():
     parser.add_argument("--high-opening-fraction", type=float, default=0.95)
     parser.add_argument("--bf16", type=int, default=1, help="bfloat16 autocast in training (1 = on)")
     parser.add_argument("--reset-from", type=Path,
-                        help="once per checkpoint: go back to its weights (and optimizer), with the starting networks "
-                             "net{N}_00000 as the best again; the run's games, counters and windows are kept")
+                        help="once per checkpoint: go back to its weights (and optimizer), with its 'best' networks (from "
+                             "replay_mixed.py) or else net{N}_00000 as the best; the run's games, counters and windows "
+                             "are kept")
     parser.add_argument("--engine-dir", type=Path, default=ROOT / "build")
     args = parser.parse_args()
     sizes = [int(v) for v in args.sizes.split(",")]
@@ -257,10 +258,15 @@ def main():
             grad_norms.clear()
             grad_norms.extend(init.get("grad_norms", []))
             for n in sizes:
-                state["best"][str(n)] = str(run / "nets" / f"net{n}_00000.bin")
-                # The progress checks start a new chain from the starting network.
+                if "best" in init:  # A replay's best networks (python/tools/replay_mixed.py), copied into this run.
+                    name = f"net{n}_reset{len(state.get('resets', [])) + 1}_{Path(init['best'][str(n)]).stem}.bin"
+                    shutil.copyfile(init["best"][str(n)], run / "nets" / name)
+                else:
+                    name = f"net{n}_00000.bin"
+                state["best"][str(n)] = str(run / "nets" / name)
+                # The progress checks start a new chain from the new best.
                 with open(run / f"checks{n}.jsonl", "a") as f:
-                    f.write(json.dumps({"generation": state["generation"] - 1, "net": f"net{n}_00000.bin",
+                    f.write(json.dumps({"generation": state["generation"] - 1, "net": name,
                                         "match": None, "reset_from": str(args.reset_from)}) + "\n")
             state["best_history"].append(dict(state["best"]))
             state.setdefault("resets", []).append({"from": str(args.reset_from), "generation": state["generation"],
