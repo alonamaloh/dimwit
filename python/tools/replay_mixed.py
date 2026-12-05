@@ -95,23 +95,16 @@ def main():
     begin = time.time()
     for n in sizes:
         need = fixed.get(n) or max(metrics[g]["sizes"][str(n)]["window"] for g in range(args.through + 1))
-        seed_run, last = seed_runs[n]
-        parts, count = [], 0
-        for g in range(last, -1, -1):
-            path = seed_run / "data" / f"gen_{g:05d}"
-            if not path.exists():
-                continue
+        # Only the seed ladder's generations (the replay adds this run's own in order).
+        plan, count = M.plan_load(run, n, 0, seed_runs, need), 0
+        for k, (path, g) in enumerate(plan):  # Oldest first, straight into the buffer.
             train_rows, _ = T.load_generation(path, g, rng)
-            parts.append((path, g, train_rows, T.next_visits(path, train_rows)))
+            replays[n].add(train_rows, T.next_visits(path, train_rows), weigh(train_rows))
+            if k >= len(plan) - T.SCALE_GENERATIONS:
+                recent_held[n].append(M.load_held(path, g))
             count += len(train_rows)
-            if count >= need:
-                break
-        for path, g, train_rows, reply in reversed(parts):
-            replays[n].add(train_rows, reply, weigh(train_rows))
-        for path, g, _, _ in parts[:T.SCALE_GENERATIONS][::-1]:
-            recent_held[n].append(M.load_held(path, g))
-        print(f"{n}x{n}: {count:,} seed rows from {len(parts)} generations ({time.time() - begin:.0f} s)", flush=True)
-        del parts
+            del train_rows
+        print(f"{n}x{n}: {count:,} seed rows from {len(plan)} generations ({time.time() - begin:.0f} s)", flush=True)
 
     best = {n: str(run / "nets" / f"net{n}_00000.bin") for n in sizes}
     log = open(out / "replay.jsonl", "a")

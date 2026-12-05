@@ -89,6 +89,35 @@ def sources(run, n, generation, seed_runs):
             yield seed_run / "data" / f"gen_{g:05d}", seed_run / "swings", g
 
 
+def recorded_rows(run, n=None):
+    """{generation: training rows} from a run's metrics.jsonl (a single-size ladder's, or this ladder's for size n)."""
+    rows = {}
+    path = run / "metrics.jsonl"
+    if path.exists():
+        for line in open(path):
+            r = json.loads(line)
+            rows[r["generation"]] = r["new_rows"] if n is None else r["sizes"][str(n)]["new_rows"]
+    return rows
+
+
+def plan_load(run, n, generation, seed_runs, want):
+    """The generation folders whose rows fill a window of `want` rows, OLDEST first, chosen from the recorded row
+    counts, so they can go straight into the buffer one at a time (holding them all first would double the memory)."""
+    counts = recorded_rows(run, n)
+    if n in seed_runs:
+        seed = recorded_rows(seed_runs[n][0])
+    chosen, total = [], 0
+    for path, _, g in sources(run, n, generation, seed_runs):
+        if not path.exists():
+            continue
+        own = path.parent.parent == run
+        chosen.append((path, g))
+        total += (counts if own else seed).get(g, 0)
+        if total >= want:
+            break
+    return chosen[::-1]
+
+
 def swing_pool(run, n, generation, seed_runs, args):
     """The life-and-death start positions of the newest swing_generations generations of size n (this run's, then
     the seed ladder's), each once, family-capped. Finds and saves this run's newest generation's swings."""
@@ -316,21 +345,17 @@ def main():
     begin = time.time()
     for n in sizes:
         windows[n] = min(max(T.window_size(state["rows_total"][str(n)], args.min_rows), window_min[n]), window_max[n])
-        parts, count = [], 0
-        for k, (path, _, g) in enumerate(sources(run, n, state["generation"], seed_runs)):
-            if not path.exists():
-                continue
+        plan, count = plan_load(run, n, state["generation"], seed_runs, windows[n]), 0
+        for k, (path, g) in enumerate(plan):  # Oldest first, straight into the buffers.
             train_rows, held_rows = T.load_generation(path, g, rng)
-            parts.append((train_rows, held_rows, T.next_visits(path, train_rows)))
-            if len(recent_held[n]) < T.SCALE_GENERATIONS:
-                recent_held[n].appendleft(load_held(path, g))
-            count += len(train_rows)
-            if count >= windows[n]:
-                break
-        for train_rows, held_rows, reply in reversed(parts):
-            replays[n].add(train_rows, reply, weigh(train_rows) if args.surprise_weight > 0 else None)
+            replays[n].add(train_rows, T.next_visits(path, train_rows),
+                           weigh(train_rows) if args.surprise_weight > 0 else None)
             holdouts[n].add(held_rows)
-        print(f"{n}x{n}: window {windows[n]:,} rows, loaded {count:,} from {len(parts)} generations "
+            if k >= len(plan) - T.SCALE_GENERATIONS:
+                recent_held[n].append(load_held(path, g))
+            count += len(train_rows)
+            del train_rows, held_rows
+        print(f"{n}x{n}: window {windows[n]:,} rows, loaded {count:,} from {len(plan)} generations "
               f"({time.time() - begin:.0f} s)", flush=True)
     torch.cuda.empty_cache()
 
