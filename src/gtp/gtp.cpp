@@ -3,6 +3,8 @@
 #include "gtp/analysis.h"
 #include "nn/features.h"
 
+#include <signal.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -39,6 +41,11 @@ constexpr const char* kCommands[] = {
     "cgos-opponent_name", "cgos-opponent_rating", "dimwit-human_scoring", "dimwit-analyze",
 };
 constexpr double kHumanPassBonus = 0.5;  // Points: passing wins ties, never a real point of area.
+
+// SIGUSR1 asks for the move now: the running genmove search ends and plays its choice so far.
+std::atomic<bool> g_play_now{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "the signal handler needs a lock-free flag");
+void on_play_now(int) { g_play_now.store(true, std::memory_order_relaxed); }
 
 // Analysis is a diagnostic: a failure in it must never cost a move.
 template <class Work>
@@ -171,7 +178,12 @@ Engine::Engine(search::InferenceBackend& backend, const Options& options)
                                 std::to_string(backend_.win_board_size()) + " and komi " +
                                 format_number(backend_.win_komi()));
   }
-  options_.parallel.track_analysis = !options_.analysis_dir.empty() || options_.send_analysis;
+  struct sigaction play_now {};
+  play_now.sa_handler = on_play_now;
+  play_now.sa_flags = SA_RESTART;  // Reading the next command goes on undisturbed.
+  sigemptyset(&play_now.sa_mask);
+  sigaction(SIGUSR1, &play_now, nullptr);
+    options_.parallel.track_analysis = !options_.analysis_dir.empty() || options_.send_analysis;
   if (!options_.analysis_dir.empty()) log_ = std::make_unique<AnalysisLog>(options_.analysis_dir);
   reset(n_);
 }
@@ -556,7 +568,10 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
       visits = std::isfinite(budget.seconds) ? search::SearchLimits::kNoVisitLimit : kVisitsWithoutClock;
     }
     if (commit) start_monitor("search");
-    search_->run(search::SearchLimits{visits, budget.seconds, budget.extended_seconds});
+    search::SearchLimits limits{visits, budget.seconds, budget.extended_seconds};
+    g_play_now.store(false, std::memory_order_relaxed);
+    limits.interrupt = &g_play_now;
+    search_->run(limits);
     stop_monitor();
   } catch (...) {
     stop_monitor();

@@ -719,15 +719,19 @@ $("candidates").tBodies[0].addEventListener("pointerleave", () => {
 });
 $("undo").addEventListener("click", () => request("/api/undo"));
 $("redo").addEventListener("click", () => request("/api/redo"));
-// Left arrow undoes, right arrow redoes and space lets dimwit move (not while typing or with a modifier key).
+// Left arrow undoes, right arrow redoes and space makes dimwit play now (not while typing or with a modifier key).
 document.addEventListener("keydown", (event) => {
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   if (event.target.closest("input, textarea, select")) return;
   if (event.key === " ") {
-    // Space: dimwit plays the side to move, now (you take the other side).
+    // Space: dimwit plays now. During its search, its top move so far; on a person's turn it takes the side to
+    // move (with two players, the search's top move is played).
     event.preventDefault();
-    if (state && !state.over && !state.scoring && !state.busy && !waiting) {
-      request("/api/mode", { human: other(state.to_move) });
+    if (!state || state.over || state.scoring) return;
+    if (state.busy) {
+      fetch("/api/space", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
+    } else if (!waiting) {
+      request("/api/space");
     }
     return;
   }

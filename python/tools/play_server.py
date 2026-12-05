@@ -13,6 +13,7 @@ import argparse
 import ipaddress
 import json
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -295,6 +296,42 @@ class Game:
         if self.over or self.scoring or not self.human_to_move() or not self.args.analysis_dir:
             return
         self.check(self.ask("dimwit-analyze"))
+
+    def space(self):
+        """The space key. With two players: the search's top move is played. Otherwise dimwit takes the side to move
+        (if a person had it) and plays: the analysis's top move at once when it was thinking, else a normal search.
+        (While dimwit searches its move, the handler signals it instead: see play_now.)"""
+        if self.over or self.scoring:
+            return "The game is over."
+        analysis = self.analyses.get(len(self.moves))
+        top = analysis["moves"][0]["move"] if analysis and analysis.get("moves") else None
+        if self.human == "both":
+            return self.play(top) if top else "dimwit has not searched this position yet."
+        thinking = self.auto_analyze
+        if self.human_to_move():
+            self.human = "W" if self.to_move() == "B" else "B"
+        if thinking and top:
+            self.engine_play(top)
+        else:
+            self.engine_move()
+        return None
+
+    def engine_play(self, move):
+        """dimwit plays a move already chosen (the analysis's top move)."""
+        color = self.to_move()
+        ok, _ = self.ask(f"play {color.lower()} {move}")
+        if not ok:
+            return self.engine_move()
+        self.advance(color, move)
+        self.finish_if_over()
+        self.after_change(engine_replies=False)
+
+    def play_now(self):
+        """During dimwit's search: ends it at once, so it plays its top move so far (the engine's SIGUSR1)."""
+        try:
+            self.engine.process.send_signal(signal.SIGUSR1)
+        except (ProcessLookupError, OSError):
+            pass
 
     def set_mode(self, human):
         """Who plays which side, from now on: the game goes on. The engine moves if it is now its turn."""
@@ -637,6 +674,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.send(HTTPStatus.BAD_REQUEST, {"error": "bad request"})
         game = self.game
+        if self.path.split("?", 1)[0] == "/api/space" and game.snapshot.get("busy"):
+            game.play_now()  # Without the lock: the request that searches holds it.
+            return self.send(HTTPStatus.OK, game.snapshot)
         if not game.lock.acquire(blocking=False):
             return self.send(HTTPStatus.CONFLICT, dict(game.snapshot, error="dimwit is still thinking."))
         try:
@@ -672,6 +712,8 @@ class Handler(BaseHTTPRequestHandler):
                 error = game.undo()
             elif path == "/api/redo":
                 error = game.redo()
+            elif path == "/api/space":
+                error = game.space()
             elif path == "/api/goto":
                 try:
                     ply = int(body.get("ply"))

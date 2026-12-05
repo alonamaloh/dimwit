@@ -781,6 +781,7 @@ struct ParallelSearch::Impl {
     if (count >= budget) return false;
     if (count < required) return true;
     if (ponder_stop != nullptr && ponder_stop->load(std::memory_order_relaxed)) return false;
+    if (interrupt != nullptr && interrupt->load(std::memory_order_relaxed)) return false;
     return !decided.load(std::memory_order_relaxed) && !tree_full.load(std::memory_order_relaxed) &&
            Clock::now() < (unsettled.load(std::memory_order_relaxed) ? extended_deadline : deadline);
   }
@@ -1108,6 +1109,7 @@ struct ParallelSearch::Impl {
     failed.store(false);
     decided.store(false);
     ponder_stop = limits.ponder_stop;
+    interrupt = limits.interrupt;
     tree_limit = ponder_stop != nullptr ? cfg.max_tree_bytes / 2 : cfg.max_tree_bytes;
     tree_full.store(tree_is_full());
     rate_marked.store(false);
@@ -1249,6 +1251,7 @@ struct ParallelSearch::Impl {
   Clock::time_point rate_mark_time{};
   int rate_mark_done = 0;
   const std::atomic<bool>* ponder_stop = nullptr;  // Set for the length of a background search.
+  const std::atomic<bool>* interrupt = nullptr;    // Set when a person can ask for the move now.
   uint64_t tree_limit = 0;
   SearchStats stats;
 };

@@ -83,6 +83,8 @@ struct SearchLimits {
   // If set, this is a background search while the opponent thinks. It never stops early,
   // leaves half the tree memory for the real search, and ends once this becomes true.
   const std::atomic<bool>* ponder_stop = nullptr;
+  // If set, the search ends as soon as this becomes true (after its minimum visits): play now.
+  const std::atomic<bool>* interrupt = nullptr;
 };
 
 struct SearchStats {
