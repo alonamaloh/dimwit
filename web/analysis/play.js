@@ -262,7 +262,7 @@ function drawCandidates(svg, board) {
   const top = analysis.moves[0];
   if (!top || top.move === "pass" || !top.visits) return;
   const [x, y] = point(toIndex(top.move));
-  element("circle", { class: "top-move", cx: x, cy: y, r: STEP * 0.36 }, svg);
+  element("circle", { class: "top-move", cx: x, cy: y, r: STEP * STONE_RADIUS }, svg);
 }
 
 function drawGhost(ghost) {
