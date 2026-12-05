@@ -728,9 +728,10 @@ $("candidates").tBodies[0].addEventListener("pointerleave", () => {
 });
 $("undo").addEventListener("click", () => request("/api/undo"));
 $("redo").addEventListener("click", () => request("/api/redo"));
-// Left arrow undoes, right arrow redoes and space makes dimwit play now (not while typing or with a modifier key).
+// Keys (not while typing or with a modifier): left/right undo and redo, Home/End go to the start and the end,
+// P passes, and space makes dimwit play now.
 document.addEventListener("keydown", (event) => {
-  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (event.altKey || event.ctrlKey || event.metaKey || (event.shiftKey && event.key !== "P")) return;
   if (event.target.closest("input, textarea, select")) return;
   if (event.key === " ") {
     // Space: dimwit plays now. During its search, its top move so far; on a person's turn it takes the side to
@@ -742,6 +743,18 @@ document.addEventListener("keydown", (event) => {
     } else if (!waiting) {
       request("/api/space");
     }
+    return;
+  }
+  if ((event.key === "Home" || event.key === "End") && state && !state.busy && !waiting) {
+    // Home: the start of the game; End: the last move that can be redone.
+    event.preventDefault();
+    const ply = event.key === "Home" ? 0 : state.total_moves;
+    if (ply !== state.moves.length) request("/api/goto", { ply });
+    return;
+  }
+  if (event.key === "p" || event.key === "P") {
+    event.preventDefault();
+    if (!$("pass").disabled) $("pass").click();
     return;
   }
   const button = event.key === "ArrowLeft" ? $("undo") : event.key === "ArrowRight" ? $("redo") : null;
