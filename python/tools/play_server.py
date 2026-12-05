@@ -518,12 +518,12 @@ class Game:
         self.moves.append((color, move))
 
     def after_change(self, engine_replies):
-        """Whose turn now: the engine moves when it is its turn (after a person's move, or with nothing left
-        to redo); with analysis on, a person's position is searched."""
+        """Whose turn now: the engine moves when it is its turn after a person's move or a change of sides (never
+        after undo, redo or a jump through the game); with analysis on, a person's position is searched."""
         if self.over or self.scoring:
             return
         if not self.human_to_move():
-            if engine_replies or not self.future:
+            if engine_replies:
                 self.engine_move()
         elif self.auto_analyze or self.human == "both":
             self.analyze()

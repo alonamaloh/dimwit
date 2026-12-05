@@ -495,10 +495,10 @@ function render() {
   } else if (humanToMove()) {
     const passed = state.last === "pass" && state.moves.length > 0 ? `${colorName(other(state.to_move))} passed. ` : "";
     status.textContent = `${passed}${colorName(state.to_move)} to move` + (state.analyzing ? " · dimwit is analyzing" : "");
-  } else if (state.future && state.future.length) {
-    status.textContent = `dimwit (${colorName(state.to_move)}) to move: Redo replays its move`;
   } else {
-    status.textContent = "Waiting for dimwit…";
+    const mine = state.human === "B" ? "Play Black" : "Play White";
+    status.textContent = `dimwit (${colorName(state.to_move)}) to move: press ${mine} to let it` +
+      (state.future && state.future.length ? ", or Redo" : "");
   }
 
   const analysis = currentAnalysis() || state.previous_analysis;
@@ -649,7 +649,8 @@ $("new-game").addEventListener("click", () => {
   request("/api/new", { color: "B" });
 });
 for (const [id, human] of [["mode-black", "B"], ["mode-white", "W"], ["mode-both", "both"]]) {
-  $(id).addEventListener("click", () => { if (!state || state.human !== human) request("/api/mode", { human }); });
+  // The highlighted side again lets dimwit move when it is waiting at its turn.
+  $(id).addEventListener("click", () => request("/api/mode", { human }));
 }
 
 window.addEventListener("resize", () => { if (state) renderChart(); });
