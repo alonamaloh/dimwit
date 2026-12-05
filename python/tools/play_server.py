@@ -160,7 +160,8 @@ class Game:
         command = [str(args.binary), "--weights", str(args.weights), "--size", str(N), "--komi", f"{args.komi:g}",
                    "--win-weight", f"{args.win_weight:g}", "--seed", "1", "--move-seconds", f"{args.seconds:g}",
                    "--send-analysis", "1", "--quiet", "1", "--human-scoring", "1" if args.human_scoring else "0",
-                   *(["--analysis-dir", str(args.analysis_dir)] if args.analysis_dir else []),
+                   *(["--analysis-dir", str(args.analysis_dir), "--monitor-ms", str(args.report_ms)]
+                     if args.analysis_dir else []),
                    *args.engine_flags.split()]
         self.engine = Gtp(command)
         self.publish_lock = threading.Lock()
@@ -190,7 +191,7 @@ class Game:
         directory, started = Path(self.args.analysis_dir), time.time()
         current, offset, partial = None, 0, ""
         while True:
-            time.sleep(0.2)
+            time.sleep(0.05)
             try:
                 files = [f for f in directory.glob("*.jsonl") if f.stat().st_mtime >= started - 1]
                 if not files:
@@ -711,6 +712,8 @@ def main():
                              "or disputes the dead stones; 0: Tromp-Taylor scoring throughout")
     parser.add_argument("--ui", default="play", choices=("play", "analysis"),
                         help="play: the phone page; analysis: the computer page with the search's numbers")
+    parser.add_argument("--report-ms", type=int, default=250,
+                        help="how often the engine reports a running search (each report pauses it briefly)")
     parser.add_argument("--analysis-visits", type=int, default=300_000,
                         help="analysis of a position stops after this many visits (the engine's own moves keep their time)")
     parser.add_argument("--keep-game", type=int, default=1,

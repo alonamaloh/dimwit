@@ -48,6 +48,7 @@ struct Options {
   bool ponder = false;
   // Records every game's analysis in this directory for python/tools/watch.py. Empty is off.
   std::string analysis_dir;
+  int monitor_ms = 1000;  // How often a running search is reported to the analysis log.
   // Offers cgos-genmove_analyze, so that the CGOS client publishes the analysis with each move.
   bool send_analysis = false;
   // Human-style scoring, for play against people (never self-play or CGOS): the search scores a

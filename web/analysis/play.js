@@ -598,11 +598,14 @@ function playVertex(vertex) {
   request("/api/move", { move: vertex });
 }
 
-// Polls often, also while a request is pending, so the search's progress shows as it goes.
+// Polls often, also while a request is pending, so the search's progress shows as it goes. The next poll
+// waits twice the last round trip (250 ms to 2 s), so a slow connection is asked less often.
 let polling = false;
+let pollDelay = 400;
 async function poll() {
   if (polling) return;
   polling = true;
+  const began = performance.now();
   try {
     const response = await fetch("/api/state", { cache: "no-store" });
     const data = await response.json();
@@ -611,7 +614,9 @@ async function poll() {
       if (message === "Lost the connection to the computer.") message = null;
       render();
     }
+    pollDelay = Math.min(2000, Math.max(250, 2 * (performance.now() - began)));
   } catch (error) {
+    pollDelay = 2000;
     if (!waiting) {
       message = "Lost the connection to the computer.";
       render();
@@ -619,6 +624,10 @@ async function poll() {
   } finally {
     polling = false;
   }
+}
+
+function pollLoop() {
+  poll().finally(() => setTimeout(pollLoop, pollDelay));
 }
 
 $("accept").addEventListener("click", () => request("/api/accept"));
@@ -673,5 +682,4 @@ for (const [id, human] of [["mode-black", "B"], ["mode-white", "W"], ["mode-both
 
 window.addEventListener("resize", () => { if (state) renderChart(); });
 render();
-poll();
-setInterval(poll, 400);
+pollLoop();

@@ -218,7 +218,8 @@ void Engine::start_monitor(const char* kind) {
   best_effort([&] {
     monitor_thread_ = std::thread([this, kind, ply, to_move, started] {
       std::unique_lock<std::mutex> lock(monitor_mutex_);
-      while (!monitor_wake_.wait_for(lock, std::chrono::seconds(1), [this] { return monitor_stop_; })) {
+      while (!monitor_wake_.wait_for(lock, std::chrono::milliseconds(options_.monitor_ms),
+                                     [this] { return monitor_stop_; })) {
         lock.unlock();
         best_effort([&] {
           const double seconds =
