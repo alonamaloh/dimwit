@@ -133,6 +133,13 @@ function element(name, attributes, parent) {
   return node;
 }
 
+// The search before the last move, shown only at the end of the game when the position on the board has none.
+function lastMoveAnalysis() {
+  if (!state || (state.future && state.future.length) || !state.moves.length) return null;
+  const previous = state.previous_analysis;
+  return previous && previous.ply === state.moves.length - 1 ? previous : null;
+}
+
 // The analysis of the position on the board, if it was searched.
 const currentAnalysis = () => (state && state.analysis && state.analysis.ply === state.moves.length ? state.analysis : null);
 // The position's mean ownership, or, while a candidate is pointed at, the mean over that candidate's subtree.
@@ -235,7 +242,7 @@ function drawStoneOwnership(svg, board, skip) {
 // captured. It stops before a move onto a point already taken (after a capture within the line).
 function pvLine() {
   if (!pvMove || !state) return null;
-  const analysis = currentAnalysis();
+  const analysis = currentAnalysis() || lastMoveAnalysis();
   const row = analysis && analysis.moves.find((m) => m.move === pvMove);
   if (!row) return null;
   const board = Array(N * N).fill(".");
@@ -330,10 +337,12 @@ const rowAnimations = new Map();
 // was to where it goes (as on Tumbleweed's analysis page).
 function renderCandidates() {
   const body = $("candidates").tBodies[0];
-  // Only the search of the position on the board: an unsearched position shows an empty list.
+  // The search of the position on the board. At the end of the game, an unsearched position shows the search
+  // before the last move instead (what dimwit was thinking when it played); elsewhere the list stays empty.
   const current = currentAnalysis();
-  const analysis = current;
-  const played = null;
+  const previous = current ? null : lastMoveAnalysis();
+  const analysis = current || previous;
+  const played = previous ? state.moves[state.moves.length - 1][1] : null;
   if (!analysis) {
     for (const [, animation] of rowAnimations) animation.cancel();
     rowAnimations.clear();
