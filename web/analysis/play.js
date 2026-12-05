@@ -171,7 +171,8 @@ function drawBoard() {
       element("line", { class: "cross", x1: x - d, y1: y + d, x2: x + d, y2: y - d }, svg);
     }
   });
-  if (state && display === "ownership") drawStoneOwnership(svg, board);
+  // The likely-dead squares stay off a line's numbered stones, whose numbers they would hide.
+  if (state && display === "ownership") drawStoneOwnership(svg, board, line ? line.numbers : null);
   if (line) {
     for (const [index, number] of line.numbers) {
       const [x, y] = point(index);
@@ -209,11 +210,11 @@ function drawOwnership(svg) {
 }
 
 // On a stone the other side is expected to own, a square in the owner's color: the stone is likely dead.
-function drawStoneOwnership(svg, board) {
+function drawStoneOwnership(svg, board, skip) {
   const owner = ownershipShown();
   if (!owner) return;
   board.forEach((color, index) => {
-    if (color === "." || !owner[index]) return;
+    if (color === "." || !owner[index] || (skip && skip.has(index))) return;
     const value = owner[index], mine = color === "B" ? value : -value;
     if (mine > -0.3) return;
     const [x, y] = point(index), size = STEP * 0.36 * Math.min(1, -mine);
