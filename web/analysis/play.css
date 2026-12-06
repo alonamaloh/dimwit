@@ -89,6 +89,8 @@ h2 { font-size: 0.8rem; margin: 0 0 8px; text-transform: uppercase; letter-spaci
 .cross { stroke: var(--danger); stroke-width: 0.7; stroke-linecap: round; }
 .own-B { fill: #000; }
 .own-W { fill: #fff; }
+.crit-pos { fill: #e8590c; }
+.crit-neg { fill: #1c7ed6; }
 .cand { fill: var(--accent); stroke: #fff; stroke-width: 0.25; }
 .cand.best { fill: #1e7d46; }
 .cand-text { fill: #fff; font-size: 2.4px; font-weight: 700; text-anchor: middle; dominant-baseline: central; pointer-events: none; }

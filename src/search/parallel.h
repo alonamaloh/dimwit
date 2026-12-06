@@ -112,6 +112,12 @@ struct SearchAnalysis {
   bool has_win = false;  // The search maximizes a utility that includes the win prediction.
   double win_black = 0;
   std::vector<float> ownership;     // [n*n] means in [-1, 1]; +1 is Black's.
+  // [n*n] critical points: the covariance, over the evaluated positions of the root's subtree, of each
+  // point's ownership (Black +1) with the position's value for Black (its win prediction in [-1, 1],
+  // or its margin in points when the search does not value wins, critical_in_points). Positive where
+  // Black's owning the point goes with Black doing well.
+  std::vector<float> critical;
+  bool critical_in_points = false;
   std::vector<MoveAnalysis> moves;  // Visited root moves, most visits first.
 };
 

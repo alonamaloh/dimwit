@@ -115,7 +115,8 @@ class Pool {
 };
 
 // Analysis for each node, numbered as in the node pool: the sum of the Black margins backed
-// up through the node, then the network's ownership of its own position. Its bytes are
+// up through the node, the node's own leaf value for Black (its win prediction when the search
+// values wins, else its margin), then the network's ownership of its own position. Its bytes are
 // 127 times the owner's sign and confidence, with Black positive.
 class AnalysisPool {
   static constexpr uint32_t kChunkBits = 16;
@@ -125,7 +126,7 @@ class AnalysisPool {
 
  public:
   explicit AnalysisPool(int area)
-      : words_(1 + (static_cast<uint32_t>(area) + 7) / 8), table_(new std::atomic<double*>[kMaxChunks]()) {}
+      : words_(2 + (static_cast<uint32_t>(area) + 7) / 8), table_(new std::atomic<double*>[kMaxChunks]()) {}
   ~AnalysisPool() {
     for (uint32_t i = 0; i < kMaxChunks; ++i) delete[] table_[i].load(std::memory_order_relaxed);
     for (double* chunk : free_) delete[] chunk;
@@ -136,8 +137,10 @@ class AnalysisPool {
   uint64_t bytes_per_node() const { return uint64_t{words_} * sizeof(double); }
   double& margin(uint32_t id) { return *slot(id); }
   double margin(uint32_t id) const { return *existing(id); }
-  int8_t* owner(uint32_t id) { return reinterpret_cast<int8_t*>(slot(id) + 1); }
-  const int8_t* owner(uint32_t id) const { return reinterpret_cast<const int8_t*>(existing(id) + 1); }
+  double& value(uint32_t id) { return *(slot(id) + 1); }
+  double value(uint32_t id) const { return *(existing(id) + 1); }
+  int8_t* owner(uint32_t id) { return reinterpret_cast<int8_t*>(slot(id) + 2); }
+  const int8_t* owner(uint32_t id) const { return reinterpret_cast<const int8_t*>(existing(id) + 2); }
 
   uint64_t reserved_bytes() const {
     uint64_t chunks = free_.size();
@@ -312,6 +315,8 @@ struct ParallelSearch::Impl {
       analysis.margin(0) = 0;
       root_owner_sum.assign(area, 0);
       root_owner_weight = 0;
+      root_owner_value_sum.assign(area, 0.0);
+      root_value_sum = 0;
     }
   }
 
@@ -345,6 +350,8 @@ struct ParallelSearch::Impl {
       spare_analysis.take_free_chunks(analysis);
       root_owner_sum.assign(area, 0);
       root_owner_weight = 0;
+      root_owner_value_sum.assign(area, 0.0);
+      root_value_sum = 0;
       copy_analysis(new_root, 0);
     }
     for (uint32_t i = 0; i < spare_nodes.size(); ++i) {
@@ -390,10 +397,13 @@ struct ParallelSearch::Impl {
     if (visits == 0) return;
     const int8_t* owner = analysis.owner(from);
     std::memcpy(spare_analysis.owner(to), owner, area);
+    const double v = analysis.value(from);
+    spare_analysis.value(to) = v;
     const int64_t weight = node.terminal ? visits : 1;
     int64_t* sum = root_owner_sum.data();
     for (int i = 0; i < area; ++i) sum[i] += weight * owner[i];
     root_owner_weight += weight;
+    add_critical(owner, v, static_cast<double>(weight));
   }
 
   // Chooses the edge with the best PUCT score, counting reservations as visits.
@@ -534,13 +544,15 @@ struct ParallelSearch::Impl {
 
   // Backups are serialized. Selection reads the statistics without a lock.
   // With analysis, owner is the leaf's ownership and margin_black its margin for Black.
+  // leaf_value is the leaf's value for Black (analysis.value), for the critical-points map.
   void backup(const std::vector<uint32_t>& path, double value, double margin_black = 0,
-              const int8_t* owner = nullptr) {
+              const int8_t* owner = nullptr, double leaf_value = 0) {
     std::lock_guard<std::mutex> lock(backup_mutex);
     if (owner != nullptr) {
       int64_t* sum = root_owner_sum.data();
       for (int i = 0; i < area; ++i) sum[i] += owner[i];
       ++root_owner_weight;
+      add_critical(owner, leaf_value, 1.0);
     }
     for (auto it = path.rbegin(); it != path.rend(); ++it) {
       Node& node = nodes[*it];
@@ -603,7 +615,18 @@ struct ParallelSearch::Impl {
       const float logit = r.ownership[r.symmetry ? r.symmetry[i] : i];
       owner[i] = static_cast<int8_t>(std::lrintf(127.0f * sign * std::tanh(logit)));
     }
-    backup(r.path, value, sign * r.score, owner);
+    // The leaf's value for Black: its win prediction when the search values wins, else its margin.
+    const double leaf_value = values_wins() ? sign * r.win : sign * r.score;
+    analysis.value(r.path.back()) = leaf_value;
+    backup(r.path, value, sign * r.score, owner, leaf_value);
+  }
+
+  // Sums for the critical-points map: each evaluated position (a finished game once per visit)
+  // adds weight * owner * value and weight * value.
+  void add_critical(const int8_t* owner, double v, double weight) {
+    double* sum = root_owner_value_sum.data();
+    for (int i = 0; i < area; ++i) sum[i] += weight * owner[i] * v;
+    root_value_sum += weight * v;
   }
 
   // The mean ownership over a subtree, weighted as the root's: each evaluated position once, a finished
@@ -646,7 +669,7 @@ struct ParallelSearch::Impl {
     const int8_t* owner = analysis.owner(id);
     int total = 0;
     for (int i = 0; i < area; ++i) total += owner[i];
-    backup(path, value, total / 127.0, owner);
+    backup(path, value, total / 127.0, owner, analysis.value(id));
   }
 
   // The first visit to a finished game.
@@ -667,7 +690,11 @@ struct ParallelSearch::Impl {
         owner[y * n + x] = static_cast<int8_t>(127 * final_owner[go::make_point(x, y)]);
       }
     }
-    backup(path, leaf.net_value, margin, owner);
+    // Exact: who won (after komi) when the search values wins, else the margin.
+    const double after_komi = margin - utility.komi_for(go::kBlack);
+    const double leaf_value = values_wins() ? (after_komi > 0 ? 1.0 : after_komi < 0 ? -1.0 : 0.0) : margin;
+    analysis.value(id) = leaf_value;
+    backup(path, leaf.net_value, margin, owner, leaf_value);
   }
 
   // The win prediction averaged over a node's subtree, recovered from its mean utility
@@ -698,6 +725,15 @@ struct ParallelSearch::Impl {
     for (int i = 0; i < area; ++i) {
       out.ownership[i] = static_cast<float>(static_cast<double>(root_owner_sum[i]) /
                                             (127.0 * static_cast<double>(root_owner_weight)));
+    }
+    // Critical points: Cov(owner, value) over the evaluated positions, E[o v] - E[o] E[v]: high where
+    // the point's fate and the result go together across the lines the search read.
+    out.critical.resize(area);
+    out.critical_in_points = !values_wins();
+    const double w = static_cast<double>(root_owner_weight);
+    const double mean_v = root_value_sum / w;
+    for (int i = 0; i < area; ++i) {
+      out.critical[i] = static_cast<float>(root_owner_value_sum[i] / (127.0 * w) - out.ownership[i] * mean_v);
     }
 
     struct Candidate {
@@ -1230,6 +1266,8 @@ struct ParallelSearch::Impl {
   bool ladder_inputs;  // The network reads the ladder plane.
   std::vector<int64_t> root_owner_sum;  // Rounded ownership over the root's subtree.
   int64_t root_owner_weight = 0;
+  std::vector<double> root_owner_value_sum;  // Of ownership times the leaf's value, as root_owner_sum.
+  double root_value_sum = 0;                  // Of the leaves' values, weighted as root_owner_weight.
   mutable std::mutex backup_mutex;
 
   std::mutex queue_mutex;

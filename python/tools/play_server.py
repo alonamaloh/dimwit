@@ -221,6 +221,15 @@ def area_result(board, komi, n, dead=()):
     return (f"B+{margin:g}" if margin > 0 else f"W+{-margin:g}"), margin
 
 
+def critical_map(raw):
+    """The search's critical points (ownership's covariance with the value), scaled so the largest is 1: the page
+    shows where the game is decided, not how much in absolute terms. None without them."""
+    if not raw:
+        return None
+    top = max(abs(v) for v in raw)
+    return [round(v / top, 3) for v in raw] if top > 0 else [0.0] * len(raw)
+
+
 class Gtp:
     def __init__(self, command):
         self.process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -348,6 +357,7 @@ class Game:
         analysis = {"ply": ply, "to_move": live[1], "visits": report["visits"], "score": round(report["score"], 2),
                     "winrate": None if black_win is None else round(black_win, 4), "chosen": None,
                     "ownership": [round(v / 100, 2) for v in report.get("ownership", [])] or None,
+                    "critical": critical_map(report.get("critical")),
                     "session": session, "seconds": report.get("seconds"),
                     "moves": [{"move": m["move"].upper() if m["move"].lower() != "pass" else "pass",
                                "visits": m["visits"], "score": round(m["score"], 2),

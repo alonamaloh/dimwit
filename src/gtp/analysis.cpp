@@ -119,7 +119,18 @@ std::string log_analysis_json(const search::SearchAnalysis& analysis, const Anal
     if (i > 0) out += ',';
     out += std::to_string(std::lround(analysis.ownership[i] * 100));
   }
-  out += "],\"moves\":[";
+  out += "]";
+  if (!analysis.critical.empty()) {  // Covariance of ownership with the value: win units, or points.
+    out += ",\"critical_units\":\"";
+    out += analysis.critical_in_points ? "points" : "win";
+    out += "\",\"critical\":[";
+    for (size_t i = 0; i < analysis.critical.size(); ++i) {
+      if (i > 0) out += ',';
+      add_number(out, analysis.critical[i], 4);
+    }
+    out += "]";
+  }
+  out += ",\"moves\":[";
   for (size_t i = 0; i < analysis.moves.size(); ++i) {
     const search::MoveAnalysis& move = analysis.moves[i];
     if (i > 0) out += ',';

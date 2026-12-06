@@ -21,8 +21,10 @@ let pendingCaptures = 0;
 let hoverIndex = null;
 let history = new Set();   // Every position so far (positional superko).
 let historyKey = "";
-// "plain" or "ownership", remembered by this browser across reloads.
-let display = (() => { try { return localStorage.getItem("dimwit-display") === "ownership" ? "ownership" : "plain"; } catch { return "plain"; } })();
+// "plain", "ownership" or "critical", remembered by this browser across reloads.
+let display = (() => {
+  try { const v = localStorage.getItem("dimwit-display"); return v === "ownership" || v === "critical" ? v : "plain"; } catch { return "plain"; }
+})();
 function setDisplay(value) {
   display = value;
   try { localStorage.setItem("dimwit-display", value); } catch { /* Not remembered: fine. */ }
@@ -156,6 +158,7 @@ function ownershipShown() {
 function drawBoard() {
   const svg = element("svg", { viewBox: "0 0 100 100", role: "img", "aria-label": "Go board" });
   if (state && display === "ownership") drawOwnership(svg);
+  if (state && display === "critical") drawCritical(svg);
   for (let i = 0; i < N; i++) {
     const c = MARGIN + i * STEP;
     element("line", { class: "grid", x1: MARGIN, y1: c, x2: 100 - MARGIN, y2: c }, svg);
@@ -221,6 +224,24 @@ function drawOwnership(svg) {
     element("rect", {
       class: value > 0 ? "own-B" : "own-W", x: x - STEP / 2, y: y - STEP / 2, width: STEP, height: STEP,
       "fill-opacity": (value > 0 ? 0.55 : 0.75) * Math.min(1, Math.abs(value)),
+    }, svg);
+  });
+}
+
+// Critical points: each point's cell shaded by how much its fate goes with the result across the lines the search
+// read (the covariance of its ownership with the value, scaled so the strongest is 1). Orange where owning it goes
+// with doing well, as for a group the game turns on; blue in the rare opposite case.
+function drawCritical(svg) {
+  if (previewPosition()) return;
+  const analysis = currentAnalysis();
+  const critical = analysis && analysis.critical;
+  if (!critical) return;
+  critical.forEach((value, index) => {
+    if (Math.abs(value) < 0.08) return;
+    const [x, y] = point(index);
+    element("rect", {
+      class: value > 0 ? "crit-pos" : "crit-neg", x: x - STEP / 2, y: y - STEP / 2, width: STEP, height: STEP,
+      "fill-opacity": 0.75 * Math.min(1, Math.abs(value)),
     }, svg);
   });
 }
@@ -596,6 +617,9 @@ function renderSides() {
   }
   $("show-plain").setAttribute("aria-pressed", String(display === "plain"));
   $("show-owner").setAttribute("aria-pressed", String(display === "ownership"));
+  $("show-critical").setAttribute("aria-pressed", String(display === "critical"));
+  // Only engines that compute critical points offer the view.
+  if (state.analysis && state.analysis.critical) $("show-critical").hidden = false;
   renderCandidates();
   renderChart();
   $("note").textContent = `${N}×${N}, komi ${state.komi}, area scoring` +
@@ -779,6 +803,7 @@ $("resign").addEventListener("click", () => {
 });
 $("show-plain").addEventListener("click", () => setDisplay("plain"));
 $("show-owner").addEventListener("click", () => setDisplay("ownership"));
+$("show-critical").addEventListener("click", () => setDisplay("critical"));
 // Load: a small window to choose a file or type or paste SGF text. The server opens the game with two players,
 // at its last move, in the game of its board size.
 function loadSgf(text) {
