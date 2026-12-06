@@ -96,7 +96,10 @@ def recorded_rows(run, n=None):
     if path.exists():
         for line in open(path):
             r = json.loads(line)
-            rows[r["generation"]] = r["new_rows"] if n is None else r["sizes"][str(n)]["new_rows"]
+            if n is None:
+                rows[r["generation"]] = r["new_rows"]
+            elif str(n) in r["sizes"]:  # A size added later has no rows in the generations before it.
+                rows[r["generation"]] = r["sizes"][str(n)]["new_rows"]
     return rows
 
 
