@@ -169,10 +169,11 @@ def size_check(run, n, state, args):
         last = json.loads(lines[-1])
         if generation - last["generation"] < args.check_every:
             return
+        pairs = args.check_pairs[n]
         print(f"check {n}x{n}: generation {generation} ({net}) vs generation {last['generation']} ({last['net']}), "
-              f"{2 * args.check_pairs} games", flush=True)
+              f"{2 * pairs} games", flush=True)
         match = T.play_match(run, run / "nets" / net, run / "nets" / last["net"], SizeArgs(args, n),
-                             args.seed * 100_000_000 + generation, args.check_pairs, progress=100)
+                             args.seed * 100_000_000 + generation, pairs, progress=100)
         record = {"generation": generation, "net": net, "from_generation": last["generation"],
                   "from_net": last["net"], "visits": args.match_visits, "match": match}
         print(f"check {n}x{n} done: generation {generation} vs {last['generation']}: {match['mean_margin_a']:+.2f} +/- "
@@ -206,7 +207,12 @@ def main():
     parser.add_argument("--match-pairs", type=int, default=100)
     parser.add_argument("--match-visits", type=int, default=100)
     parser.add_argument("--check-every", type=int, default=10)
-    parser.add_argument("--check-pairs", type=int, default=800)
+    parser.add_argument("--check-pairs", default="800", help="per size")
+    parser.add_argument("--gate-sizes", default="", help="the sizes whose gate matches decide (default all); the "
+                        "others follow the decision without a gate match (19x19 while it starts: its matches are dear)")
+    parser.add_argument("--add-sizes", type=int, default=0,
+                        help="1: --sizes may add sizes to an existing run (each starts with no data, its best network "
+                             "the current one exported for it, and a new check chain)")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--policy-temperature", type=float, default=1.4)
     parser.add_argument("--uniform-prior", type=float, default=0.02)
@@ -239,6 +245,10 @@ def main():
     args.swing_chain = per_size(args.swing_chain, int, sizes)
     window_max = per_size(args.window_max, int, sizes)
     window_min = per_size(args.window_min, int, sizes)
+    args.check_pairs = per_size(args.check_pairs, int, sizes)
+    gate_sizes = [int(v) for v in args.gate_sizes.split(",")] if args.gate_sizes else sizes
+    if not set(gate_sizes) <= set(sizes) or not gate_sizes:
+        sys.exit("--gate-sizes must be some of --sizes")
     seed_runs = {}
     for spec in args.seed_run:
         n, path, last = spec.split(":")
@@ -276,7 +286,29 @@ def main():
         state = ckpt["state"]
         grad_norms.extend(ckpt.get("grad_norms", []))
         if state["sizes"] != sizes:
-            sys.exit(f"this run uses sizes {state['sizes']}")
+            added = [n for n in sizes if n not in state["sizes"]]
+            if not args.add_sizes or set(state["sizes"]) - set(sizes) or not added:
+                sys.exit(f"this run uses sizes {state['sizes']} (--add-sizes 1 adds sizes)")
+            for n in added:
+                # The current weights, exported for the new size (no win head until it has held-out games).
+                name = f"net{n}_{state['candidate']:05d}.bin"
+                net = T.build_model(variant).to(device)
+                net.load_state_dict(ckpt["ema"])
+                T.export_net(net, run / "nets" / name, None, n)
+                state["best"][str(n)] = str(run / "nets" / name)
+                state["rows_total"][str(n)] = 0
+                with open(run / f"checks{n}.jsonl", "a") as f:
+                    f.write(json.dumps({"generation": state["generation"] - 1, "net": name, "match": None,
+                                        "added": True}) + "\n")
+                (run / f"data{n}").mkdir(exist_ok=True)
+            state["sizes"] = sizes
+            state.setdefault("size_changes", []).append({"generation": state["generation"], "sizes": sizes})
+            # The CSV's columns follow the sizes: start a new file, keeping the old one.
+            ladder_csv = run / "ladder.csv"
+            if ladder_csv.exists():
+                ladder_csv.rename(run / f"ladder_until_{state['generation']:05d}.csv")
+            T.save_state(run, model, ema, optimizer, state, grad_norms)
+            print(f"added sizes {added}: best {state['best']}", flush=True)
         print(f"resuming at generation {state['generation']}, candidate {state['candidate']}", flush=True)
         if args.reset_from and str(args.reset_from) not in [r["from"] for r in state.get("resets", [])]:
             init = torch.load(args.reset_from, map_location="cpu", weights_only=False)
@@ -461,12 +493,12 @@ def main():
         torch.cuda.empty_cache()
         for n in sizes:
             gates[n] = T.play_match(run, candidates[n], state["best"][str(n)], SizeArgs(args, n),
-                                    args.seed * 7 + 1000 * n + generation)
+                                    args.seed * 7 + 1000 * n + generation) if n in gate_sizes else None
             record["sizes"][str(n)]["gate"] = gates[n]
-        margin = float(np.mean([gates[n]["mean_margin_a"] for n in sizes]))
-        se = float(np.sqrt(sum(gates[n]["standard_error"] ** 2 for n in sizes)) / len(sizes))
+        margin = float(np.mean([gates[n]["mean_margin_a"] for n in gate_sizes]))
+        se = float(np.sqrt(sum(gates[n]["standard_error"] ** 2 for n in gate_sizes)) / len(gate_sizes))
         accepted = margin >= -2 * se
-        record["gate"] = {"mean_margin": margin, "standard_error": se, "accepted": accepted}
+        record["gate"] = {"mean_margin": margin, "standard_error": se, "accepted": accepted, "sizes": gate_sizes}
         if accepted:
             state["net_version"] += 1
             for n in sizes:
@@ -486,15 +518,18 @@ def main():
         for n in sizes:
             s = record["sizes"][str(n)]
             g = max(s["selfplay"]["games"], 1)
+            gate = gates[n] or {}
             row += [s["selfplay"]["games"], s["new_rows"], fmt(s["selfplay"]["moves"] / g, 1),
                     fmt(s["newest"]["policy_kl"]), fmt(s["newest"]["ownership_ce"], 4),
-                    fmt(gates[n]["mean_margin_a"], 2), fmt(gates[n]["standard_error"], 2)]
+                    fmt(gate.get("mean_margin_a"), 2), fmt(gate.get("standard_error"), 2)]
         row += [fmt(margin, 2), fmt(se, 2), int(accepted), fmt(state["rating_points"], 1), fmt(minutes, 2)]
         with open(ladder, "a", newline="") as f:
             csv.writer(f).writerow(row)
         print(f"gen {generation} net {state['net_version']}: "
               + ", ".join(f"{n}x{n} gate {fmt(gates[n]['mean_margin_a'], 2)} +/- {fmt(gates[n]['standard_error'], 2)}"
-                          for n in sizes)
+                          for n in gate_sizes)
+              + "".join(f", {n}x{n} {record['sizes'][str(n)]['selfplay']['games']} games (no gate)"
+                        for n in sizes if n not in gate_sizes)
               + f"; mean {margin:+.2f} +/- {se:.2f} {'accepted' if accepted else 'REJECTED'}, {minutes:.1f} min",
               flush=True)
     print("stopped cleanly", flush=True)
