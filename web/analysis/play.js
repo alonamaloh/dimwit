@@ -229,7 +229,8 @@ function drawOwnership(svg) {
 }
 
 // Critical points: each point's cell shaded by how much its fate goes with the result across the lines the search
-// read (the covariance of its ownership with the value, scaled so the strongest is 1). Orange where owning it goes
+// read (the covariance of its ownership with the value, on a fixed scale capped at 1, so a quiet position shows
+// little). Orange where owning it goes
 // with doing well, as for a group the game turns on; blue in the rare opposite case.
 function drawCritical(svg) {
   if (previewPosition()) return;

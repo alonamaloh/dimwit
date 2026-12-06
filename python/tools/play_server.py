@@ -221,13 +221,19 @@ def area_result(board, komi, n, dead=()):
     return (f"B+{margin:g}" if margin > 0 else f"W+{-margin:g}"), margin
 
 
-def critical_map(raw):
-    """The search's critical points (ownership's covariance with the value), scaled so the largest is 1: the page
-    shows where the game is decided, not how much in absolute terms. None without them."""
+# The covariance that the critical-points view shows at full strength, per unit of the value (the user, 2026-12-06:
+# an absolute scale, capped, so a quiet position shows little instead of its largest trifle). In win units, the
+# key group in CGOS game 284637 right after its losing move peaked near 0.04.
+CRITICAL_FULL = {"win": 0.05, "points": 1.0}
+
+
+def critical_map(raw, units):
+    """The search's critical points (ownership's covariance with the value) on a fixed scale, capped at +/-1.
+    None without them."""
     if not raw:
         return None
-    top = max(abs(v) for v in raw)
-    return [round(v / top, 3) for v in raw] if top > 0 else [0.0] * len(raw)
+    full = CRITICAL_FULL.get(units, CRITICAL_FULL["win"])
+    return [round(max(-1.0, min(1.0, v / full)), 3) for v in raw]
 
 
 class Gtp:
@@ -357,7 +363,7 @@ class Game:
         analysis = {"ply": ply, "to_move": live[1], "visits": report["visits"], "score": round(report["score"], 2),
                     "winrate": None if black_win is None else round(black_win, 4), "chosen": None,
                     "ownership": [round(v / 100, 2) for v in report.get("ownership", [])] or None,
-                    "critical": critical_map(report.get("critical")),
+                    "critical": critical_map(report.get("critical"), report.get("critical_units")),
                     "session": session, "seconds": report.get("seconds"),
                     "moves": [{"move": m["move"].upper() if m["move"].lower() != "pass" else "pass",
                                "visits": m["visits"], "score": round(m["score"], 2),
