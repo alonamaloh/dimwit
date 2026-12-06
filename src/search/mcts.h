@@ -90,6 +90,11 @@ struct Params {
   double exploration_base = 1000;
   // Alpha-beta instead of MCTS (search::AlphaBeta, the user's idea of 2026-12-05): minimax over the stored tree;
   // after each pass, the ab_expand most probable children among the nodes the pass visited are evaluated.
+  // Weighted backups (the user's idea, 2026-12-05): a value reaching a node through a move whose Q is below the best
+  // of its visited siblings counts less in the Q of that node and its ancestors, by exp(backup_weight * (Q - max Q))
+  // per such choice (Q in utility points), so exploration does not blur the values. 0: plain means. Sequential
+  // search only. Visit counts, and so exploration and the move played, are unchanged.
+  double backup_weight = 0;
   bool alpha_beta = false;
   int ab_expand = 8;
   // While a node still has unevaluated moves, its mover gets at least the node's own network value ("stand pat"):
@@ -98,6 +103,13 @@ struct Params {
   bool ab_stand_pat = false;
   // Whether nodes where alpha-beta cut off also offer their next move for expansion (the first version did).
   bool ab_grow_cut_nodes = false;
+  // Averaging near the leaves (the user's hybrid): a node whose subtree holds at most ab_average_below evaluated
+  // positions is valued by their mean, each from the node's mover's side (as MCTS's Q), instead of by minimax.
+  // 0: plain alpha-beta.
+  int ab_average_below = 0;
+  // Robust move choice: the best-valued root move among those whose subtree is at least this fraction of the
+  // largest root subtree (0: any evaluated root move).
+  double ab_root_min_fraction = 0;
   // At a noised root, take the first-play value from the network's evaluation of the root alone,
   // instead of blending in the searched value of the moves tried so far. Otherwise a confident
   // favorite that searches badly drags the first-play value down with it, and untried moves stay
@@ -189,6 +201,7 @@ class Search : public Searcher {
     uint16_t num_edges = 0;
     bool terminal = false;
     float net_value = 0;  // Network value, or the exact score at a terminal node.
+    double weight_sum = 0;  // With backup_weight: the sum of the weights of the values in q.
   };
 
   struct Edge {
@@ -218,6 +231,7 @@ class Search : public Searcher {
   std::vector<Node> nodes_, spare_nodes_;
   std::vector<Edge> edges_, spare_edges_;
   std::vector<uint32_t> path_;
+  std::vector<double> path_factors_;  // With backup_weight: the factor of the move chosen at path_[k].
   std::vector<go::Point> legal_;
   std::vector<float> scratch_;
   go::PointMask superko_{};

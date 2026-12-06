@@ -164,10 +164,13 @@ int main(int argc, char** argv) {
         else if (key == "exploration-growth") p.exploration_growth = v;
         else if (key == "exploration-base") p.exploration_base = v;
         else if (key == "sigma-min") p.sigma_min = v;
+        else if (key == "backup-weight") p.backup_weight = v;
         else if (key == "alpha-beta") p.alpha_beta = v != 0;
         else if (key == "ab-expand") p.ab_expand = static_cast<int>(v);
         else if (key == "ab-stand-pat") p.ab_stand_pat = v != 0;
         else if (key == "ab-grow-cut-nodes") p.ab_grow_cut_nodes = v != 0;
+        else if (key == "ab-average-below") p.ab_average_below = static_cast<int>(v);
+        else if (key == "ab-root-min-fraction") p.ab_root_min_fraction = v;
         else throw std::invalid_argument("unknown round option " + key);
       };
       std::ifstream in(round_path);

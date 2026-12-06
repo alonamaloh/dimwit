@@ -208,6 +208,7 @@ bool Search::next_leaf() {
   while (nodes_[0].visits < static_cast<uint32_t>(target_visits_)) {
     leaf_game_ = root_game_;
     path_.clear();
+    path_factors_.clear();
     uint32_t id = 0;
     double sigma_prior = root_sigma_prior_;
     bool reached_terminal = false;
@@ -232,6 +233,23 @@ bool Search::next_leaf() {
       double sigma = 0;
       const uint32_t edge = select_edge(node, sigma_prior, id == 0, sigma);
       if (!params_.fixed_sigma_prior) sigma_prior = sigma;
+      if (params_.backup_weight > 0) {
+        // The chosen move's Q against the best visited sibling's, from this node's mover's side. A move not yet
+        // visited has no Q: its first value counts fully.
+        double best = -std::numeric_limits<double>::infinity(), chosen = 0;
+        bool known = false;
+        for (uint32_t i = 0; i < node.num_edges; ++i) {
+          const uint32_t c = edges_[node.first_edge + i].child;
+          if (c == 0 || nodes_[c].visits == 0) continue;
+          const double q = -nodes_[c].q;
+          best = std::max(best, q);
+          if (node.first_edge + i == edge) {
+            chosen = q;
+            known = true;
+          }
+        }
+        path_factors_.push_back(known ? std::exp(params_.backup_weight * (chosen - best)) : 1.0);
+      }
       if (edges_[edge].child == 0) {
         edges_[edge].child = static_cast<uint32_t>(nodes_.size());
         nodes_.emplace_back();  // Invalidates node.
@@ -279,6 +297,21 @@ void Search::apply_evaluation(const float* policy, const uint16_t* symmetry, flo
 }
 
 void Search::backup(double value) {
+  if (params_.backup_weight > 0) {
+    // path_factors_[k] is the factor of the move chosen at path_[k]; the leaf counts fully at itself.
+    double weight = 1;
+    for (size_t k = path_.size(); k-- > 0;) {
+      if (k + 1 < path_.size()) weight *= path_factors_[k];
+      Node& node = nodes_[path_[k]];
+      ++node.visits;
+      node.weight_sum += weight;
+      const double delta = value - node.q;
+      node.q += weight * delta / node.weight_sum;
+      node.m2 += weight * delta * (value - node.q);
+      value = -value;
+    }
+    return;
+  }
   for (auto it = path_.rbegin(); it != path_.rend(); ++it) {
     Node& node = nodes_[*it];
     ++node.visits;
