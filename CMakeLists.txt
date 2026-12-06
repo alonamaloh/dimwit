@@ -37,7 +37,7 @@ add_library(go_nn src/nn/weights.cpp src/nn/cuda_net.cu)
 target_link_libraries(go_nn PUBLIC go_core CUDA::cublas CUDA::cudart)
 
 find_package(Threads REQUIRED)
-add_library(go_search src/search/mcts.cpp src/search/parallel.cpp)
+add_library(go_search src/search/mcts.cpp src/search/parallel.cpp src/search/alphabeta.cpp)
 target_link_libraries(go_search PUBLIC go_core Threads::Threads)
 
 find_library(ZSTD_LIBRARY zstd REQUIRED)

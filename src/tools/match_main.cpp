@@ -164,6 +164,10 @@ int main(int argc, char** argv) {
         else if (key == "exploration-growth") p.exploration_growth = v;
         else if (key == "exploration-base") p.exploration_base = v;
         else if (key == "sigma-min") p.sigma_min = v;
+        else if (key == "alpha-beta") p.alpha_beta = v != 0;
+        else if (key == "ab-expand") p.ab_expand = static_cast<int>(v);
+        else if (key == "ab-stand-pat") p.ab_stand_pat = v != 0;
+        else if (key == "ab-grow-cut-nodes") p.ab_grow_cut_nodes = v != 0;
         else throw std::invalid_argument("unknown round option " + key);
       };
       std::ifstream in(round_path);
@@ -183,6 +187,10 @@ int main(int argc, char** argv) {
           if (word == "B") { target = &p.b; continue; }
           std::string value;
           if (!target || !(words >> value)) throw std::invalid_argument("bad round line: " + line);
+          if (word == "visits") {  // Per player.
+            (target == &p.a ? p.visits : p.visits_b) = std::stoi(value);
+            continue;
+          }
           set(*target, word, value);
         }
         if (p.pairs < 1) throw std::invalid_argument("bad round line: " + line);

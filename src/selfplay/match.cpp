@@ -24,7 +24,7 @@ struct Slot {
   explicit Slot(uint64_t seed) : rng(seed ^ 0x9E3779B97F4A7C15ULL) {}
 
   // Index 0 belongs to player A. Made at each game's start, with its pairing's settings.
-  std::array<std::unique_ptr<search::Search>, 2> searches;
+  std::array<std::unique_ptr<search::Searcher>, 2> searches;
   std::mt19937_64 rng;
   int game = -1;      // Global game index.
   int pairing = 0;
@@ -162,7 +162,7 @@ class MatchRunner {
           auto& list = pending[k];
           const int b = static_cast<int>(list.size());
           slot->symmetry = static_cast<int>(slot->rng() % nn::kNumSymmetries);
-          const search::Search& s = *slot->searches[slot->side];
+          const search::Searcher& s = *slot->searches[slot->side];
           nn::encode_raw(s.leaf_game(), s.leaf_superko(), symmetries.get(slot->symmetry), nets[k]->spatial(b),
                          nets[k]->global(b), nets[k]->ladder_inputs());
           if (cfg_.win_weight > 0) {
@@ -212,8 +212,8 @@ class MatchRunner {
     s.pairing = p;
     s.a_is_black = local % 2 == 0;
     const uint64_t seed = s.rng();
-    s.searches[0] = std::make_unique<search::Search>(pairing.a, n_, seed);
-    s.searches[1] = std::make_unique<search::Search>(pairing.b, n_, seed ^ 0x5555ULL);
+    s.searches[0] = search::make_searcher(pairing.a, n_, seed);
+    s.searches[1] = search::make_searcher(pairing.b, n_, seed ^ 0x5555ULL);
     s.searches[0]->set_utility({cfg_.win_weight, a_.win_scale(), cfg_.komi});
     s.searches[1]->set_utility({cfg_.win_weight, b_.win_scale(), cfg_.komi});
 

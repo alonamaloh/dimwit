@@ -88,6 +88,16 @@ struct Params {
   // exploration + exploration_growth * log(1 + N / exploration_base). Zero growth: constant.
   double exploration_growth = 0;
   double exploration_base = 1000;
+  // Alpha-beta instead of MCTS (search::AlphaBeta, the user's idea of 2026-12-05): minimax over the stored tree;
+  // after each pass, the ab_expand most probable children among the nodes the pass visited are evaluated.
+  bool alpha_beta = false;
+  int ab_expand = 8;
+  // While a node still has unevaluated moves, its mover gets at least the node's own network value ("stand pat"):
+  // its best unexplored move is presumed about as good as the evaluation says, so one weak top move does not make
+  // the whole node look bad.
+  bool ab_stand_pat = false;
+  // Whether nodes where alpha-beta cut off also offer their next move for expansion (the first version did).
+  bool ab_grow_cut_nodes = false;
   // At a noised root, take the first-play value from the network's evaluation of the root alone,
   // instead of blending in the searched value of the moves tried so far. Otherwise a confident
   // favorite that searches badly drags the first-play value down with it, and untried moves stay
@@ -105,30 +115,50 @@ struct Params {
 // The prior of each legal move from its policy logits, in place.
 void priors_from_logits(const Params& params, float* values, int count);
 
-class Search {
+// What a game-playing loop needs from a search that asks for one network evaluation at a time.
+class Searcher {
+ public:
+  virtual ~Searcher() = default;
+  virtual void set_root(const go::Game& game) = 0;
+  virtual void set_utility(const Utility& utility) = 0;
+  virtual const Utility& utility() const = 0;
+  virtual void advance(go::Point move) = 0;
+  virtual void begin(int target_visits, bool add_noise) = 0;
+  virtual bool next_leaf() = 0;
+  virtual const go::Game& leaf_game() const = 0;
+  virtual const go::PointMask& leaf_superko() const = 0;
+  virtual void apply_evaluation(const float* policy, const uint16_t* symmetry, float score, float win = 0) = 0;
+  virtual const go::Game& root_game() const = 0;
+  virtual go::Point choose_move(double temperature) = 0;
+};
+
+// MCTS (Search) or alpha-beta (AlphaBeta), as params.alpha_beta says.
+std::unique_ptr<Searcher> make_searcher(const Params& params, int board_size, uint64_t seed);
+
+class Search : public Searcher {
  public:
   Search(const Params& params, int board_size, uint64_t seed);
 
   // Starts a new tree at this position.
-  void set_root(const go::Game& game);
+  void set_root(const go::Game& game) override;
   // Sets what the search maximizes (the default is pure margin) and drops the tree.
-  void set_utility(const Utility& utility);
-  const Utility& utility() const { return utility_; }
+  void set_utility(const Utility& utility) override;
+  const Utility& utility() const override { return utility_; }
   // Plays a legal move at the root and keeps its subtree.
-  void advance(go::Point move);
+  void advance(go::Point move) override;
   // Prepares a search that stops once the root has target_visits visits.
-  void begin(int target_visits, bool add_noise);
+  void begin(int target_visits, bool add_noise) override;
 
   // Descends until a position needs the network. False once the search is complete.
-  bool next_leaf();
-  const go::Game& leaf_game() const { return leaf_game_; }
-  const go::PointMask& leaf_superko() const { return superko_; }
+  bool next_leaf() override;
+  const go::Game& leaf_game() const override { return leaf_game_; }
+  const go::PointMask& leaf_superko() const override { return superko_; }
   // policy: [n*n+1] logits, pass last. symmetry maps a canonical index to the
   // network's index (nullptr for identity). score and win are from the leaf mover's side; win, in
   // [-1, 1], is used only when the utility values wins.
-  void apply_evaluation(const float* policy, const uint16_t* symmetry, float score, float win = 0);
+  void apply_evaluation(const float* policy, const uint16_t* symmetry, float score, float win = 0) override;
 
-  const go::Game& root_game() const { return root_game_; }
+  const go::Game& root_game() const override { return root_game_; }
   int root_visits() const { return static_cast<int>(nodes_[0].visits); }
   double root_value() const { return nodes_[0].q; }
   // out: [n*n+1], pass last. Counts saturate at 65535. With prune, a noised search with forced
@@ -145,7 +175,7 @@ class Search {
   std::vector<RootChild> root_children() const;
   float root_net_value() const { return nodes_[0].net_value; }
   // Samples proportionally to visits^(1/temperature); temperature <= 0 takes the most visited.
-  go::Point choose_move(double temperature);
+  go::Point choose_move(double temperature) override;
 
   // Recomputes all tree statistics from scratch. For tests.
   bool validate() const;
