@@ -41,6 +41,8 @@ from gonet.targets import threshold_loss, win_value  # noqa: E402
 from gonet.win import _slope  # noqa: E402
 
 BATCH = 512
+# A training batch is split into parts of at most this many positions x points (13x13 fits whole; 19x19 in 2).
+MICRO_BATCH_POINTS = 512 * 13 * 13
 LR = 0.05
 LR_START = 0.005
 LR_WARMUP_SAMPLES = 1_000_000
@@ -644,44 +646,64 @@ def train_steps(model, ema, optimizer, replay, window, steps, state, grad_norms,
                 *replay.sample_with_reply(BATCH, window, rng), device, True)
         else:
             raw, glob, policy, own = to_batch(*replay.sample(BATCH, window, rng), device, True)
-        with torch.autocast("cuda", dtype=AMP_DTYPE or torch.bfloat16, enabled=AMP_DTYPE is not None):
-            if aux:
-                outputs = model.training_outputs(model.trunk(raw, glob), soft=soft)
-                policy_logits, own_logits, reply_logits, score_logits = outputs[:4]
-            else:
-                policy_logits, own_logits = model(raw, glob)
-        if AMP_DTYPE is not None:  # The losses in float32.
-            policy_logits, own_logits = policy_logits.float(), own_logits.float()
-            reply_logits = None if reply_logits is None else reply_logits.float()
-            score_logits = None if score_logits is None else score_logits.float()
-            if soft:
-                outputs = list(outputs)
-                outputs[4] = outputs[4].float()
-        policy_ce, own_ce = losses(policy_logits, own_logits, policy, own)
-        loss = policy_ce + OWNERSHIP_WEIGHT * own_ce
-        reply_ce = score_nll = torch.zeros((), device=device)
-        if reply_logits is not None:
-            reply_ce = reply_loss(reply_logits, reply, has_reply)
-            loss = loss + REPLY_WEIGHT * reply_ce
-        if score_logits is not None:
-            score_nll = threshold_loss(score_logits, own.sum(1))
-            loss = loss + SCORE_WEIGHT * score_nll
-        soft_ce = torch.zeros((), device=device)
-        if soft:
-            target = policy.pow(SOFT_POLICY_POWER)
-            target = target / target.sum(1, keepdim=True)
-            soft_ce = -(target * F.log_softmax(outputs[4], 1)).sum(1).mean()
-            loss = loss + SOFT_POLICY_WEIGHT * soft_ce
-        if not torch.isfinite(loss):
-            raise RuntimeError(f"non-finite loss at step {state['steps']}")
-
+        # Large boards in parts, their gradients accumulated: a 19x19 batch's activations do not fit at once. The
+        # network normalizes each position on its own (RMSNorm), so the step is the same.
+        parts = max(1, -(-len(raw) * raw.shape[-1] * raw.shape[-1] // MICRO_BATCH_POINTS))
         optimizer.zero_grad(set_to_none=True)
+        part_totals = np.zeros(5)
+        for idx in torch.arange(len(raw), device=device).chunk(parts):
+            p_raw, p_glob, p_policy, p_own = raw[idx], glob[idx], policy[idx], own[idx]
+            outputs = None
+            with torch.autocast("cuda", dtype=AMP_DTYPE or torch.bfloat16, enabled=AMP_DTYPE is not None):
+                if aux:
+                    outputs = model.training_outputs(model.trunk(p_raw, p_glob), soft=soft)
+                    policy_logits, own_logits, reply_logits, score_logits = outputs[:4]
+                else:
+                    policy_logits, own_logits = model(p_raw, p_glob)
+            if AMP_DTYPE is not None:  # The losses in float32.
+                policy_logits, own_logits = policy_logits.float(), own_logits.float()
+                reply_logits = None if reply_logits is None else reply_logits.float()
+                score_logits = None if score_logits is None else score_logits.float()
+                if soft:
+                    outputs = list(outputs)
+                    outputs[4] = outputs[4].float()
+            policy_ce, own_ce = losses(policy_logits, own_logits, p_policy, p_own)
+            loss = policy_ce + OWNERSHIP_WEIGHT * own_ce
+            reply_ce = score_nll = torch.zeros((), device=device)
+            share = len(idx) / len(raw)  # The mean losses weigh each part by its share of the batch,
+            reply_term = None
+            if reply_logits is not None:
+                # but the reply loss is a mean over the positions with a reply: weigh it by its share of those.
+                reply_ce = reply_loss(reply_logits, reply[idx], has_reply[idx])
+                reply_share = float(has_reply[idx].sum()) / max(float(has_reply.sum()), 1.0)
+                reply_term = REPLY_WEIGHT * reply_ce * (reply_share / share if share > 0 else 0.0)
+            if score_logits is not None:
+                score_nll = threshold_loss(score_logits, p_own.sum(1))
+                loss = loss + SCORE_WEIGHT * score_nll
+            soft_ce = torch.zeros((), device=device)
+            if soft:
+                target = p_policy.pow(SOFT_POLICY_POWER)
+                target = target / target.sum(1, keepdim=True)
+                soft_ce = -(target * F.log_softmax(outputs[4], 1)).sum(1).mean()
+                loss = loss + SOFT_POLICY_WEIGHT * soft_ce
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"non-finite loss at step {state['steps']}")
+            if reply_term is not None:
+                loss = loss + reply_term
+            if AMP_DTYPE == torch.float16:  # Loss scaling, so that small gradients do not underflow.
+                global _SCALER
+                if _SCALER is None:
+                    _SCALER = torch.amp.GradScaler("cuda")
+                _SCALER.scale(loss * share).backward()
+            else:
+                (loss * share).backward()
+            reply_weight = reply_share if reply_logits is not None else share
+            part_totals += np.array([share * policy_ce.item(), share * own_ce.item(), reply_weight * reply_ce.item(),
+                                     share * score_nll.item(), share * soft_ce.item()])
+            del outputs, policy_logits, own_logits, reply_logits, score_logits, loss
+
         limit = 4 * float(np.median(grad_norms)) if len(grad_norms) >= 100 else float("inf")
-        if AMP_DTYPE == torch.float16:  # Loss scaling, so that small gradients do not underflow.
-            global _SCALER
-            if _SCALER is None:
-                _SCALER = torch.amp.GradScaler("cuda")
-            _SCALER.scale(loss).backward()
+        if AMP_DTYPE == torch.float16:
             _SCALER.unscale_(optimizer)
             norm = float(nn.utils.clip_grad_norm_(params, limit))
             if np.isfinite(norm):  # Otherwise the scaler skips this step and lowers its scale.
@@ -690,7 +712,6 @@ def train_steps(model, ema, optimizer, replay, window, steps, state, grad_norms,
             _SCALER.step(optimizer)
             _SCALER.update()
         else:
-            loss.backward()
             norm = float(nn.utils.clip_grad_norm_(params, limit))
             clipped += norm > limit
             grad_norms.append(norm)
@@ -699,7 +720,7 @@ def train_steps(model, ema, optimizer, replay, window, steps, state, grad_norms,
 
         state["steps"] += 1
         state["samples_trained"] += BATCH
-        totals += (policy_ce.item(), own_ce.item(), reply_ce.item(), score_nll.item(), soft_ce.item())
+        totals += part_totals
     result = {"train_policy_ce": totals[0] / steps, "train_ownership_ce": totals[1] / steps,
               "clip_rate": clipped / steps, "grad_norm": float(np.median(grad_norms))}
     if aux:
