@@ -21,6 +21,8 @@ const char* const kUsage =
     "  [--round FILE]  play several pairings of network A against itself together (sharing its batches);\n"
     "  each line of FILE: PAIRS SEED A key value ... B key value ... (keys: per-player options without --,\n"
     "  e.g. exploration 0.2 constant-sigma 31.6); the other options are common. --json writes a list\n"
+    "  [--progress-file FILE]  append \"finished/total seconds\" per finished game (default with --round and\n"
+    "  --json: JSON.progress)\n"
     "  [--policy-temperature 1] [--uniform-prior 0] [--policy-temperature-b T] [--uniform-prior-b U]\n"
     "  [--fpu-reduction 0.5] [--fpu-reduction-b R] [--exploration 2.5] [--exploration-b K]\n"
     "  [--fixed-sigma-prior 1] [--fixed-sigma-prior-b 1]  0: below the root, a node starts from its parent's spread (the original)\n"
@@ -60,6 +62,10 @@ int main(int argc, char** argv) {
     const std::string json_path = args.count("json") ? args["json"] : "";
     const std::string round_path = args.count("round") ? args["round"] : "";
     args.erase("round");
+    // A long run's progress, game by game: --progress-file FILE, or JSON.progress with --round and --json.
+    cfg.progress_file = args.count("progress-file") ? args["progress-file"]
+                        : (!round_path.empty() && !json_path.empty()) ? json_path + ".progress" : "";
+    args.erase("progress-file");
     args.erase("a");
     args.erase("b");
     args.erase("json");

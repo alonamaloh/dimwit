@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "nn/weights.h"
@@ -31,6 +32,9 @@ struct MatchConfig {
   // Prints the score of the first N, 2N, ... games to stdout, each once all of those games are over,
   // so short games don't count early. Even; 0 prints nothing. It never changes the games.
   int progress = 0;
+  // When set, each finished game appends a line to this file ("finished/total seconds"), so a long round shows
+  // how far it has got while it runs.
+  std::string progress_file;
 };
 
 struct MatchResult {

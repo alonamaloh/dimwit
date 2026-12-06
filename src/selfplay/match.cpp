@@ -127,6 +127,16 @@ class MatchRunner {
     }
   }
 
+  void note_finished() {
+    std::lock_guard<std::mutex> lock(progress_mutex_);
+    ++finished_;
+    if (std::FILE* f = std::fopen(cfg_.progress_file.c_str(), "a")) {
+      const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count();
+      std::fprintf(f, "%d/%d %.0f\n", finished_, total_games_, seconds);
+      std::fclose(f);
+    }
+  }
+
   void worker(int index) {
     try {
       // In a round both players use one network, so one net holds all the worker's positions (one per slot).
@@ -250,6 +260,7 @@ class MatchRunner {
       moves_[s.game] = game.move_count();
       capped_[s.game] = game.is_over() ? 0 : 1;
       if (cfg_.progress > 0 && pairings_.size() == 1) report_progress(s.game);
+      if (!cfg_.progress_file.empty()) note_finished();
       s.in_game = false;
       s.searches[0].reset();  // Free the trees between games.
       s.searches[1].reset();
@@ -271,6 +282,8 @@ class MatchRunner {
   std::mutex progress_mutex_;  // Guards done_ and finished_prefix_.
   std::vector<char> done_;
   int finished_prefix_ = 0;  // Games 0 to finished_prefix_ - 1 are all over.
+  int finished_ = 0;  // Games over, for progress_file.
+  const std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
   std::atomic<int> next_game_{0};
   std::atomic<bool> stop_{false};
   std::mutex error_mutex_;
