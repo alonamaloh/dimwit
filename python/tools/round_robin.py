@@ -18,6 +18,7 @@ with a fresh match against the reference: the best of a field is biased upward.
   round_robin.py CONFIG.json --fit      print the fit of what has been played
 
 CONFIG: {"match": "build-next/match", "results": "runs/rr/x.jsonl", "size": 13, "visits": 1600, "blocks": 4,
+         "parallel": 12 (optional: runs played together in one match process; default the pairs of one block),
          "pairs_per_block": 25, "seed": 1, "reference": "incumbent",
          "common": ["--komi", "7.5", "--win-weight", "20", ...],
          "players": {"incumbent": {"weights": "net.bin", "flags": []},
@@ -70,29 +71,52 @@ def done_runs(path):
     return runs
 
 
+def round_line(cfg, block, a, b, names):
+    """One pairing of a --round file: PAIRS SEED A key value ... B key value ..."""
+    seed = cfg.get("seed", 1) * 1000003 + block * 1009 + names.index(a) * 31 + names.index(b)
+    words = [str(cfg["pairs_per_block"]), str(seed), "A"]
+    for k, v in zip(cfg["players"][a]["flags"][::2], cfg["players"][a]["flags"][1::2]): words += [k[2:], str(v)]
+    words.append("B")
+    for k, v in zip(cfg["players"][b]["flags"][::2], cfg["players"][b]["flags"][1::2]): words += [k[2:], str(v)]
+    return " ".join(words)
+
+
 def play(cfg, path):
+    """Plays the missing runs in schedule order, cfg["parallel"] at a time (default the pairs of one block), all
+    in one match process (--round): its games share the network's batches, which runs of a few games alone leave
+    mostly empty. Needs one network for all players. Results are recorded when each process ends."""
     runs = done_runs(path)
     todo = [x for x in schedule(cfg) if x not in runs]
     print(f"{len(runs)} runs done, {len(todo)} to play", flush=True)
-    for block, a, b in todo:
-        pa, pb = cfg["players"][a], cfg["players"][b]
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
-            out = Path(tmp.name)
-        seed = cfg.get("seed", 1) * 1000003 + block * 1009 + sorted(cfg["players"]).index(a) * 31 + \
-            sorted(cfg["players"]).index(b)
-        cmd = [str(ROOT / cfg["match"]), "--a", pa["weights"], "--b", pb["weights"], "--size", str(cfg["size"]),
-               "--pairs", str(cfg["pairs_per_block"]), "--visits", str(cfg["visits"]), "--seed", str(seed),
-               "--json", str(out), *cfg.get("common", []), *pa["flags"], *as_b(pb["flags"])]
+    weights = {p["weights"] for p in cfg["players"].values()}
+    if len(weights) != 1: sys.exit("round mode needs one network for all players")
+    for p in cfg["players"].values():
+        if "--visits" in p["flags"][::2]: sys.exit("round mode plays every player at cfg visits")
+    width = cfg.get("parallel", len(cfg["players"]) * (len(cfg["players"]) - 1) // 2)
+    names = sorted(cfg["players"])
+    pending = todo[:]
+    while pending:
+        batch, pending = pending[:width], pending[width:]
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as spec:
+            spec.write("".join(round_line(cfg, *x, names) + "\n" for x in batch))
+            spec_path = Path(spec.name)
+        out = spec_path.with_suffix(".json")
+        cmd = [str(ROOT / cfg["match"]), "--a", next(iter(weights)), "--b", next(iter(weights)),
+               "--size", str(cfg["size"]), "--visits", str(cfg["visits"]), "--round", str(spec_path),
+               "--json", str(out), *cfg.get("common", [])]
         start = time.time()
         proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
         if proc.returncode != 0:
             sys.exit(f"match failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stderr[-2000:]}")
-        m = json.loads(out.read_text()); out.unlink()
-        rec = dict(block=block, a=a, b=b, games=m["games"], margin=m["mean_margin_a"], se=m["standard_error"],
-                   wins_a=m["wins_a"], wins_b=m["wins_b"], draws=m["draws"], seconds=round(time.time() - start, 1))
-        with path.open("a") as f: f.write(json.dumps(rec) + "\n")
-        print(f"{time.strftime('%H:%M:%S')} block {block} {a} vs {b}: {rec['margin']:+.2f} +/- {rec['se']:.2f} "
-              f"({rec['wins_a']}-{rec['wins_b']}-{rec['draws']}), {rec['seconds']:.0f} s", flush=True)
+        results = json.loads(out.read_text()); out.unlink(); spec_path.unlink()
+        seconds = round(time.time() - start, 1)
+        for (block, a, b), m in zip(batch, results):
+            rec = dict(block=block, a=a, b=b, games=m["games"], margin=m["mean_margin_a"], se=m["standard_error"],
+                       wins_a=m["wins_a"], wins_b=m["wins_b"], draws=m["draws"], seconds=seconds)
+            with path.open("a") as f: f.write(json.dumps(rec) + "\n")
+            print(f"{time.strftime('%H:%M:%S')} block {block} {a} vs {b}: {rec['margin']:+.2f} +/- {rec['se']:.2f} "
+                  f"({rec['wins_a']}-{rec['wins_b']}-{rec['draws']})", flush=True)
+        print(f"{time.strftime('%H:%M:%S')} {len(batch)} runs in {seconds:.0f} s", flush=True)
 
 
 def solve(A, y):

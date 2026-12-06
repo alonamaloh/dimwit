@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 #include "nn/weights.h"
 #include "search/mcts.h"
@@ -44,5 +45,20 @@ struct MatchResult {
 };
 
 MatchResult play_match(const nn::Weights& a, const nn::Weights& b, const MatchConfig& cfg);
+
+// One pairing of a round: A's and B's searches, its number of color-swapped pairs, its seed (the openings are
+// those play_match plays with that seed), and its visits (0: cfg.visits).
+struct Pairing {
+  search::Params a, b;
+  int pairs = 0;
+  uint64_t seed = 1;
+  int visits = 0, visits_b = 0;
+};
+
+// Several pairings of one network against itself (different search settings) played together, so all their
+// games share the network's batches: a tournament of many small matches would otherwise leave them mostly empty.
+// cfg gives everything but the searches, pairs, seed and visits. One result per pairing, in order.
+std::vector<MatchResult> play_round(const nn::Weights& weights, const std::vector<Pairing>& pairings,
+                                    const MatchConfig& cfg);
 
 }  // namespace selfplay

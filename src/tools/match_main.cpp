@@ -1,6 +1,9 @@
 // Usage: match --a <weights> --b <weights> [options]
 #include <cmath>
 #include <cstdio>
+#include <vector>
+#include <sstream>
+#include <fstream>
 #include <exception>
 #include <initializer_list>
 #include <map>
@@ -15,6 +18,9 @@ const char* const kUsage =
     "usage: match --a FILE --b FILE [--size 9] [--pairs 100] [--visits 100] [--visits-b N]\n"
     "  [--opening-moves 5] [--workers 4] [--batch 32] [--seed 1] [--json FILE]\n"
     "  [--high-openings 0]  1: the random opening moves only on the third line or higher\n"
+    "  [--round FILE]  play several pairings of network A against itself together (sharing its batches);\n"
+    "  each line of FILE: PAIRS SEED A key value ... B key value ... (keys: per-player options without --,\n"
+    "  e.g. exploration 0.2 constant-sigma 31.6); the other options are common. --json writes a list\n"
     "  [--policy-temperature 1] [--uniform-prior 0] [--policy-temperature-b T] [--uniform-prior-b U]\n"
     "  [--fpu-reduction 0.5] [--fpu-reduction-b R] [--exploration 2.5] [--exploration-b K]\n"
     "  [--fixed-sigma-prior 1] [--fixed-sigma-prior-b 1]  0: below the root, a node starts from its parent's spread (the original)\n"
@@ -52,6 +58,8 @@ int main(int argc, char** argv) {
     };
     const std::string path_a = args["a"], path_b = args["b"];
     const std::string json_path = args.count("json") ? args["json"] : "";
+    const std::string round_path = args.count("round") ? args["round"] : "";
+    args.erase("round");
     args.erase("a");
     args.erase("b");
     args.erase("json");
@@ -100,7 +108,7 @@ int main(int argc, char** argv) {
     take_double("sigma-min-b", cfg.search_b.sigma_min);
     take_double("exploration-growth-b", cfg.search_b.exploration_growth);
     take_double("exploration-base-b", cfg.search_b.exploration_base);
-    for (const search::Params* p : {&cfg.search, &cfg.search_b}) {
+    const auto check_params = [](const search::Params* p) {
       if (!(p->policy_temperature > 0 && p->policy_temperature <= 100) ||
           !(p->uniform_prior >= 0 && p->uniform_prior < 1)) {
         throw std::invalid_argument("policy temperatures must be in (0, 100] and uniform priors in [0, 1)");
@@ -114,7 +122,8 @@ int main(int argc, char** argv) {
       if (!(p->exploration > 0 && p->exploration <= 100)) {
         throw std::invalid_argument("exploration must be in (0, 100]");
       }
-    }
+    };
+    for (const search::Params* p : {&cfg.search, &cfg.search_b}) check_params(p);
     if (const auto it = args.find("seed"); it != args.end()) {
       cfg.seed = std::stoull(it->second);
       args.erase(it);
@@ -135,6 +144,70 @@ int main(int argc, char** argv) {
       if (!w->win_any_komi() && w->win_komi() != cfg.komi) {
         throw std::invalid_argument("a win head is not valid at this komi");
       }
+    }
+    if (!round_path.empty()) {
+      // Per-player options by name, as the command line's (without the -b forms).
+      const auto set = [](search::Params& p, const std::string& key, const std::string& value) {
+        const double v = std::stod(value);
+        if (key == "policy-temperature") p.policy_temperature = v;
+        else if (key == "uniform-prior") p.uniform_prior = v;
+        else if (key == "fpu-reduction") p.fpu_reduction = v;
+        else if (key == "exploration") p.exploration = v;
+        else if (key == "fixed-sigma-prior") p.fixed_sigma_prior = v != 0;
+        else if (key == "constant-sigma") p.constant_sigma = v;
+        else if (key == "exploration-growth") p.exploration_growth = v;
+        else if (key == "exploration-base") p.exploration_base = v;
+        else if (key == "sigma-min") p.sigma_min = v;
+        else throw std::invalid_argument("unknown round option " + key);
+      };
+      std::ifstream in(round_path);
+      if (!in) throw std::runtime_error("cannot read " + round_path);
+      std::vector<selfplay::Pairing> pairings;
+      std::string line;
+      while (std::getline(in, line)) {
+        std::istringstream words(line);
+        selfplay::Pairing p;
+        if (!(words >> p.pairs >> p.seed)) continue;  // Blank line.
+        p.a = cfg.search;
+        p.b = cfg.search;
+        search::Params* target = nullptr;
+        std::string word;
+        while (words >> word) {
+          if (word == "A") { target = &p.a; continue; }
+          if (word == "B") { target = &p.b; continue; }
+          std::string value;
+          if (!target || !(words >> value)) throw std::invalid_argument("bad round line: " + line);
+          set(*target, word, value);
+        }
+        if (p.pairs < 1) throw std::invalid_argument("bad round line: " + line);
+        check_params(&p.a);
+        check_params(&p.b);
+        pairings.push_back(p);
+      }
+      if (pairings.empty()) throw std::invalid_argument("the round has no pairings");
+      const std::vector<selfplay::MatchResult> rs = selfplay::play_round(a, pairings, cfg);
+      std::string json = "[";
+      for (size_t i = 0; i < rs.size(); ++i) {
+        const selfplay::MatchResult& r = rs[i];
+        std::printf("pairing %zu: A vs B %+.2f +/- %.2f points per game, W-L-D %d-%d-%d, %d games\n", i,
+                    r.mean_margin_a, r.standard_error, r.wins_a, r.wins_b, r.draws, r.games);
+        char buffer[512];
+        std::snprintf(buffer, sizeof buffer,
+                      "%s{\"games\": %d, \"mean_margin_a\": %.6f, \"standard_error\": %.6f, \"wins_a\": %d, "
+                      "\"wins_b\": %d, \"draws\": %d, \"capped\": %d, \"win_rate_a\": %.6f, "
+                      "\"win_rate_error\": %.6f, \"mean_moves\": %.3f, \"seconds\": %.3f}",
+                      i ? ", " : "", r.games, r.mean_margin_a, r.standard_error, r.wins_a, r.wins_b, r.draws,
+                      r.capped, r.win_rate_a, r.win_rate_error, r.mean_moves, r.seconds);
+        json += buffer;
+      }
+      json += "]\n";
+      if (!json_path.empty()) {
+        std::FILE* f = std::fopen(json_path.c_str(), "w");
+        if (!f) throw std::runtime_error("cannot write " + json_path);
+        std::fputs(json.c_str(), f);
+        if (std::fclose(f) != 0) throw std::runtime_error("cannot write " + json_path);
+      }
+      return 0;
     }
     const selfplay::MatchResult r = selfplay::play_match(a, b, cfg);
     std::printf("A vs B: %+.2f +/- %.2f points per game, W-L-D %d-%d-%d, %d games, "
