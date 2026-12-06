@@ -98,6 +98,7 @@ bool AlphaBeta::next_leaf() {
       node.value = utility_.terminal(leaf_game_, -1);
       node.minimax = node.value;
       ++evaluated_count_;
+      add_to_subtrees(id, node.value);
       continue;
     }
     leaf_game_.classify_moves(legal_, superko_);
@@ -144,6 +145,30 @@ void AlphaBeta::apply_evaluation(const float* policy, const uint16_t* symmetry, 
   node.minimax = value;
   node.best = node.num_edges;
   ++evaluated_count_;
+  add_to_subtrees(id, value);
+}
+
+void AlphaBeta::add_to_subtrees(uint32_t id, double value) {
+  while (true) {
+    Node& node = nodes_[id];
+    ++node.subtree;
+    node.sum += value;
+    if (id == 0) break;
+    id = node.parent;
+    value = -value;
+  }
+}
+
+void AlphaBeta::collect_all(uint32_t id, double cost) {
+  const Node& node = nodes_[id];
+  if (!node.evaluated || node.terminal) return;
+  if (node.evaluated_children < node.num_edges) {
+    candidates_.push_back({cost + edges_[node.first_edge + node.evaluated_children].bits, id});
+  }
+  for (uint32_t i = 0; i < node.evaluated_children; ++i) {
+    const Edge& e = edges_[node.first_edge + i];
+    collect_all(e.child, cost + e.bits);
+  }
 }
 
 void AlphaBeta::run_pass(bool collect) {
@@ -159,6 +184,15 @@ float AlphaBeta::search(uint32_t id, double cost, float alpha, float beta, bool 
   const auto offer = [&] {
     candidates_.push_back({cost + edges_[node.first_edge + node.evaluated_children].bits, id});
   };
+  // Averaging near the leaves: a small subtree is valued by its mean, and all of it may grow. Not the root.
+  if (id != 0 && !node.terminal && params_.ab_average_below > 0 &&
+      node.subtree <= static_cast<uint32_t>(params_.ab_average_below)) {
+    const float mean = static_cast<float>(node.sum / node.subtree);
+    if (collect) collect_all(id, cost);
+    nodes_[id].minimax = mean;
+    nodes_[id].best = node.num_edges;
+    return mean;
+  }
   if (node.terminal || node.evaluated_children == 0) {
     if (can_grow) offer();
     nodes_[id].minimax = node.value;
@@ -220,7 +254,25 @@ go::Point AlphaBeta::choose_move(double /*temperature*/) {
     }
     std::fprintf(stderr, " best %u pv %zu\n", r.best, principal_variation().size());
   }
-  return edges_[nodes_[0].first_edge + nodes_[0].best].move;
+  if (params_.ab_root_min_fraction <= 0) return edges_[nodes_[0].first_edge + nodes_[0].best].move;
+  const Node& r = nodes_[0];
+  uint32_t largest = 0;
+  for (uint32_t i = 0; i < r.evaluated_children; ++i) {
+    largest = std::max(largest, nodes_[edges_[r.first_edge + i].child].subtree);
+  }
+  const double floor = params_.ab_root_min_fraction * largest;
+  // The root's pass ends at a cutoff-free node, so every evaluated root child has a value from this pass.
+  uint32_t best = r.num_edges;
+  float best_value = -std::numeric_limits<float>::infinity();
+  for (uint32_t i = 0; i < r.evaluated_children; ++i) {
+    const Node& c = nodes_[edges_[r.first_edge + i].child];
+    if (c.subtree < floor) continue;
+    if (-c.minimax > best_value) {
+      best_value = -c.minimax;
+      best = i;
+    }
+  }
+  return edges_[r.first_edge + best].move;
 }
 
 std::vector<go::Point> AlphaBeta::principal_variation() const {

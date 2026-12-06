@@ -59,6 +59,8 @@ class AlphaBeta : public Searcher {
     float value = 0;    // Network value (or exact result) for the player to move here.
     float minimax = 0;  // Its value in the last pass.
     uint32_t best = 0;  // Its best child's edge index in the last pass (num_edges: none).
+    uint32_t subtree = 0;  // Evaluated positions in its subtree, itself included.
+    double sum = 0;        // Their values, each from this node's mover's side.
   };
   struct Edge {
     go::Point move = go::kPass;
@@ -76,6 +78,8 @@ class AlphaBeta : public Searcher {
   void run_pass(bool collect);
   void reset_tree();
   void play_path(uint32_t id);  // leaf_game_ = the position at node id.
+  void add_to_subtrees(uint32_t id, double value);  // A new evaluation at id, into its ancestors' sums.
+  void collect_all(uint32_t id, double cost);       // Offers every node of a subtree that can grow.
   int evaluated_count() const { return evaluated_count_; }
 
   Params params_;
