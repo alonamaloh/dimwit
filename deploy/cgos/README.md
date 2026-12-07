@@ -31,6 +31,10 @@ Engine options worth knowing for CGOS (2026-12-05):
   judges dead removed (as a person would score it), is worth the searched move, and that result loses. So the
   bot does not fill territory in a lost game. Replays of our CGOS games: lost games resign about 30% before
   the end; won games never.
+- `--resign-below 0.005 --resign-moves 10` (2026-12-07) also resigns after 10 of the bot's own moves in a row with
+  its win probability below 0.5% (needs `--win-weight` above 0, as the setup uses). In all our bots' CGOS games
+  this would have resigned 262 lost games, about 22 moves earlier on 9x9 and 52 on 13x13, and given up one draw.
+  Both rules can be on together.
 - `--fixed-sigma-prior` is on by default since a0bcf14 (every node starts from the root's sigma prior). A bot
   rebuilt after that changes its search; add `--fixed-sigma-prior 0` to keep the earlier one.
 - The terminal's "value for mover" includes komi since 3b05f5a, so 0 means an even game.
@@ -51,7 +55,7 @@ Networks for 19x19 (`SIZE=19`: port 6819, komi 7.5, 15 minutes per side), with t
   points per game, 62 beat 52 by +5.0 +/- 1.8. Its win head's C was fitted on few held-out 19x19 games.
 
 ```
-SIZE=19 NET=net19_gen69_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prior 0.02 --resign-settled 1" \
+SIZE=19 NET=net19_gen69_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prior 0.02 --resign-settled 1 --resign-below 0.005" \
     deploy/cgos/setup.sh dimwit-19-69
 ```
 

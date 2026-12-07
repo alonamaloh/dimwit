@@ -388,6 +388,7 @@ void Engine::reset(int n) {
   history_.clear();
   clocks_.fill(initial_clock_);
   lag_.fill(LagMeter{});
+  low_streak_.fill(0);
   search_->set_root(game_);
   if (log_) {
     best_effort([&] { log_->new_game(); });
@@ -613,6 +614,12 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
   if (options_.resign_settled) best_effort([&] { resign = settled_and_lost(move); });
   search::SearchAnalysis analysis;
   if (options_.parallel.track_analysis) best_effort([&] { analysis = search_->analyze(kAnalysisMoves); });
+  if (options_.resign_below > 0 && analysis.has_win && analysis.visits > 0) {
+    const double win = (*color == go::kBlack ? analysis.win_black : -analysis.win_black);
+    const double probability = (win + 1) / 2;
+    low_streak_[*color] = probability < options_.resign_below ? low_streak_[*color] + 1 : 0;
+    if (low_streak_[*color] >= options_.resign_moves) resign = true;
+  }
   const double seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
   if (lag_[*color].first_left >= 0) {
@@ -651,7 +658,11 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
       });
     }
     if (resign) {
-      if (options_.verbose) std::fprintf(stderr, "%s resigns: the game is settled and lost\n", *color == go::kBlack ? "B" : "W");
+      if (options_.verbose) {
+        std::fprintf(stderr, "%s resigns: %s\n", *color == go::kBlack ? "B" : "W",
+                     low_streak_[*color] >= options_.resign_moves && options_.resign_below > 0
+                         ? "its win probability stayed low" : "the game is settled and lost");
+      }
       return {true, text};
     }
     if (!apply(*color, move, *color)) throw std::logic_error("search chose an illegal move");

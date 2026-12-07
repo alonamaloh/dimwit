@@ -41,7 +41,9 @@ const char* const kUsage =
     "  [--human-scoring 0]  for play against people: score finished games with the stones the\n"
     "  network judges dead removed, and pass on ties (dimwit-human_scoring on|off toggles it)\n"
     "  [--resign-settled 0]  for CGOS: resign when nothing is left to play (ending now, with the stones\n"
-    "  the network judges dead removed, is worth the searched move) and that result loses\n";
+    "  the network judges dead removed, is worth the searched move) and that result loses\n"
+    "  [--resign-below 0] [--resign-moves 10]  for CGOS: resign after that many own moves in a row with the\n"
+    "  win probability below the threshold (e.g. 0.005); needs --win-weight > 0 and analysis\n";
 
 }  // namespace
 
@@ -105,6 +107,14 @@ int main(int argc, char** argv) {
     take("send-analysis", [&](const std::string& v) { options.send_analysis = v != "0"; });
     take("human-scoring", [&](const std::string& v) { options.human_scoring = v != "0"; });
     take("resign-settled", [&](const std::string& v) { options.resign_settled = v != "0"; });
+    take("resign-below", [&](const std::string& v) {
+      options.resign_below = std::stod(v);
+      if (!(options.resign_below >= 0 && options.resign_below < 0.5)) throw std::invalid_argument("--resign-below must be in [0, 0.5)");
+    });
+    take("resign-moves", [&](const std::string& v) {
+      options.resign_moves = std::stoi(v);
+      if (options.resign_moves < 1) throw std::invalid_argument("--resign-moves must be at least 1");
+    });
     take("threads", [&](const std::string& v) { options.parallel.threads = std::stoi(v); });
     take("inflight", [&](const std::string& v) { options.parallel.inflight = std::stoi(v); });
     take("inflight-scale", [&](const std::string& v) { options.parallel.inflight_scale = std::stod(v); });

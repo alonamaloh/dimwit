@@ -60,6 +60,11 @@ struct Options {
   // dead removed, as human_scoring does), is worth at least the searched move, and that score loses. For CGOS, so
   // the engine does not fill territory in a lost game (the user's rule, 2026-12-05). Never in self-play.
   bool resign_settled = false;
+  // Resign after resign_moves of the engine's own moves in a row with its win probability (the search's win
+  // prediction, so only when it values wins) below resign_below. 0: off. The CGOS games of all our bots: 10 moves
+  // below 0.5% would have resigned 262 lost games and one draw.
+  double resign_below = 0;
+  int resign_moves = 10;
   search::Params search;
   search::ParallelConfig parallel;
 };
@@ -154,6 +159,7 @@ class Engine {
   Clock initial_clock_;
   std::array<Clock, 3> clocks_{};  // Indexed by go::Color.
   std::array<LagMeter, 3> lag_{};  // Indexed by go::Color.
+  std::array<int, 3> low_streak_{};  // Own moves in a row below resign_below, by color.
   bool finished_ = false;
   std::atomic<bool> ponder_stop_{false};
   std::thread ponder_thread_;  // While joinable, it alone may change search_.
