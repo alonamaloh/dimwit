@@ -20,6 +20,12 @@ struct Config {
   double full_prob = 0.25;
   double temperature = 0.0;  // 0 plays the most visited move; the opening supplies variety.
   int opening_moves = 5;  // Uniformly random legal moves: 3 Black, 2 White.
+  // This fraction of the games not started from a start position begin from the empty board instead of the random
+  // opening, and play their first temperature_moves moves by sampling the search's visits with opening_temperature
+  // (as AlphaZero), so the network sees real openings (the user, 2026-12-07, for 19x19).
+  double empty_fraction = 0;
+  int temperature_moves = 0;
+  double opening_temperature = 1.0;
   // This fraction of the games with a random opening play all of it on the third line or higher.
   double high_opening_fraction = 0;
   int max_moves_per_point = 3;  // Games stop at this many moves per board point.
@@ -50,6 +56,7 @@ struct Summary {
   long eye_fills = 0, atari_eye_fills = 0;  // Moves into own true eye; those leaving one liberty.
   long final_neutral = 0, final_atari_stones = 0, final_boards_with_atari = 0;  // Finished games.
   long branched = 0;  // Games started from a start position.
+  long empty_started = 0;  // Games started from the empty board (empty_fraction).
   long branch_searches = 0;  // Their deep, middle and tail searches.
   double seconds = 0;
 };

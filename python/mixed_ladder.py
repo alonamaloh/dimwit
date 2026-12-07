@@ -232,6 +232,10 @@ def main():
     parser.add_argument("--swing-family-cap", type=float, default=0.05)
     parser.add_argument("--swing-generations", type=int, default=10)
     parser.add_argument("--high-opening-fraction", type=float, default=0.95)
+    parser.add_argument("--empty-fraction", default="0", help="per size: games from the empty board (not from a start "
+                        "position or the random opening), their first --temperature-moves moves sampled from the visits")
+    parser.add_argument("--temperature-moves", default="0", help="per size")
+    parser.add_argument("--opening-temperature", default="1", help="per size")
     parser.add_argument("--bf16", type=int, default=1, help="bfloat16 autocast in training (1 = on)")
     parser.add_argument("--reset-from", type=Path,
                         help="once per checkpoint: go back to its weights (and optimizer), with its 'best' networks (from "
@@ -249,6 +253,9 @@ def main():
     window_max = per_size(args.window_max, int, sizes)
     window_min = per_size(args.window_min, int, sizes)
     args.check_pairs = per_size(args.check_pairs, int, sizes)
+    args.empty_fraction = per_size(args.empty_fraction, float, sizes)
+    args.temperature_moves = per_size(args.temperature_moves, int, sizes)
+    args.opening_temperature = per_size(args.opening_temperature, float, sizes)
     gate_sizes = [int(v) for v in args.gate_sizes.split(",")] if args.gate_sizes else sizes
     if not set(gate_sizes) <= set(sizes) or not gate_sizes:
         sys.exit("--gate-sizes must be some of --sizes")
@@ -445,7 +452,10 @@ def main():
                           "--branch-deep-visits", args.branch_deep_visits, "--branch-deep-moves", args.branch_deep_moves,
                           "--branch-mid-visits", args.branch_mid_visits, "--branch-mid-moves", args.branch_mid_moves,
                           "--branch-tail-moves", args.branch_tail_moves,
-                          "--high-opening-fraction", args.high_opening_fraction, "--stats", stats_path],
+                          "--high-opening-fraction", args.high_opening_fraction, "--stats", stats_path,
+                          *(["--empty-fraction", args.empty_fraction[n], "--temperature-moves", args.temperature_moves[n],
+                             "--opening-temperature", args.opening_temperature[n]]
+                            if args.empty_fraction[n] > 0 else [])],
                          run / "selfplay.log")
             os.replace(tmp, final)
             stats = json.loads(stats_path.read_text())

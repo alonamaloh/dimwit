@@ -15,6 +15,8 @@ const char* const kUsage =
     "usage: selfplay --weights FILE --out DIR [--size 9] [--games 1000] [--workers 8]\n"
     "  [--batch 128] [--full-visits 400] [--cheap-visits 64] [--full-prob 0.25]\n"
     "  [--temperature 0] [--opening-moves 5] [--max-moves-per-point 3] [--seed 1]\n"
+    "  [--empty-fraction 0] [--temperature-moves 0] [--opening-temperature 1]  games from the empty board,\n"
+    "  their first moves sampled from the visits at that temperature\n"
     "  [--positions-per-file 50000] [--exploration 2.5] [--sigma-min 0.5]\n"
     "  [--fixed-sigma-prior 1]  0: below the root, a node starts from its parent's spread (the original)\n"
     "  [--constant-sigma 0]  when positive, the exploration scale in points at every node (plain PUCT)\n"
@@ -85,6 +87,9 @@ int main(int argc, char** argv) {
     take("full-prob", cfg.full_prob);
     take("temperature", cfg.temperature);
     take("opening-moves", cfg.opening_moves);
+    take("empty-fraction", cfg.empty_fraction);
+    take("temperature-moves", cfg.temperature_moves);
+    take("opening-temperature", cfg.opening_temperature);
     take("max-moves-per-point", cfg.max_moves_per_point);
     take("seed", cfg.seed);
     take("positions-per-file", cfg.positions_per_file);
@@ -165,11 +170,11 @@ int main(int argc, char** argv) {
                    "\"seconds\": %.3f, \"black_margin_sum\": %ld, \"abs_margin_sum\": %ld, "
                    "\"eye_fills\": %ld, \"atari_eye_fills\": %ld, \"final_neutral\": %ld, "
                    "\"final_atari_stones\": %ld, \"final_boards_with_atari\": %ld, \"branched\": %ld, "
-                   "\"branch_searches\": %ld}\n",
+                   "\"branch_searches\": %ld, \"empty_started\": %ld}\n",
                    s.games, s.moves, s.positions, s.policy_positions, s.capped, s.evals, s.seconds,
                    s.black_margin_sum, s.abs_margin_sum, s.eye_fills, s.atari_eye_fills,
                    s.final_neutral, s.final_atari_stones, s.final_boards_with_atari, s.branched,
-                   s.branch_searches);
+                   s.branch_searches, s.empty_started);
       if (std::fclose(f) != 0) throw std::runtime_error("cannot write " + stats_path);
     }
   } catch (const std::exception& e) {

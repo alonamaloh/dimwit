@@ -178,6 +178,7 @@ struct Slot {
   int symmetry = 0;
   int branch_move = 0;  // Moves searched since the start position.
   bool full = false, in_game = false, retired = false, branched = false;
+  bool empty_start = false;  // Began from the empty board (empty_fraction): its first moves are sampled.
 };
 
 class Runner {
@@ -231,6 +232,7 @@ class Runner {
     s.final_atari_stones = final_atari_stones_;
     s.final_boards_with_atari = final_boards_with_atari_;
     s.branched = branched_;
+    s.empty_started = empty_started_;
     s.branch_searches = branch_searches_;
     s.seconds = seconds();
     return s;
@@ -314,8 +316,13 @@ class Runner {
       branched = build_start(starts_[s.rng() % starts_.size()], n_, game);
       if (!branched) game = go::Game(n_, 0.0);
     }
+    s.empty_start = false;
     if (branched) {
       ++branched_;
+    } else if (cfg_.empty_fraction > 0 &&
+               std::uniform_real_distribution<double>(0, 1)(s.rng) < cfg_.empty_fraction) {
+      s.empty_start = true;  // The empty board; the opening's variety comes from sampled moves.
+      ++empty_started_;
     } else {
       const bool high = cfg_.high_opening_fraction > 0 &&
                         std::uniform_real_distribution<double>(0, 1)(s.rng) < cfg_.high_opening_fraction;
@@ -389,7 +396,8 @@ class Runner {
 
   void finish_move(Slot& s) {
     append_record(s);
-    const go::Point move = s.search.choose_move(cfg_.temperature);
+    const bool sampled = s.empty_start && s.search.root_game().move_count() < cfg_.temperature_moves;
+    const go::Point move = s.search.choose_move(sampled ? cfg_.opening_temperature : cfg_.temperature);
     const go::Game& before = s.search.root_game();
     const bool eye_fill =
         move != go::kPass && is_true_eye(before.board(), move, before.to_move());
@@ -469,6 +477,7 @@ class Runner {
   std::atomic<long> capped_{0}, evals_{0}, black_margin_sum_{0}, abs_margin_sum_{0};
   std::atomic<long> eye_fills_{0}, atari_eye_fills_{0}, final_neutral_{0};
   std::atomic<long> final_atari_stones_{0}, final_boards_with_atari_{0}, branched_{0}, branch_searches_{0};
+  std::atomic<long> empty_started_{0};
   std::vector<StartPosition> starts_;
   std::atomic<int> running_{0};
   std::atomic<bool> stop_{false};
