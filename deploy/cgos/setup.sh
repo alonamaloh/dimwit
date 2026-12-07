@@ -4,7 +4,7 @@
 #   [SIZE=9] [NET=FILE.bin] [ENGINE_FLAGS="..."] deploy/cgos/setup.sh BOT_NAME [BOT_DIR]
 #
 # NET picks the network in deploy/cgos. By default it is the one this bot used last time, or
-# net.bin for a new bot. SIZE picks the board, 9 or 13, for a new bot: its CGOS server and komi
+# net.bin for a new bot. SIZE picks the board, 9, 13 or 19, for a new bot: its CGOS server and komi
 # follow from it, and the network must be made for that size. ENGINE_FLAGS adds engine options
 # to a new bot's config.
 #
@@ -47,6 +47,7 @@ if [[ -e $BOT/dimwit.cfg ]]; then
   case $(sed -n 's/^ *ServerPort *= *//p' "$BOT/dimwit.cfg") in
     6809) OLD_SIZE=9 ;;
     6813) OLD_SIZE=13 ;;
+    6819) OLD_SIZE=19 ;;
     *) echo "unknown CGOS port in $BOT/dimwit.cfg" >&2; exit 2 ;;
   esac
 fi
@@ -54,7 +55,8 @@ SIZE=${SIZE:-${OLD_SIZE:-9}}
 case $SIZE in
   9) SERVER_PORT=6809 KOMI=7 ;;
   13) SERVER_PORT=6813 KOMI=7.5 ;;
-  *) echo "SIZE must be 9 or 13" >&2; exit 2 ;;
+  19) SERVER_PORT=6819 KOMI=7.5 ;;  # 15 minutes per side.
+  *) echo "SIZE must be 9, 13 or 19" >&2; exit 2 ;;
 esac
 if [[ -n $OLD_SIZE && $SIZE != "$OLD_SIZE" ]]; then
   echo "this bot plays ${OLD_SIZE}x${OLD_SIZE}. Use a new name for ${SIZE}x${SIZE}." >&2

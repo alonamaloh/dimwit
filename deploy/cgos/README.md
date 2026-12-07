@@ -43,6 +43,18 @@ SIZE=13 NET=net13_00056_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform
     deploy/cgos/setup.sh dimwit-57
 ```
 
+Networks for 19x19 (`SIZE=19`: port 6819, komi 7.5, 15 minutes per side), with the final-margin head:
+
+- `net19_gen69_k20.bin` (2026-12-06): the combined ladder's best network after generation 69, exported for
+  19x19 (the same weights play 9x9 and 13x13). 19x19 joined the ladder at generation 43 (150 games per
+  generation); its 200-game checks: generation 52 beat 42 (19x19 export of the starting weights) by +39.9 +/- 1.9
+  points per game, 62 beat 52 by +5.0 +/- 1.8. Its win head's C was fitted on few held-out 19x19 games.
+
+```
+SIZE=19 NET=net19_gen69_k20.bin ENGINE_FLAGS="--policy-temperature 1.4 --uniform-prior 0.02 --resign-settled 1" \
+    deploy/cgos/setup.sh dimwit-19-69
+```
+
 Networks for 13x13, with the final-margin head for `--win-weight 20`:
 
 - `net13_c0_k20.bin` (bot dimwit-c0): 14 blocks, 192 channels. The combined ladder's starting network
