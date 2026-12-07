@@ -96,6 +96,7 @@ class Replay:
         """raw_dtype np.uint8 halves the memory of the inputs (their values are below 256); batches are int16 either way."""
         self.n, self.capacity = n, capacity
         self.raw = np.zeros((capacity, 4, n, n), raw_dtype)
+        self.clamped = 0  # uint8 storage: input values above 255 stored as 255 (chain sizes of huge 19x19 chains).
         self.visits = np.zeros((capacity, n * n + 1), np.uint16)
         self.ownership = np.zeros((capacity, n, n), np.int8)
         self.prev_pass = np.zeros(capacity, np.uint8)
@@ -119,8 +120,16 @@ class Replay:
                 continue
             part = rows[start:start + length]
             if self.raw.dtype == np.uint8:
-                assert part["raw"].min() >= 0 and part["raw"].max() < 256
-            self.raw[at:at + length] = part["raw"]
+                # Chain sizes reach 361 on 19x19. The network reads them one-hot up to 7 and as sqrt(size) / 8,
+                # so 255 for a larger chain changes that input by at most 0.05 (1.6 on 19x19 above 255 stones).
+                raw = part["raw"]
+                assert raw.min() >= 0
+                if raw.max() > 255:
+                    self.clamped += int((raw > 255).sum())
+                    raw = np.minimum(raw, 255)
+                self.raw[at:at + length] = raw
+            else:
+                self.raw[at:at + length] = part["raw"]
             self.visits[at:at + length] = part["visits"]
             self.ownership[at:at + length] = part["ownership"]
             self.prev_pass[at:at + length] = part["prev_pass"]
