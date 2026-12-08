@@ -36,6 +36,9 @@ sys.path.insert(0, str(ROOT / "python"))
 import train as T  # noqa: E402
 
 KOMI = {9: 7.0, 13: 7.5, 19: 7.5}
+# Local games per chunk, by size, for sizes other machines share: remote games are counted again after each chunk.
+# 19x19 only; 13x13 games are quick, so this machine plays its whole shortfall at once.
+LOCAL_CHUNK = {19: 200}
 REMOTE_MAX_AGE = 5  # Remote games may come from networks this many generations older than the current one (user, 2026-12-08).
 
 
@@ -580,22 +583,41 @@ def main():
                 print(f"{n}x{n}: reusing the games already in {final}", flush=True)
             else:
                 # A size other machines share has a fixed number of games per generation (the user's design,
-                # 2026-12-08): finished remote games first, oldest first; this machine plays the shortfall.
-                covered = plan_remote(work, n, generation, games[n]) if n in args.remote_sizes else 0
-                local = games[n] - covered
-                if n in args.remote_sizes:
-                    print(f"{n}x{n}: {covered} remote games ready, playing {local} here", flush=True)
-                if local > 0:
-                    T.run_logged([args.engine_dir / "selfplay", "--weights", state["best"][str(n)], "--out", tmp,
-                                  "--size", n, "--games", local, "--workers", args.workers, "--batch", args.batch,
-                                  "--seed", args.seed * 100000 + 10000 * i + generation, "--stats", stats_path,
+                # 2026-12-08): finished remote games first, oldest first; this machine plays the shortfall, in chunks
+                # of LOCAL_CHUNK games, looking again for remote games after each chunk.
+                local, chunk_index, stats = 0, 0, None
+                tmp.mkdir(parents=True, exist_ok=True)
+                while True:
+                    covered = plan_remote(work, n, generation, games[n] - local) if n in args.remote_sizes else 0
+                    shortfall = games[n] - local - covered
+                    if n in args.remote_sizes:
+                        print(f"{n}x{n}: {covered} remote games ready, {local} played here, "
+                              f"{max(0, shortfall)} to go", flush=True)
+                    if shortfall <= 0:
+                        break
+                    count = min(shortfall, LOCAL_CHUNK.get(n, shortfall)) if n in args.remote_sizes else shortfall
+                    part = tmp / f"local{chunk_index:02d}"
+                    T.run_logged([args.engine_dir / "selfplay", "--weights", state["best"][str(n)], "--out", part,
+                                  "--size", n, "--games", count, "--workers", args.workers, "--batch", args.batch,
+                                  "--seed", args.seed * 100000 + 10000 * i + generation + 1000 * chunk_index,
+                                  "--game-id-offset", local, "--stats", stats_path,
                                   *(["--start-positions", starts] if branch_fraction[n] > 0 and starts.exists()
                                     else []),
                                   *selfplay_flags(args, n, branch_fraction[n] > 0 and starts.exists())],
                                  run / "selfplay.log")
-                    stats = json.loads(stats_path.read_text())
-                else:
-                    tmp.mkdir(parents=True, exist_ok=True)
+                    for f in part.glob("*.gosp"):
+                        os.replace(f, tmp / f"{part.name}-{f.name}")
+                    part.rmdir()
+                    part_stats = json.loads(stats_path.read_text())
+                    if stats is None:
+                        stats = part_stats
+                    else:
+                        for key, value in part_stats.items():
+                            if isinstance(value, (int, float)):
+                                stats[key] = stats.get(key, 0) + value
+                    local += count
+                    chunk_index += 1
+                if stats is None:
                     stats = {"games": 0, "seconds": 0.0}
                 remote = import_remote(work, n, generation, tmp, stats, covered) if n in args.remote_sizes else None
                 if remote is not None:
