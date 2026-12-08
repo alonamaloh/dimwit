@@ -3,8 +3,11 @@
 
 It only reads the recorded files, so stopping it or closing the page cannot affect a game.
 It accepts connections from this machine only, and needs nothing beyond the standard library.
+To see it from another machine, put a proxy in front, such as `tailscale serve --bg 8765`, and name the
+host the browser will use with --allow-host:
 
   python3 python/tools/watch.py --dir external/cgos-k20p/analysis
+  python3 python/tools/watch.py --dir external/cgos-k20p/analysis --allow-host mybox.tailnet-name.ts.net
 """
 import argparse
 import json
@@ -177,8 +180,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dir", type=Path, required=True, help="the engine's --analysis-dir")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--allow-host", action="append", default=[], metavar="HOST",
+                        help="also accept requests for this Host name, as a proxy in front such as tailscale serve "
+                             "passes it on (add :PORT if the browser's address has one); may be repeated")
     args = parser.parse_args()
     hosts = {f"127.0.0.1:{args.port}", f"localhost:{args.port}"}
+    hosts.update(host.lower() for host in args.allow_host)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(Library(args.dir.resolve()), hosts))
     server.daemon_threads = True
     print(f"Watching {args.dir.resolve()}\nOpen http://127.0.0.1:{args.port}/", flush=True)
