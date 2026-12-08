@@ -322,6 +322,7 @@ def main():
     parser.add_argument("--swing-family-cap", type=float, default=0.05)
     parser.add_argument("--swing-generations", type=int, default=10)
     parser.add_argument("--high-opening-fraction", type=float, default=0.95)
+    parser.add_argument("--remove-sizes", type=int, default=0, help="1: allow --sizes to drop sizes the run had")
     parser.add_argument("--remote-sizes", default="", help="sizes whose self-play other machines share: the ladder "
                         "publishes jobs in RUN/work for python/tools/work_server.py and adds the finished games")
     parser.add_argument("--empty-fraction", default="0", help="per size: games from the empty board (not from a start "
@@ -393,8 +394,10 @@ def main():
         grad_norms.extend(ckpt.get("grad_norms", []))
         if state["sizes"] != sizes:
             added = [n for n in sizes if n not in state["sizes"]]
-            if not args.add_sizes or set(state["sizes"]) - set(sizes) or not added:
-                sys.exit(f"this run uses sizes {state['sizes']} (--add-sizes 1 adds sizes)")
+            removed = [n for n in state["sizes"] if n not in sizes]
+            if (added and not args.add_sizes) or (removed and not args.remove_sizes):
+                sys.exit(f"this run uses sizes {state['sizes']} (--add-sizes 1 adds sizes, --remove-sizes 1 drops them)")
+            # A dropped size keeps its data, networks and checks on disk; it just stops being played and trained.
             for n in added:
                 # The current weights, exported for the new size (no win head until it has held-out games).
                 name = f"net{n}_{state['candidate']:05d}.bin"
@@ -414,7 +417,7 @@ def main():
             if ladder_csv.exists():
                 ladder_csv.rename(run / f"ladder_until_{state['generation']:05d}.csv")
             T.save_state(run, model, ema, optimizer, state, grad_norms)
-            print(f"added sizes {added}: best {state['best']}", flush=True)
+            print(f"sizes {sizes} (added {added}, removed {removed}): best {state['best']}", flush=True)
         print(f"resuming at generation {state['generation']}, candidate {state['candidate']}", flush=True)
         if args.reset_from and str(args.reset_from) not in [r["from"] for r in state.get("resets", [])]:
             init = torch.load(args.reset_from, map_location="cpu", weights_only=False)
