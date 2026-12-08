@@ -302,7 +302,7 @@ class Runner {
   bool start_game(Slot& s) {
     const long id = next_game_.fetch_add(1);
     if (id >= cfg_.games) return false;
-    s.game_id = static_cast<uint32_t>(id);
+    s.game_id = cfg_.game_id_offset + static_cast<uint32_t>(id);
     s.records.clear();
     s.movers.clear();
 

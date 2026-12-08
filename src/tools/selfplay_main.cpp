@@ -15,6 +15,7 @@ const char* const kUsage =
     "usage: selfplay --weights FILE --out DIR [--size 9] [--games 1000] [--workers 8]\n"
     "  [--batch 128] [--full-visits 400] [--cheap-visits 64] [--full-prob 0.25]\n"
     "  [--temperature 0] [--opening-moves 5] [--max-moves-per-point 3] [--seed 1]\n"
+    "  [--game-id-offset 0]  added to every game id (remote workers get distinct ranges)\n"
     "  [--empty-fraction 0] [--temperature-moves 0] [--opening-temperature 1]  games from the empty board,\n"
     "  their first moves sampled from the visits at that temperature\n"
     "  [--positions-per-file 50000] [--exploration 2.5] [--sigma-min 0.5]\n"
@@ -87,6 +88,7 @@ int main(int argc, char** argv) {
     take("full-prob", cfg.full_prob);
     take("temperature", cfg.temperature);
     take("opening-moves", cfg.opening_moves);
+    take("game-id-offset", cfg.game_id_offset);
     take("empty-fraction", cfg.empty_fraction);
     take("temperature-moves", cfg.temperature_moves);
     take("opening-temperature", cfg.opening_temperature);

@@ -18,6 +18,7 @@ RUN/checks{N}.jsonl, RUN/ladder.csv, RUN/latest.pt, RUN/state.json, RUN/selfplay
 import argparse
 import copy
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -35,6 +36,7 @@ sys.path.insert(0, str(ROOT / "python"))
 import train as T  # noqa: E402
 
 KOMI = {9: 7.0, 13: 7.5, 19: 7.5}
+REMOTE_MAX_AGE = 2  # Remote games may come from networks this many generations older than the current one.
 
 
 def per_size(text, cast, sizes):
@@ -119,6 +121,94 @@ def plan_load(run, n, generation, seed_runs, want):
         if total >= want:
             break
     return chosen[::-1]
+
+
+def selfplay_flags(args, n, with_starts):
+    """Self-play settings for size N other than the network, output, game count, seed, threads and file paths."""
+    return [*T.search_flags(SizeArgs(args, n)), "--full-visits", args.full_visits, "--cheap-visits", args.cheap_visits,
+            *(["--forced-playouts", args.forced_playouts] if args.forced_playouts > 0 else []),
+            *(["--start-fraction", args.branch_fraction[n]] if with_starts else []),
+            "--start-first", 1,
+            "--branch-deep-visits", args.branch_deep_visits, "--branch-deep-moves", args.branch_deep_moves,
+            "--branch-mid-visits", args.branch_mid_visits, "--branch-mid-moves", args.branch_mid_moves,
+            "--branch-tail-moves", args.branch_tail_moves,
+            "--high-opening-fraction", args.high_opening_fraction,
+            *(["--empty-fraction", args.empty_fraction[n], "--temperature-moves", args.temperature_moves[n],
+               "--opening-temperature", args.opening_temperature[n]] if args.empty_fraction[n] > 0 else [])]
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def serve_file(work, path, name=None):
+    """Copies PATH into WORK/files (once) for the work server; returns its {"name", "sha256"}."""
+    files = work / "files"
+    files.mkdir(parents=True, exist_ok=True)
+    name = name or Path(path).name
+    if not (files / name).exists():
+        shutil.copyfile(path, files / (name + ".tmp"))
+        os.replace(files / (name + ".tmp"), files / name)
+    return {"name": name, "sha256": sha256(files / name)}
+
+
+def publish_job(work, n, generation, weights, starts, use_starts, args):
+    """Posts this generation's self-play task for size N (WORK/tasks/selfplay<N>.json) for python/tools/work_server.py."""
+    (work / "tasks").mkdir(parents=True, exist_ok=True)
+    files = {"weights": serve_file(work, weights)}
+    use_starts = use_starts and starts.exists()
+    if use_starts:
+        files["starts"] = serve_file(work, starts, f"branch_positions{n}_g{generation:05d}.txt")
+    task = {"kind": "selfplay", "size": n, "generation": generation, "files": files,
+            "args": ["--weights", "{file:weights}", *(["--start-positions", "{file:starts}"] if use_starts else []),
+                     *[str(a) for a in selfplay_flags(args, n, use_starts)]]}
+    tmp = work / "tasks" / f"selfplay{n}.json.tmp"
+    tmp.write_text(json.dumps(task))
+    os.replace(tmp, work / "tasks" / f"selfplay{n}.json")
+    # Remove served files no task names any more, once workers have had hours to finish jobs that use them.
+    named = set()
+    for path in (work / "tasks").glob("*.json"):
+        try:
+            named |= {spec["name"] for spec in json.loads(path.read_text()).get("files", {}).values()}
+        except (OSError, ValueError, AttributeError, KeyError):
+            pass
+    for old in (work / "files").iterdir():
+        if old.name not in named and time.time() - old.stat().st_mtime > 6 * 3600:
+            old.unlink()
+
+
+def import_remote(work, n, generation, out, stats):
+    """Moves the finished remote jobs of size N into OUT (this generation's games) and adds their stats to STATS.
+
+    Jobs played with a network more than REMOTE_MAX_AGE generations old are dropped."""
+    ready = work / "ready" / f"selfplay{n}"
+    record = {"jobs": 0, "games": 0, "dropped_jobs": 0, "workers": {}}
+    if not ready.exists():
+        return record
+    for job_dir in sorted(ready.iterdir()):
+        try:
+            job = json.loads((job_dir / "job.json").read_text())
+            remote_stats = json.loads((job_dir / "stats.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if job["generation"] < generation - REMOTE_MAX_AGE:
+            shutil.rmtree(job_dir)
+            record["dropped_jobs"] += 1
+            continue
+        for f in job_dir.glob("*.gosp"):
+            os.replace(f, out / f"remote-{job['id']}-{f.name}")
+        for key, value in remote_stats.items():
+            if isinstance(value, (int, float)) and key in stats and key != "seconds":
+                stats[key] += value
+        record["jobs"] += 1
+        record["games"] += remote_stats["games"]
+        record["workers"][job["worker"]] = record["workers"].get(job["worker"], 0) + remote_stats["games"]
+        shutil.rmtree(job_dir)
+    return record
 
 
 def swing_pool(run, n, generation, seed_runs, args):
@@ -232,6 +322,8 @@ def main():
     parser.add_argument("--swing-family-cap", type=float, default=0.05)
     parser.add_argument("--swing-generations", type=int, default=10)
     parser.add_argument("--high-opening-fraction", type=float, default=0.95)
+    parser.add_argument("--remote-sizes", default="", help="sizes whose self-play other machines share: the ladder "
+                        "publishes jobs in RUN/work for python/tools/work_server.py and adds the finished games")
     parser.add_argument("--empty-fraction", default="0", help="per size: games from the empty board (not from a start "
                         "position or the random opening), their first --temperature-moves moves sampled from the visits")
     parser.add_argument("--temperature-moves", default="0", help="per size")
@@ -253,10 +345,14 @@ def main():
     window_max = per_size(args.window_max, int, sizes)
     window_min = per_size(args.window_min, int, sizes)
     args.check_pairs = per_size(args.check_pairs, int, sizes)
+    args.remote_sizes = [int(x) for x in args.remote_sizes.split(",") if x]
+    args.branch_fraction = branch_fraction
     args.empty_fraction = per_size(args.empty_fraction, float, sizes)
     args.temperature_moves = per_size(args.temperature_moves, int, sizes)
     args.opening_temperature = per_size(args.opening_temperature, float, sizes)
     gate_sizes = [int(v) for v in args.gate_sizes.split(",")] if args.gate_sizes else sizes
+    if not set(args.remote_sizes) <= set(sizes):
+        sys.exit("--remote-sizes must be some of --sizes")
     if not set(gate_sizes) <= set(sizes) or not gate_sizes:
         sys.exit("--gate-sizes must be some of --sizes")
     seed_runs = {}
@@ -426,6 +522,7 @@ def main():
         with open(ladder, "w", newline="") as f:
             csv.writer(f).writerow(fields)
 
+    work = run / "work"
     done = 0
     while not stop["flag"] and not (run / "STOP").exists():
         if args.max_gens and done >= args.max_gens:
@@ -434,6 +531,9 @@ def main():
             size_check(run, n, state, args)
         started = time.time()
         generation = state["generation"]
+        for n in args.remote_sizes:
+            publish_job(work, n, generation, state["best"][str(n)], run / f"branch_positions{n}.txt",
+                        branch_fraction[n] > 0, args)
         record = {"generation": generation, "lr": args.lr, "sizes": {}}
         new_rows = 0
         for i, n in enumerate(sizes):
@@ -443,22 +543,13 @@ def main():
             starts = run / f"branch_positions{n}.txt"
             T.run_logged([args.engine_dir / "selfplay", "--weights", state["best"][str(n)], "--out", tmp,
                           "--size", n, "--games", games[n], "--workers", args.workers, "--batch", args.batch,
-                          "--full-visits", args.full_visits, "--cheap-visits", args.cheap_visits,
-                          "--seed", args.seed * 100000 + 10000 * i + generation, *T.search_flags(SizeArgs(args, n)),
-                          *(["--forced-playouts", args.forced_playouts] if args.forced_playouts > 0 else []),
-                          *(["--start-positions", starts, "--start-fraction", branch_fraction[n]]
-                            if branch_fraction[n] > 0 and starts.exists() else []),
-                          "--start-first", 1,
-                          "--branch-deep-visits", args.branch_deep_visits, "--branch-deep-moves", args.branch_deep_moves,
-                          "--branch-mid-visits", args.branch_mid_visits, "--branch-mid-moves", args.branch_mid_moves,
-                          "--branch-tail-moves", args.branch_tail_moves,
-                          "--high-opening-fraction", args.high_opening_fraction, "--stats", stats_path,
-                          *(["--empty-fraction", args.empty_fraction[n], "--temperature-moves", args.temperature_moves[n],
-                             "--opening-temperature", args.opening_temperature[n]]
-                            if args.empty_fraction[n] > 0 else [])],
+                          "--seed", args.seed * 100000 + 10000 * i + generation, "--stats", stats_path,
+                          *(["--start-positions", starts] if branch_fraction[n] > 0 and starts.exists() else []),
+                          *selfplay_flags(args, n, branch_fraction[n] > 0 and starts.exists())],
                          run / "selfplay.log")
-            os.replace(tmp, final)
             stats = json.loads(stats_path.read_text())
+            remote = import_remote(work, n, generation, tmp, stats) if n in args.remote_sizes else None
+            os.replace(tmp, final)
             train_rows, held_rows = T.load_generation(final, generation, rng)
             newest = T.evaluate(ema, train_rows, device)
             kl = T.policy_surprise(ema, train_rows, device)
@@ -480,7 +571,7 @@ def main():
             state["rows_total"][str(n)] += len(train_rows)
             windows[n] = min(max(T.window_size(state["rows_total"][str(n)], args.min_rows), window_min[n]), window_max[n])
             new_rows += len(train_rows)
-            record["sizes"][str(n)] = {"selfplay": stats, "new_rows": len(train_rows), "newest": newest,
+            record["sizes"][str(n)] = {"selfplay": stats, "remote": remote, "new_rows": len(train_rows), "newest": newest,
                                        "swings": swing_record, "window": windows[n],
                                        "selfplay_minutes": None}
         torch.cuda.empty_cache()

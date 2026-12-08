@@ -23,5 +23,9 @@ runs/
 # Local tool state
 .claude/
 
+# Self-play worker state (deploy/worker)
+worker_cache/
+STOP_WORKER
+
 # Third-party checkouts
 external/

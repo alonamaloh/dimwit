@@ -30,6 +30,7 @@ struct Config {
   double high_opening_fraction = 0;
   int max_moves_per_point = 3;  // Games stop at this many moves per board point.
   uint64_t seed = 1;
+  uint32_t game_id_offset = 0;  // Added to every game id, so games from several machines stay distinct.
   int positions_per_file = 50000;
   std::string out_dir;
   // Start positions (one per line: n*n characters, X the player to move, O the opponent, . empty,
