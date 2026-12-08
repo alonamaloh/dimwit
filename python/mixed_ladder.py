@@ -207,23 +207,24 @@ def ready_remote(work, n, generation):
 
 
 def plan_remote(work, n, generation, target):
-    """How many of this generation's TARGET games the finished remote jobs cover: whole jobs, oldest first, while
-    they fit. The rest wait for the next generation (the user's design, 2026-12-08: a fixed number of games per
-    generation; this machine plays the shortfall)."""
+    """How many games the finished remote jobs give toward this generation's TARGET: whole jobs, oldest first, until
+    the target is reached (the last job may go over it, rather than this machine playing games the waiting jobs
+    could replace). The rest wait for the next generation (the user's design, 2026-12-08: a fixed number of games
+    per generation; this machine plays the shortfall)."""
     covered = 0
     for _, _, stats in ready_remote(work, n, generation):
-        if covered + stats["games"] > target:
+        if covered >= target:
             break
         covered += stats["games"]
     return covered
 
 
 def import_remote(work, n, generation, out, stats, cap):
-    """Moves finished remote jobs of size N, oldest first, into OUT (this generation's games) while their games fit
-    in CAP, and adds their stats to STATS. Later jobs stay for the next generation."""
+    """Moves finished remote jobs of size N, oldest first, into OUT (this generation's games) until their games reach
+    CAP (plan_remote's count), and adds their stats to STATS. Later jobs stay for the next generation."""
     record = {"jobs": 0, "games": 0, "workers": {}, "waiting_jobs": 0}
     for job_dir, job, remote_stats in ready_remote(work, n, generation):
-        if record["waiting_jobs"] or record["games"] + remote_stats["games"] > cap:
+        if record["games"] >= cap:
             record["waiting_jobs"] += 1  # Oldest first, as plan_remote counted them: the rest waits.
             continue
         for f in job_dir.glob("*.gosp"):
