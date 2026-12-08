@@ -3,9 +3,10 @@
 The ladder machine runs a work server (`python/tools/work_server.py`, port 8790). Workers on other machines on the
 same network ask it for jobs, play them on their own GPU, and upload the results:
 
-- **Self-play**: games with the ladder's current network and settings (today 19x19 only, `--remote-sizes` in
-  `runs/mixed/run.sh`). The ladder adds the finished games to the generation it is playing; games from a network
-  more than 5 generations old are dropped.
+- **Self-play**: games with the ladder's current network and settings (13x13 and 19x19, `--remote-sizes` in
+  `runs/mixed/run.sh`). Each generation trains on a fixed number of games per size; finished remote games count
+  first, this machine plays the rest, and extra games wait for the next generation. Games from a network more than
+  5 generations old are dropped.
 - **Matches**: chunks of a gate or check between two networks. Chunks come first, as the ladder waits for them.
 
 The worker needs only Python 3 (no packages) and the engine built for its GPU.
