@@ -163,7 +163,10 @@ def publish_job(work, n, generation, weights, starts, use_starts, args):
     use_starts = use_starts and starts.exists()
     if use_starts:
         files["starts"] = serve_file(work, starts, f"branch_positions{n}_g{generation:05d}.txt")
+    # The target lets the server give workers another size once this one has a generation's games waiting; 19x19
+    # first when both are short.
     task = {"kind": "selfplay", "size": n, "generation": generation, "files": files,
+            "target": args.games_per_size[n], "priority": 1 if n == 19 else 0, "games_per_job": 400,
             "args": ["--weights", "{file:weights}", *(["--start-positions", "{file:starts}"] if use_starts else []),
                      *[str(a) for a in selfplay_flags(args, n, use_starts)]]}
     tmp = work / "tasks" / f"selfplay{n}.json.tmp"
@@ -181,29 +184,50 @@ def publish_job(work, n, generation, weights, starts, use_starts, args):
             old.unlink()
 
 
-def import_remote(work, n, generation, out, stats):
-    """Moves the finished remote jobs of size N into OUT (this generation's games) and adds their stats to STATS.
-
-    Jobs played with a network more than REMOTE_MAX_AGE generations old are dropped."""
+def ready_remote(work, n, generation):
+    """The finished remote jobs of size N, oldest first, as (folder, job, stats); drops those whose network is more
+    than REMOTE_MAX_AGE generations old."""
     ready = work / "ready" / f"selfplay{n}"
-    record = {"jobs": 0, "games": 0, "dropped_jobs": 0, "workers": {}}
-    if not ready.exists():
-        return record
-    for job_dir in sorted(ready.iterdir()):
+    jobs = []
+    for job_dir in sorted(ready.iterdir()) if ready.exists() else []:  # Job ids start with their issue time.
         try:
             job = json.loads((job_dir / "job.json").read_text())
-            remote_stats = json.loads((job_dir / "stats.json").read_text())
+            stats = json.loads((job_dir / "stats.json").read_text())
         except (OSError, ValueError):
             continue
         if job["generation"] < generation - REMOTE_MAX_AGE:
             shutil.rmtree(job_dir)
-            record["dropped_jobs"] += 1
+            print(f"{n}x{n}: dropped remote job {job['id']} (generation {job['generation']})", flush=True)
+            continue
+        jobs.append((job_dir, job, stats))
+    return jobs
+
+
+def plan_remote(work, n, generation, target):
+    """How many of this generation's TARGET games the finished remote jobs cover: whole jobs, oldest first, while
+    they fit. The rest wait for the next generation (the user's design, 2026-12-08: a fixed number of games per
+    generation; this machine plays the shortfall)."""
+    covered = 0
+    for _, _, stats in ready_remote(work, n, generation):
+        if covered + stats["games"] > target:
+            break
+        covered += stats["games"]
+    return covered
+
+
+def import_remote(work, n, generation, out, stats, cap):
+    """Moves finished remote jobs of size N, oldest first, into OUT (this generation's games) while their games fit
+    in CAP, and adds their stats to STATS. Later jobs stay for the next generation."""
+    record = {"jobs": 0, "games": 0, "workers": {}, "waiting_jobs": 0}
+    for job_dir, job, remote_stats in ready_remote(work, n, generation):
+        if record["waiting_jobs"] or record["games"] + remote_stats["games"] > cap:
+            record["waiting_jobs"] += 1  # Oldest first, as plan_remote counted them: the rest waits.
             continue
         for f in job_dir.glob("*.gosp"):
             os.replace(f, out / f"remote-{job['id']}-{f.name}")
         for key, value in remote_stats.items():
-            if isinstance(value, (int, float)) and key in stats and key != "seconds":
-                stats[key] += value
+            if isinstance(value, (int, float)) and key != "seconds":
+                stats[key] = stats.get(key, 0) + value
         record["jobs"] += 1
         record["games"] += remote_stats["games"]
         record["workers"][job["worker"]] = record["workers"].get(job["worker"], 0) + remote_stats["games"]
@@ -347,6 +371,7 @@ def main():
     window_min = per_size(args.window_min, int, sizes)
     args.check_pairs = per_size(args.check_pairs, int, sizes)
     args.remote_sizes = [int(x) for x in args.remote_sizes.split(",") if x]
+    args.games_per_size = games
     args.branch_fraction = branch_fraction
     args.empty_fraction = per_size(args.empty_fraction, float, sizes)
     args.temperature_moves = per_size(args.temperature_moves, int, sizes)
@@ -554,14 +579,27 @@ def main():
                 remote = stats.pop("remote", None)
                 print(f"{n}x{n}: reusing the games already in {final}", flush=True)
             else:
-                T.run_logged([args.engine_dir / "selfplay", "--weights", state["best"][str(n)], "--out", tmp,
-                              "--size", n, "--games", games[n], "--workers", args.workers, "--batch", args.batch,
-                              "--seed", args.seed * 100000 + 10000 * i + generation, "--stats", stats_path,
-                              *(["--start-positions", starts] if branch_fraction[n] > 0 and starts.exists() else []),
-                              *selfplay_flags(args, n, branch_fraction[n] > 0 and starts.exists())],
-                             run / "selfplay.log")
-                stats = json.loads(stats_path.read_text())
-                remote = import_remote(work, n, generation, tmp, stats) if n in args.remote_sizes else None
+                # A size other machines share has a fixed number of games per generation (the user's design,
+                # 2026-12-08): finished remote games first, oldest first; this machine plays the shortfall.
+                covered = plan_remote(work, n, generation, games[n]) if n in args.remote_sizes else 0
+                local = games[n] - covered
+                if n in args.remote_sizes:
+                    print(f"{n}x{n}: {covered} remote games ready, playing {local} here", flush=True)
+                if local > 0:
+                    T.run_logged([args.engine_dir / "selfplay", "--weights", state["best"][str(n)], "--out", tmp,
+                                  "--size", n, "--games", local, "--workers", args.workers, "--batch", args.batch,
+                                  "--seed", args.seed * 100000 + 10000 * i + generation, "--stats", stats_path,
+                                  *(["--start-positions", starts] if branch_fraction[n] > 0 and starts.exists()
+                                    else []),
+                                  *selfplay_flags(args, n, branch_fraction[n] > 0 and starts.exists())],
+                                 run / "selfplay.log")
+                    stats = json.loads(stats_path.read_text())
+                else:
+                    tmp.mkdir(parents=True, exist_ok=True)
+                    stats = {"games": 0, "seconds": 0.0}
+                remote = import_remote(work, n, generation, tmp, stats, covered) if n in args.remote_sizes else None
+                if remote is not None:
+                    remote["local_games"] = local
                 (tmp / "stats.json").write_text(json.dumps(dict(stats, remote=remote)))
                 os.replace(tmp, final)
             train_rows, held_rows = T.load_generation(final, generation, rng)

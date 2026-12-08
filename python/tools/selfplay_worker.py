@@ -66,7 +66,7 @@ def play(args, job, out):
     out.mkdir(parents=True)
     threads = ["--workers", str(args.workers), "--batch", str(args.batch)]
     if job["kind"] == "selfplay":
-        games = min(args.games, job["max_games"])
+        games = min(job.get("games", args.games), job["max_games"])  # The server decides when it says.
         cmd = [str(args.engine_dir / "selfplay"), "--out", str(out / "games"), "--size", str(job["size"]),
                "--games", str(games), *threads, "--seed", str(random.getrandbits(40)), "--stats", str(out / "stats.json"),
                "--game-id-offset", str(job["game_id_offset"]), *cmd_args]
@@ -96,9 +96,10 @@ def main():
     parser.add_argument("--server", required=True)
     parser.add_argument("--token", help="the server's runs/mixed/work/token (or --token-file)")
     parser.add_argument("--token-file", type=Path)
-    parser.add_argument("--sizes", default="", help="only jobs for these board sizes, e.g. 19 (default: any)")
+    parser.add_argument("--sizes", default="", help="only jobs for these board sizes, e.g. 19 (default: any; the server "
+                        "decides what's needed, so leave it out unless a machine can't play some size)")
     parser.add_argument("--kinds", default="", help="only these job kinds: selfplay, match (default: any)")
-    parser.add_argument("--games", type=int, default=400, help="games per self-play job; many at once keep the GPU busy")
+    parser.add_argument("--games", type=int, default=400, help="games per self-play job when the server doesn't say")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--batch", type=int, default=128)
     parser.add_argument("--engine-dir", type=Path, default=ROOT / "build")
@@ -113,7 +114,7 @@ def main():
         sys.exit("--token or --token-file is required")
     args.cache.mkdir(parents=True, exist_ok=True)
     args.log = args.cache / "engine.log"
-    query = f"/job?worker={args.name}&sizes={args.sizes}&kinds={args.kinds}"
+    query = f"/job?worker={args.name}&sizes={args.sizes}&kinds={args.kinds}&games={args.games}"
     while not args.stop_file.exists():
         try:
             with request(args, query) as r:

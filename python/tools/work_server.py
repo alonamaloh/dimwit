@@ -12,14 +12,19 @@ A client (the ladder) posts TASKS as files in WORK/tasks; the server cuts them i
                  says which chunks are done. Several chunks pool exactly: wins and draws add, and the means and
                  standard errors combine by their game counts (pool_matches below).
 
-Match tasks come first (highest "priority", then oldest), as the client waits for them.
+Match tasks come first, as the client waits for them. Among self-play tasks, one whose "target" (games per generation)
+is not yet covered by its finished games plus the games being played comes first; then higher "priority", then the
+least covered. So when one size has enough games waiting, workers get another size (the user's idea, 2026-12-08).
 
 Task file (WORK/tasks/<name>.json, written atomically by the client):
   {"kind": "selfplay" | "match", "size": N, "generation": G, "priority": 0,
    "files": {"role": {"name": served file, "sha256": hex}},   # served from WORK/files
    "args": [...],         # program arguments; "{file:role}" stands for the local copy of that file
    # match only:
-   "chunks": C, "pairs": P, "seed": S, "timeout": 3600}
+   "chunks": C, "pairs": P, "seed": S, "timeout": 3600,
+   # self-play only, optional:
+   "target": games the client takes per generation,
+   "games_per_job": games in each job (else the worker's --games)}
 The worker adds its own thread settings, and for self-play the game count, seed, output paths and game-id offset; for
 a match the --pairs, --seed and --json of its chunk come with the job.
 
@@ -80,6 +85,24 @@ class Work:
             token.chmod(0o600)
         self.token = token.read_text().strip()
         self.lock = threading.Lock()
+        self.playing = {}  # Self-play job id -> (task, games, issued): games handed out and not yet finished.
+
+    def backlog(self, task):
+        """Games of a self-play task finished and waiting, plus those being played (jobs older than 3 hours are
+        taken as abandoned)."""
+        games = 0
+        for stats in self.root.glob(f"ready/{task}/*/stats.json"):
+            try:
+                games += json.loads(stats.read_text())["games"]
+            except (OSError, ValueError, KeyError):
+                pass
+        now = time.time()
+        for job_id, (name, count, issued) in list(self.playing.items()):
+            if now - issued > 3 * 3600:
+                del self.playing[job_id]
+            elif name == task:
+                games += count
+        return games
 
     def next_offset(self):
         path = self.root / "state.json"
@@ -105,8 +128,13 @@ class Work:
             task["task"] = path.stem
             task["mtime"] = path.stat().st_mtime
             out.append(task)
-        # Matches first (the client waits for them), then by priority, then the oldest.
-        out.sort(key=lambda t: (t["kind"] != "match", -t.get("priority", 0), t["mtime"]))
+        for t in out:
+            target = t.get("target") if t["kind"] == "selfplay" else None
+            t["covered"] = self.backlog(t["task"]) / target if target else 0.0
+        # Matches first (the client waits for them), then self-play short of its target, then by priority, then the
+        # least covered, then the oldest.
+        out.sort(key=lambda t: (t["kind"] != "match", t["covered"] >= 1, -t.get("priority", 0), t["covered"],
+                                t["mtime"]))
         return out
 
     def free_chunk(self, task):
@@ -123,14 +151,16 @@ class Work:
             return k
         return None
 
-    def new_job(self, worker, sizes, kinds):
+    def new_job(self, worker, sizes, kinds, games=400):
         with self.lock:
             for task in self.tasks(sizes, kinds):
                 job = {k: task[k] for k in ("task", "kind", "size", "generation", "files", "args") if k in task}
                 job_id = f"{int(time.time())}-{secrets.token_hex(4)}"
                 job.update({"id": job_id, "worker": worker, "issued": time.strftime("%Y-%m-%d %H:%M:%S")})
                 if task["kind"] == "selfplay":
-                    job.update({"game_id_offset": self.next_offset(), "max_games": RANGE})
+                    count = min(int(task.get("games_per_job") or games), RANGE)
+                    job.update({"game_id_offset": self.next_offset(), "max_games": RANGE, "games": count})
+                    self.playing[job_id] = (task["task"], count, time.time())
                 elif task["kind"] == "match":
                     k = self.free_chunk(task)
                     if k is None:
@@ -159,6 +189,7 @@ class Work:
                 return "upload result.json first"
             name = f"chunk{job['chunk']:05d}"
         write_json(incoming / "job.json", job)
+        self.playing.pop(job["id"], None)
         ready = self.root / "ready" / job["task"]
         ready.mkdir(parents=True, exist_ok=True)
         with self.lock:
@@ -207,9 +238,10 @@ class Handler(BaseHTTPRequestHandler):
             worker = q.get("worker", [""])[0]
             sizes = [int(v) for v in q.get("sizes", [""])[0].split(",") if v.isdigit()]
             kinds = [v for v in q.get("kinds", [""])[0].split(",") if v]
+            games = q.get("games", ["400"])[0]  # The worker's games per self-play job (older workers: 400).
             if not NAME.match(worker):
                 return self.reply(400, {"error": "worker name required"})
-            job = self.work.new_job(worker, sizes, kinds)
+            job = self.work.new_job(worker, sizes, kinds, int(games) if games.isdigit() else 400)
             return self.reply(200, job) if job else self.reply(404, {"error": "no job"})
         if len(parts) == 2 and parts[0] == "file" and NAME.match(parts[1]):
             path = self.work.root / "files" / parts[1]

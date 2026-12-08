@@ -42,9 +42,11 @@ WSL2 reaches the LAN through Windows, so `http://192.168.1.109:8790` works as it
 
 ## Running it
 
-- `--sizes 19` takes only 19x19 jobs; `--kinds selfplay` or `--kinds match` only that kind. By default it takes any.
-- `--games 400` (games per self-play job), `--workers 8 --batch 128`: the defaults suit a 16 GB GPU; a GPU with less
-  memory (e.g. 12 GB) may need `--batch 96`.
+- The server decides what each worker plays: which size (the one short of its games for the generation, 19x19 first),
+  and how many games per job. Start workers without `--sizes`, `--kinds` or `--games`, so they can do whatever is
+  needed; `--sizes 19` or `--kinds selfplay` only restrict a machine that can't do the rest.
+- `--workers 8 --batch 128`: the defaults suit a 16 GB GPU; a GPU with less memory (e.g. 12 GB) may need
+  `--batch 96`.
 - **Stopping**: `touch STOP_WORKER` in the checkout stops it after the current job (a 19x19 self-play job takes about
   45 minutes on an RTX 5080). Remove the file before starting again. Ctrl-C stops at once; the unfinished job is
   lost (an abandoned match chunk is handed out again).
