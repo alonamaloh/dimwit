@@ -166,7 +166,16 @@ class Replay:
 
 def next_visits(path, rows):
     """The stored search visits of the position after each row. All zeros if there is none."""
-    data = np.concatenate([read_file(f)[1] for f in sorted(path.glob("*.gosp"))])
+    # Only the three fields needed, file by file: a whole 19x19 generation with remote games is ~500k positions of
+    # ~4 KB, and holding all of it at once ran the machine out of memory (2026-12-08).
+    parts = []
+    for f in sorted(path.glob("*.gosp")):
+        d = read_file(f)[1]
+        parts.append((d["game_id"].copy(), d["move_number"].copy(), d["visits"].copy()))
+        del d
+    data = {"game_id": np.concatenate([q[0] for q in parts]), "move_number": np.concatenate([q[1] for q in parts]),
+            "visits": np.concatenate([q[2] for q in parts])}
+    del parts
     keys = (data["game_id"].astype(np.uint64) << np.uint64(16)) | data["move_number"].astype(np.uint64)
     order = np.argsort(keys)
     keys = keys[order]
@@ -180,11 +189,16 @@ def next_visits(path, rows):
 
 def load_generation(path, generation, rng):
     """Returns (train rows, held-out rows): full searches of finished games only."""
-    chunks = [read_file(f)[1] for f in sorted(path.glob("*.gosp"))]
-    if not chunks:
+    chunks = []
+    files = sorted(path.glob("*.gosp"))
+    if not files:
         raise RuntimeError(f"no data in {path}")
+    for f in files:  # Keep only the rows used, file by file, so a large generation never sits in memory whole.
+        d = read_file(f)[1]
+        chunks.append(d[(d["has_policy"] == 1) & (d["capped"] == 0)])
+        del d
     data = np.concatenate(chunks)
-    data = data[(data["has_policy"] == 1) & (data["capped"] == 0)]
+    del chunks
     if len(data) == 0:
         return data, data
 

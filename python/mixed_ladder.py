@@ -464,11 +464,14 @@ def main():
     for group in optimizer.param_groups:
         group["lr"] = args.lr
 
-    # Anything newer than the saved state came from an interrupted generation.
+    # Anything newer than the saved state came from an interrupted generation. Its finished folders (with their
+    # stats.json) are kept for the generation loop to reuse; unfinished ones go, and so do later generations.
     for n in sizes:
         for path in (run / f"data{n}").iterdir():
             name = path.name.removesuffix(".tmp")
-            if path.name.endswith(".tmp") or int(name.split("_")[1]) >= state["generation"]:
+            g = int(name.split("_")[1])
+            if path.name.endswith(".tmp") or g > state["generation"] or (
+                    g == state["generation"] and not (path / "stats.json").exists()):
                 shutil.rmtree(path)
 
     rng = np.random.default_rng(args.seed + 1000 * state["generation"])
@@ -541,15 +544,23 @@ def main():
             tmp = final.with_name(final.name + ".tmp")
             stats_path = run / f"selfplay_stats{n}.json"
             starts = run / f"branch_positions{n}.txt"
-            T.run_logged([args.engine_dir / "selfplay", "--weights", state["best"][str(n)], "--out", tmp,
-                          "--size", n, "--games", games[n], "--workers", args.workers, "--batch", args.batch,
-                          "--seed", args.seed * 100000 + 10000 * i + generation, "--stats", stats_path,
-                          *(["--start-positions", starts] if branch_fraction[n] > 0 and starts.exists() else []),
-                          *selfplay_flags(args, n, branch_fraction[n] > 0 and starts.exists())],
-                         run / "selfplay.log")
-            stats = json.loads(stats_path.read_text())
-            remote = import_remote(work, n, generation, tmp, stats) if n in args.remote_sizes else None
-            os.replace(tmp, final)
+            if final.exists():
+                # This generation stopped after this size's games were in place (e.g. the process was killed while
+                # training): use them as they are. Their stats sit beside them (stats.json, with any remote games).
+                stats = json.loads((final / "stats.json").read_text())
+                remote = stats.pop("remote", None)
+                print(f"{n}x{n}: reusing the games already in {final}", flush=True)
+            else:
+                T.run_logged([args.engine_dir / "selfplay", "--weights", state["best"][str(n)], "--out", tmp,
+                              "--size", n, "--games", games[n], "--workers", args.workers, "--batch", args.batch,
+                              "--seed", args.seed * 100000 + 10000 * i + generation, "--stats", stats_path,
+                              *(["--start-positions", starts] if branch_fraction[n] > 0 and starts.exists() else []),
+                              *selfplay_flags(args, n, branch_fraction[n] > 0 and starts.exists())],
+                             run / "selfplay.log")
+                stats = json.loads(stats_path.read_text())
+                remote = import_remote(work, n, generation, tmp, stats) if n in args.remote_sizes else None
+                (tmp / "stats.json").write_text(json.dumps(dict(stats, remote=remote)))
+                os.replace(tmp, final)
             train_rows, held_rows = T.load_generation(final, generation, rng)
             newest = T.evaluate(ema, train_rows, device)
             kl = T.policy_surprise(ema, train_rows, device)
