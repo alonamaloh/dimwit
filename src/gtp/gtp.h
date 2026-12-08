@@ -57,7 +57,8 @@ struct Options {
   // stones both sides count as dead. Toggled during a game by dimwit-human_scoring on|off.
   bool human_scoring = false;
   // Resign when the game is settled and lost: ending it now, scored as people would (the stones the network judges
-  // dead removed, as human_scoring does), is worth at least the searched move, and that score loses. For CGOS, so
+  // dead removed, as human_scoring does), is worth at least the searched move, and that score loses; and the network
+  // is sure of every point's owner (ownership within 0.1 of -1, 0 or 1). For CGOS, so
   // the engine does not fill territory in a lost game (the user's rule, 2026-12-05). Never in self-play.
   bool resign_settled = false;
   // Resign after resign_moves of the engine's own moves in a row with its win probability (the search's win
@@ -99,6 +100,7 @@ class Engine {
   void update_dead_stones();
   // The stones the network judges dead now (as update_dead_stones and final_status_list).
   std::shared_ptr<go::PointMask> judged_dead() const;
+  std::shared_ptr<go::PointMask> judged_dead(const std::vector<float>& black_ownership) const;
   // resign_settled: whether to resign instead of playing move.
   bool settled_and_lost(go::Point move) const;
   Reply cmd_play(const std::vector<std::string>& args);

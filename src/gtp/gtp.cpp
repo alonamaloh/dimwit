@@ -42,6 +42,9 @@ constexpr const char* kCommands[] = {
 };
 constexpr double kHumanPassBonus = 0.5;  // Points: passing wins ties, never a real point of area.
 constexpr double kSettledTolerance = 0.5;  // Points of margin: resign_settled's allowance for search noise.
+// resign_settled also needs every point's ownership within this of -1, 0 or 1: the network sees nothing left
+// to decide (the user's rule, 2026-12-06, after a 19x19 game resigned at move 54 with the board still open).
+constexpr float kSettledOwnership = 0.1f;
 
 // SIGUSR1 asks for the move now: the running genmove search ends and plays its choice so far.
 std::atomic<bool> g_play_now{false};
@@ -320,8 +323,9 @@ search::Utility Engine::utility() const {
   return u;
 }
 
-std::shared_ptr<go::PointMask> Engine::judged_dead() const {
-  const std::vector<float> ownership = black_ownership();
+std::shared_ptr<go::PointMask> Engine::judged_dead() const { return judged_dead(black_ownership()); }
+
+std::shared_ptr<go::PointMask> Engine::judged_dead(const std::vector<float>& ownership) const {
   auto mask = std::make_shared<go::PointMask>();
   mask->fill(0);
   const go::Board& board = game_.board();
@@ -341,9 +345,16 @@ std::shared_ptr<go::PointMask> Engine::judged_dead() const {
 }
 
 bool Engine::settled_and_lost(go::Point move) const {
+  // Decided: the network is sure of every point, as owned by one side or by neither. Without this, an open board
+  // scores near zero if both passed now, and a mover behind by more than komi would find that worth more than playing.
+  const std::vector<float> ownership = black_ownership();
+  for (const float o : ownership) {
+    const float a = std::fabs(o);
+    if (a > kSettledOwnership && a < 1.0f - kSettledOwnership) return false;
+  }
   // Scored as people would, without the pass bonus: the margin the game would end with if both passed now.
   search::Utility u{options_.win_weight, backend_.win_scale(), komi_};
-  u.dead = judged_dead();
+  u.dead = judged_dead(ownership);
   const go::Color mover = game_.to_move();
   const double black = game_.final_score(u.dead.get());
   const double after_komi = (mover == go::kBlack ? black : -black) - u.komi_for(mover);

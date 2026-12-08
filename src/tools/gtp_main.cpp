@@ -41,7 +41,8 @@ const char* const kUsage =
     "  [--human-scoring 0]  for play against people: score finished games with the stones the\n"
     "  network judges dead removed, and pass on ties (dimwit-human_scoring on|off toggles it)\n"
     "  [--resign-settled 0]  for CGOS: resign when nothing is left to play (ending now, with the stones\n"
-    "  the network judges dead removed, is worth the searched move) and that result loses\n"
+    "  the network judges dead removed, is worth the searched move), that result loses, and every\n"
+    "  point's ownership is within 0.1 of -1, 0 or 1\n"
     "  [--resign-below 0] [--resign-moves 10]  for CGOS: resign after that many own moves in a row with the\n"
     "  win probability below the threshold (e.g. 0.005); needs --win-weight > 0 and analysis\n";
 
