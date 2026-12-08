@@ -36,7 +36,7 @@ sys.path.insert(0, str(ROOT / "python"))
 import train as T  # noqa: E402
 
 KOMI = {9: 7.0, 13: 7.5, 19: 7.5}
-REMOTE_MAX_AGE = 2  # Remote games may come from networks this many generations older than the current one.
+REMOTE_MAX_AGE = 5  # Remote games may come from networks this many generations older than the current one (user, 2026-12-08).
 
 
 def per_size(text, cast, sizes):

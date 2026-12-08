@@ -5,7 +5,7 @@ same network ask it for jobs, play them on their own GPU, and upload the results
 
 - **Self-play**: games with the ladder's current network and settings (today 19x19 only, `--remote-sizes` in
   `runs/mixed/run.sh`). The ladder adds the finished games to the generation it is playing; games from a network
-  more than 2 generations old are dropped.
+  more than 5 generations old are dropped.
 - **Matches**: chunks of a gate or check between two networks. Chunks come first, as the ladder waits for them.
 
 The worker needs only Python 3 (no packages) and the engine built for its GPU.
