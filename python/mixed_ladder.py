@@ -20,6 +20,7 @@ import copy
 import csv
 import hashlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -148,6 +149,28 @@ def sha256(path):
     return h.hexdigest()
 
 
+def previous_net(state, n, args):
+    """The network the newest plays against in size N's games (--vs-previous), or None."""
+    if n not in args.vs_previous:
+        return None
+    previous = state.get("previous", {}).get(str(n))
+    if not previous:  # A run from before --vs-previous: the best before the current one, from the history.
+        history = [h[str(n)] for h in state.get("best_history", []) if str(n) in h]
+        previous = next((h for h in reversed(history) if h != state["best"][str(n)]), None)
+    return previous if previous and previous != state["best"][str(n)] else None
+
+
+def vs_previous_result(stats):
+    """The newest network's result against the previous one in a generation's games (selfplay's a_* stats, local
+    and remote summed): margin per game from the newest's side, its standard error, the games."""
+    games = stats.get("a_games", 0)
+    if games < 2:
+        return None
+    mean = stats["a_margin_sum"] / games
+    variance = max(0.0, stats["a_margin_sq_sum"] / games - mean * mean) * games / (games - 1)
+    return {"games": games, "margin": mean, "se": math.sqrt(variance / games), "black_games": stats.get("a_black_games")}
+
+
 def serve_file(work, path, name=None):
     """Copies PATH into WORK/files (once) for the work server; returns its {"name", "sha256"}."""
     files = work / "files"
@@ -159,10 +182,13 @@ def serve_file(work, path, name=None):
     return {"name": name, "sha256": sha256(files / name)}
 
 
-def publish_job(work, n, generation, weights, starts, use_starts, args):
-    """Posts this generation's self-play task for size N (WORK/tasks/selfplay<N>.json) for python/tools/work_server.py."""
+def publish_job(work, n, generation, weights, starts, use_starts, args, weights_b=None):
+    """Posts this generation's self-play task for size N (WORK/tasks/selfplay<N>.json) for python/tools/work_server.py.
+    With weights_b, the games are between the two networks (selfplay --weights-b)."""
     (work / "tasks").mkdir(parents=True, exist_ok=True)
     files = {"weights": serve_file(work, weights)}
+    if weights_b:
+        files["weights_b"] = serve_file(work, weights_b)
     use_starts = use_starts and starts.exists()
     if use_starts:
         files["starts"] = serve_file(work, starts, f"branch_positions{n}_g{generation:05d}.txt")
@@ -170,7 +196,8 @@ def publish_job(work, n, generation, weights, starts, use_starts, args):
     # first when both are short.
     task = {"kind": "selfplay", "size": n, "generation": generation, "files": files,
             "target": args.games_per_size[n], "priority": 1 if n == 19 else 0, "games_per_job": 400,
-            "args": ["--weights", "{file:weights}", *(["--start-positions", "{file:starts}"] if use_starts else []),
+            "args": ["--weights", "{file:weights}", *(["--weights-b", "{file:weights_b}"] if weights_b else []),
+                     *(["--start-positions", "{file:starts}"] if use_starts else []),
                      *[str(a) for a in selfplay_flags(args, n, use_starts)]]}
     tmp = work / "tasks" / f"selfplay{n}.json.tmp"
     tmp.write_text(json.dumps(task))
@@ -329,6 +356,11 @@ def main():
     parser.add_argument("--match-visits", type=int, default=100)
     parser.add_argument("--check-every", type=int, default=10)
     parser.add_argument("--check-pairs", default="800", help="per size")
+    parser.add_argument("--vs-previous", default="", help="sizes whose games are played between the newest network "
+                        "and the previous one (selfplay --weights-b): they measure each generation's progress "
+                        "(the user's design, 2026-12-08); with --gate-sizes none every candidate is kept")
+    parser.add_argument("--remote-vs-previous", type=int, default=0, help="1: workers' jobs are newest-vs-previous "
+                        "too (needs workers built with selfplay --weights-b); 0: they play the newest against itself")
     parser.add_argument("--gate-sizes", default="", help="the sizes whose gate matches decide (default all); the "
                         "others follow the decision without a gate match (19x19 while it starts: its matches are dear)")
     parser.add_argument("--add-sizes", type=int, default=0,
@@ -380,11 +412,15 @@ def main():
     args.empty_fraction = per_size(args.empty_fraction, float, sizes)
     args.temperature_moves = per_size(args.temperature_moves, int, sizes)
     args.opening_temperature = per_size(args.opening_temperature, float, sizes)
-    gate_sizes = [int(v) for v in args.gate_sizes.split(",")] if args.gate_sizes else sizes
+    gate_sizes = ([] if args.gate_sizes == "none" else [int(v) for v in args.gate_sizes.split(",")]
+                  if args.gate_sizes else sizes)
+    args.vs_previous = [int(x) for x in args.vs_previous.split(",") if x]
+    if not set(args.vs_previous) <= set(sizes):
+        sys.exit("--vs-previous must be some of --sizes")
     if not set(args.remote_sizes) <= set(sizes):
         sys.exit("--remote-sizes must be some of --sizes")
-    if not set(gate_sizes) <= set(sizes) or not gate_sizes:
-        sys.exit("--gate-sizes must be some of --sizes")
+    if not set(gate_sizes) <= set(sizes) or (not gate_sizes and not args.vs_previous):
+        sys.exit("--gate-sizes must be some of --sizes ('none' needs --vs-previous)")
     seed_runs = {}
     for spec in args.seed_run:
         n, path, last = spec.split(":")
@@ -568,7 +604,7 @@ def main():
         generation = state["generation"]
         for n in args.remote_sizes:
             publish_job(work, n, generation, state["best"][str(n)], run / f"branch_positions{n}.txt",
-                        branch_fraction[n] > 0, args)
+                        branch_fraction[n] > 0, args, previous_net(state, n, args) if args.remote_vs_previous else None)
         record = {"generation": generation, "lr": args.lr, "sizes": {}}
         new_rows = 0
         for i, n in enumerate(sizes):
@@ -598,7 +634,9 @@ def main():
                         break
                     count = min(shortfall, LOCAL_CHUNK.get(n, shortfall)) if n in args.remote_sizes else shortfall
                     part = tmp / f"local{chunk_index:02d}"
-                    T.run_logged([args.engine_dir / "selfplay", "--weights", state["best"][str(n)], "--out", part,
+                    b = previous_net(state, n, args)
+                    T.run_logged([args.engine_dir / "selfplay", "--weights", state["best"][str(n)],
+                                  *(["--weights-b", b] if b else []), "--out", part,
                                   "--size", n, "--games", count, "--workers", args.workers, "--batch", args.batch,
                                   "--seed", args.seed * 100000 + 10000 * i + generation + 1000 * chunk_index,
                                   "--game-id-offset", local, "--stats", stats_path,
@@ -625,6 +663,7 @@ def main():
                     remote["local_games"] = local
                 (tmp / "stats.json").write_text(json.dumps(dict(stats, remote=remote)))
                 os.replace(tmp, final)
+            vs = vs_previous_result(stats) if n in args.vs_previous else None
             train_rows, held_rows = T.load_generation(final, generation, rng)
             newest = T.evaluate(ema, train_rows, device)
             kl = T.policy_surprise(ema, train_rows, device)
@@ -646,7 +685,8 @@ def main():
             state["rows_total"][str(n)] += len(train_rows)
             windows[n] = min(max(T.window_size(state["rows_total"][str(n)], args.min_rows), window_min[n]), window_max[n])
             new_rows += len(train_rows)
-            record["sizes"][str(n)] = {"selfplay": stats, "remote": remote, "new_rows": len(train_rows), "newest": newest,
+            record["sizes"][str(n)] = {"selfplay": stats, "remote": remote, "vs_previous": vs,
+                                       "new_rows": len(train_rows), "newest": newest,
                                        "swings": swing_record, "window": windows[n],
                                        "selfplay_minutes": None}
         torch.cuda.empty_cache()
@@ -674,19 +714,33 @@ def main():
             gates[n] = T.play_match(run, candidates[n], state["best"][str(n)], SizeArgs(args, n),
                                     args.seed * 7 + 1000 * n + generation) if n in gate_sizes else None
             record["sizes"][str(n)]["gate"] = gates[n]
-        margin = float(np.mean([gates[n]["mean_margin_a"] for n in gate_sizes]))
-        se = float(np.sqrt(sum(gates[n]["standard_error"] ** 2 for n in gate_sizes)) / len(gate_sizes))
-        accepted = margin >= -2 * se
+        if gate_sizes:
+            margin = float(np.mean([gates[n]["mean_margin_a"] for n in gate_sizes]))
+            se = float(np.sqrt(sum(gates[n]["standard_error"] ** 2 for n in gate_sizes)) / len(gate_sizes))
+            accepted = margin >= -2 * se
+        else:
+            # No gates: every candidate is kept; this generation's games measured the previous candidate against
+            # the network before it (the user's design, 2026-12-08). A bad stretch shows there, and the
+            # per-generation checkpoints (checkpoints/) allow going back.
+            measured = [record["sizes"][str(n)]["vs_previous"] for n in args.vs_previous
+                        if record["sizes"][str(n)].get("vs_previous")]
+            margin = float(np.mean([m["margin"] for m in measured])) if measured else 0.0
+            se = float(np.sqrt(sum(m["se"] ** 2 for m in measured)) / len(measured)) if measured else 0.0
+            accepted = True
         record["gate"] = {"mean_margin": margin, "standard_error": se, "accepted": accepted, "sizes": gate_sizes}
         if accepted:
             state["net_version"] += 1
             for n in sizes:
+                state.setdefault("previous", {})[str(n)] = state["best"][str(n)]
                 state["best"][str(n)] = str(candidates[n])
             state["best_history"].append({str(n): str(candidates[n]) for n in sizes})
             state["rating_points"] += margin
         state["generation"] += 1
         done += 1
         T.save_state(run, model, ema, optimizer, state, grad_norms)
+        if not gate_sizes:  # Every generation kept: keep each one's training state too, to go back to.
+            (run / "checkpoints").mkdir(exist_ok=True)
+            shutil.copyfile(run / "latest.pt", run / "checkpoints" / f"gen_{generation:05d}.pt")
 
         minutes = (time.time() - started) / 60
         record["minutes"] = minutes
@@ -708,7 +762,10 @@ def main():
               + ", ".join(f"{n}x{n} gate {fmt(gates[n]['mean_margin_a'], 2)} +/- {fmt(gates[n]['standard_error'], 2)}"
                           for n in gate_sizes)
               + "".join(f", {n}x{n} {record['sizes'][str(n)]['selfplay']['games']} games (no gate)"
-                        for n in sizes if n not in gate_sizes)
+                        for n in sizes if n not in gate_sizes and n not in args.vs_previous)
+              + "".join(f", {n}x{n} {record['sizes'][str(n)]['selfplay']['games']} games, newest vs previous "
+                        + (f"{v['margin']:+.2f} +/- {v['se']:.2f} ({v['games']} games)" if v else "(no previous)")
+                        for n in args.vs_previous for v in [record["sizes"][str(n)].get("vs_previous")])
               + f"; mean {margin:+.2f} +/- {se:.2f} {'accepted' if accepted else 'REJECTED'}, {minutes:.1f} min",
               flush=True)
     print("stopped cleanly", flush=True)
