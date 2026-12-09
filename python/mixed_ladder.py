@@ -184,11 +184,12 @@ def vs_previous_result(stats):
 
 
 def serve_file(work, path, name=None):
-    """Copies PATH into WORK/files (once) for the work server; returns its {"name", "sha256"}."""
+    """Copies PATH into WORK/files (once, or again when its content changed: a rewound run reuses names like
+    net19_00001.bin) for the work server; returns its {"name", "sha256"}."""
     files = work / "files"
     files.mkdir(parents=True, exist_ok=True)
     name = name or Path(path).name
-    if not (files / name).exists():
+    if not (files / name).exists() or sha256(files / name) != sha256(Path(path)):
         shutil.copyfile(path, files / (name + ".tmp"))
         os.replace(files / (name + ".tmp"), files / name)
     return {"name": name, "sha256": sha256(files / name)}
@@ -237,7 +238,8 @@ def ready_remote(work, n, generation):
             stats = json.loads((job_dir / "stats.json").read_text())
         except (OSError, ValueError):
             continue
-        if job["generation"] < generation - REMOTE_MAX_AGE:
+        if job["generation"] < generation - REMOTE_MAX_AGE or job["generation"] > generation:
+            # A job from a later generation than this one belongs to a run that was rewound (or another run).
             shutil.rmtree(job_dir)
             print(f"{n}x{n}: dropped remote job {job['id']} (generation {job['generation']})", flush=True)
             continue
