@@ -40,6 +40,8 @@ const char* const kUsage =
     "  [--send-analysis 0]  offer cgos-genmove_analyze, which publishes the analysis on CGOS\n"
     "  [--human-scoring 0]  for play against people: score finished games with the stones the\n"
     "  network judges dead removed, and pass on ties (dimwit-human_scoring on|off toggles it)\n"
+    "  [--settled-pass-bonus 1]  with human scoring: points added to passing in the root's search once the game is\n"
+    "  settled (every point's ownership within 0.1 of -1, 0 or 1), so the engine passes first, as people do\n"
     "  [--resign-settled 0]  for CGOS: resign when nothing is left to play (ending now, with the stones\n"
     "  the network judges dead removed, is worth the searched move), that result loses, and every\n"
     "  point's ownership is within 0.1 of -1, 0 or 1\n"
@@ -108,6 +110,7 @@ int main(int argc, char** argv) {
     take("send-analysis", [&](const std::string& v) { options.send_analysis = v != "0"; });
     take("human-scoring", [&](const std::string& v) { options.human_scoring = v != "0"; });
     take("resign-settled", [&](const std::string& v) { options.resign_settled = v != "0"; });
+    take("settled-pass-bonus", [&](const std::string& v) { options.settled_pass_bonus = std::stod(v); });
     take("resign-below", [&](const std::string& v) {
       options.resign_below = std::stod(v);
       if (!(options.resign_below >= 0 && options.resign_below < 0.5)) throw std::invalid_argument("--resign-below must be in [0, 0.5)");

@@ -594,6 +594,21 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
   const auto started = std::chrono::steady_clock::now();
   try {
     if (options_.human_scoring) update_dead_stones();
+    double pass_bonus = 0;
+    if (options_.human_scoring && options_.settled_pass_bonus > 0) {
+      int unsettled = 0;
+      for (const float o : black_ownership()) {
+        const float a = std::fabs(o);
+        if (a > kSettledOwnership && a < 1.0f - kSettledOwnership) ++unsettled;
+      }
+      const bool settled = unsettled == 0;
+      if (options_.verbose) std::fprintf(stderr, "settled pass bonus: %d unsettled points\n", unsettled);
+      if (settled) {
+        const search::Utility u = utility();
+        pass_bonus = u.value(options_.settled_pass_bonus, 0.0) - u.value(0.0, 0.0);
+      }
+    }
+    search_->set_root_pass_bonus(pass_bonus);
     const TimeBudget budget = time_budget(*color);
     int visits = options_.visits;
     if (visits == 0) {
@@ -604,8 +619,10 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
     g_play_now.store(false, std::memory_order_relaxed);
     limits.interrupt = &g_play_now;
     search_->run(limits);
+    search_->set_root_pass_bonus(0);  // Not for pondering on the opponent's move.
     stop_monitor();
   } catch (...) {
+    search_->set_root_pass_bonus(0);
     stop_monitor();
     if (*color != previous) {
       game_.set_to_move(previous);

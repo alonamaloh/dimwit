@@ -134,6 +134,10 @@ class ParallelSearch {
   void advance(go::Point move);  // Plays a legal move and keeps its subtree.
   // Changes what the search maximizes. Discards the tree, whose values no longer apply.
   void set_utility(const Utility& utility);
+  // Adds this much utility to the pass move's mean when the root chooses which child to search (0: none). Keeps the
+  // tree; only selection changes. For play against people: in a settled game, passing wins the ties that playing in
+  // one's own area would otherwise take (the user's idea, 2026-12-08).
+  void set_root_pass_bonus(double bonus);
 
   // Searches until the visit target or the time limit, then drains all pending
   // work. At least two root visits are always made, so a move can be chosen.
