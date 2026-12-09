@@ -160,6 +160,18 @@ def previous_net(state, n, args):
     return previous if previous and previous != state["best"][str(n)] else None
 
 
+def check_games_plan(state, n, generation, args):
+    """(games, network) of this generation's check for size N: at every check_every-th generation, the first
+    --check-games local games are the newest network against the one from check_every generations earlier, as
+    training data like any other (the user's design, 2026-12-09). (0, None) when there is none."""
+    games = args.check_games.get(n, 0)
+    history = [h.get(str(n)) for h in state.get("best_history", [])]
+    if (games <= 0 or n not in args.vs_previous or generation < args.check_every
+            or generation % args.check_every or len(history) <= generation - args.check_every):
+        return 0, None
+    return games, history[generation - args.check_every]
+
+
 def vs_previous_result(stats):
     """The newest network's result against the previous one in a generation's games (selfplay's a_* stats, local
     and remote summed): margin per game from the newest's side, its standard error, the games."""
@@ -305,8 +317,9 @@ def swing_pool(run, n, generation, seed_runs, args):
 
 
 def size_check(run, n, state, args):
-    """As train.progress_check, per size: checks{n}.jsonl chains the best networks every check_every generations."""
-    if args.check_every <= 0:
+    """As train.progress_check, per size: checks{n}.jsonl chains the best networks every check_every generations.
+    A size with --check-games is checked in its self-play instead (check_games_plan)."""
+    if args.check_every <= 0 or args.check_games.get(n, 0) > 0:
         return
     path = run / f"checks{n}.jsonl"
     generation, net = max(0, state["generation"] - 1), Path(state["best"][str(n)]).name
@@ -355,6 +368,9 @@ def main():
     parser.add_argument("--match-pairs", type=int, default=100)
     parser.add_argument("--match-visits", type=int, default=100)
     parser.add_argument("--check-every", type=int, default=10)
+    parser.add_argument("--check-games", default="0", help="per size: with --vs-previous, every check_every-th "
+                        "generation's first this-many local games are the newest network against the one check_every "
+                        "generations earlier (training data too); replaces the match-tool check for that size")
     parser.add_argument("--check-pairs", default="800", help="per size")
     parser.add_argument("--vs-previous", default="", help="sizes whose games are played between the newest network "
                         "and the previous one (selfplay --weights-b): they measure each generation's progress "
@@ -406,6 +422,7 @@ def main():
     window_max = per_size(args.window_max, int, sizes)
     window_min = per_size(args.window_min, int, sizes)
     args.check_pairs = per_size(args.check_pairs, int, sizes)
+    args.check_games = per_size(args.check_games, int, sizes)
     args.remote_sizes = [int(x) for x in args.remote_sizes.split(",") if x]
     args.games_per_size = games
     args.branch_fraction = branch_fraction
@@ -623,6 +640,8 @@ def main():
                 # 2026-12-08): finished remote games first, oldest first; this machine plays the shortfall, in chunks
                 # of LOCAL_CHUNK games, looking again for remote games after each chunk.
                 local, chunk_index, stats = 0, 0, None
+                check_left, check_net = check_games_plan(state, n, generation, args)
+                check_stats = {}
                 tmp.mkdir(parents=True, exist_ok=True)
                 while True:
                     covered = plan_remote(work, n, generation, games[n] - local) if n in args.remote_sizes else 0
@@ -630,11 +649,14 @@ def main():
                     if n in args.remote_sizes:
                         print(f"{n}x{n}: {covered} remote games ready, {local} played here, "
                               f"{max(0, shortfall)} to go", flush=True)
-                    if shortfall <= 0:
+                    if shortfall <= 0 and check_left <= 0:
                         break
                     count = min(shortfall, LOCAL_CHUNK.get(n, shortfall)) if n in args.remote_sizes else shortfall
+                    checking = check_left > 0
+                    if checking:  # The check's games come first, played here even if remote games cover the rest.
+                        count = min(check_left, LOCAL_CHUNK.get(n, check_left))
                     part = tmp / f"local{chunk_index:02d}"
-                    b = previous_net(state, n, args)
+                    b = check_net if checking else previous_net(state, n, args)
                     T.run_logged([args.engine_dir / "selfplay", "--weights", state["best"][str(n)],
                                   *(["--weights-b", b] if b else []), "--out", part,
                                   "--size", n, "--games", count, "--workers", args.workers, "--batch", args.batch,
@@ -648,6 +670,10 @@ def main():
                         os.replace(f, tmp / f"{part.name}-{f.name}")
                     part.rmdir()
                     part_stats = json.loads(stats_path.read_text())
+                    if checking:  # Its results measure the check, not newest against previous.
+                        for key in [k for k in part_stats if k.startswith("a_")]:
+                            check_stats[key] = check_stats.get(key, 0) + part_stats.pop(key)
+                        check_left -= count
                     if stats is None:
                         stats = part_stats
                     else:
@@ -661,9 +687,18 @@ def main():
                 remote = import_remote(work, n, generation, tmp, stats, covered) if n in args.remote_sizes else None
                 if remote is not None:
                     remote["local_games"] = local
+                if check_stats:
+                    stats["check"] = dict(vs_previous_result(check_stats) or {}, against=Path(check_net).name,
+                                          from_generation=generation - args.check_every)
                 (tmp / "stats.json").write_text(json.dumps(dict(stats, remote=remote)))
                 os.replace(tmp, final)
             vs = vs_previous_result(stats) if n in args.vs_previous else None
+            check = stats.get("check")
+            if check:  # The check's chain, as checks{n}.jsonl has for the match-tool checks.
+                with open(run / f"checks{n}.jsonl", "a") as f:
+                    f.write(json.dumps({"generation": generation, "from_generation": check["from_generation"],
+                                        "net": Path(state["best"][str(n)]).name, "from_net": check["against"],
+                                        "selfplay": check}) + "\n")
             train_rows, held_rows = T.load_generation(final, generation, rng)
             newest = T.evaluate(ema, train_rows, device)
             kl = T.policy_surprise(ema, train_rows, device)
@@ -685,7 +720,7 @@ def main():
             state["rows_total"][str(n)] += len(train_rows)
             windows[n] = min(max(T.window_size(state["rows_total"][str(n)], args.min_rows), window_min[n]), window_max[n])
             new_rows += len(train_rows)
-            record["sizes"][str(n)] = {"selfplay": stats, "remote": remote, "vs_previous": vs,
+            record["sizes"][str(n)] = {"selfplay": stats, "remote": remote, "vs_previous": vs, "check": check,
                                        "new_rows": len(train_rows), "newest": newest,
                                        "swings": swing_record, "window": windows[n],
                                        "selfplay_minutes": None}
@@ -763,6 +798,10 @@ def main():
         parts += [f"{n}x{n} {record['sizes'][str(n)]['selfplay']['games']} games (no gate)"
                   for n in sizes if n not in gate_sizes and n not in args.vs_previous]
         for n in args.vs_previous:
+            c = record["sizes"][str(n)].get("check")
+            if c and c.get("games"):
+                parts.append(f"{n}x{n} check vs generation {c['from_generation']}: {c['margin']:+.2f} +/- {c['se']:.2f} "
+                             f"({c['games']} games)")
             v = record["sizes"][str(n)].get("vs_previous")
             parts.append(f"{n}x{n} {record['sizes'][str(n)]['selfplay']['games']} games, newest vs previous "
                          + (f"{v['margin']:+.2f} +/- {v['se']:.2f} ({v['games']} games)" if v else "(no previous)"))
