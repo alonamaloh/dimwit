@@ -602,6 +602,7 @@ class Game:
         if not self.args.keep_game or not getattr(self, "resumed", False):
             return  # Not before the saved game has been read back.
         data = {"size": self.n, "human": self.human, "moves": self.moves, "future": self.future, "strict": self.strict,
+                "strict_from": self.strict_from,
                 "over": self.over, "result": self.result, "started": self.started, "auto_analyze": self.auto_analyze,
                 "analyses": {str(k): v for k, v in self.analyses.items()}}
         path = self.state_path()
@@ -625,6 +626,8 @@ class Game:
             self.auto_analyze = bool(data.get("auto_analyze"))
             self.analyses = {int(k): v for k, v in data.get("analyses", {}).items()}
             self.strict = bool(data.get("strict"))
+            # Where a dispute began strict scoring; older saves lack it: from here on, then.
+            self.strict_from = data.get("strict_from", len(self.moves) if self.strict else None)
             if self.strict:
                 self.check(self.ask("dimwit-human_scoring off"))
             self.resync()
@@ -644,6 +647,7 @@ class Game:
         # After two passes with stones marked dead, the human accepts or disputes the marking
         # (scoring). A dispute takes the two passes back and plays on under Tromp-Taylor scoring.
         self.scoring, self.proposed, self.strict = False, None, not self.args.human_scoring
+        self.strict_from = None  # Moves played when a dispute began strict scoring: it holds from there on.
         if self.args.human_scoring:
             self.check(self.ask("dimwit-human_scoring on"))
         self.notes, self.started = {}, time.time()  # notes: the engine's estimate, by move number.
@@ -710,6 +714,7 @@ class Game:
             return "There is nothing to dispute."
         self.scoring, self.proposed, self.strict, self.dead = False, None, True, []
         self.moves, self.future = self.moves[:-2], []
+        self.strict_from = len(self.moves)
         self.notes = {i: n for i, n in self.notes.items() if i < len(self.moves)}
         if self.moves:
             index = len(self.moves) - 1
@@ -747,6 +752,8 @@ class Game:
             self.future.pop(0)
         elif self.future:
             self.future = []
+            if self.strict_from is not None and len(self.moves) < self.strict_from:
+                self.strict_from = None  # The disputed line is gone.
             self.analyses = {k: v for k, v in self.analyses.items() if k <= len(self.moves)}
             self.notes = {i: n for i, n in self.notes.items() if i < len(self.moves)}
         self.moves.append((color, move))
@@ -769,6 +776,13 @@ class Game:
         self.estimate = None
         analysis = self.analyses.get(len(self.moves))
         self.ownership = analysis["ownership"] if analysis else None
+        if self.args.human_scoring and self.strict_from is not None:
+            # Undoing past a dispute's two passes goes back to human scoring; redoing past them, to strict
+            # scoring again (the user, 2026-12-08).
+            strict = len(self.moves) >= self.strict_from
+            if strict != self.strict:
+                self.strict = strict
+                self.check(self.ask("dimwit-human_scoring " + ("off" if strict else "on")))
         self.check(self.ask("clear_board"))
         for color, move in self.moves:
             self.check(self.ask(f"play {color.lower()} {move}"))
