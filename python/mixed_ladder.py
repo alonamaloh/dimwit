@@ -758,14 +758,15 @@ def main():
         row += [fmt(margin, 2), fmt(se, 2), int(accepted), fmt(state["rating_points"], 1), fmt(minutes, 2)]
         with open(ladder, "a", newline="") as f:
             csv.writer(f).writerow(row)
-        print(f"gen {generation} net {state['net_version']}: "
-              + ", ".join(f"{n}x{n} gate {fmt(gates[n]['mean_margin_a'], 2)} +/- {fmt(gates[n]['standard_error'], 2)}"
-                          for n in gate_sizes)
-              + "".join(f", {n}x{n} {record['sizes'][str(n)]['selfplay']['games']} games (no gate)"
-                        for n in sizes if n not in gate_sizes and n not in args.vs_previous)
-              + "".join(f", {n}x{n} {record['sizes'][str(n)]['selfplay']['games']} games, newest vs previous "
-                        + (f"{v['margin']:+.2f} +/- {v['se']:.2f} ({v['games']} games)" if v else "(no previous)")
-                        for n in args.vs_previous for v in [record["sizes"][str(n)].get("vs_previous")])
+        parts = [f"{n}x{n} gate {fmt(gates[n]['mean_margin_a'], 2)} +/- {fmt(gates[n]['standard_error'], 2)}"
+                 for n in gate_sizes]
+        parts += [f"{n}x{n} {record['sizes'][str(n)]['selfplay']['games']} games (no gate)"
+                  for n in sizes if n not in gate_sizes and n not in args.vs_previous]
+        for n in args.vs_previous:
+            v = record["sizes"][str(n)].get("vs_previous")
+            parts.append(f"{n}x{n} {record['sizes'][str(n)]['selfplay']['games']} games, newest vs previous "
+                         + (f"{v['margin']:+.2f} +/- {v['se']:.2f} ({v['games']} games)" if v else "(no previous)"))
+        print(f"gen {generation} net {state['net_version']}: " + ", ".join(parts)
               + f"; mean {margin:+.2f} +/- {se:.2f} {'accepted' if accepted else 'REJECTED'}, {minutes:.1f} min",
               flush=True)
     print("stopped cleanly", flush=True)
