@@ -167,9 +167,19 @@ class DataWriter {
 
 struct Slot {
   Slot(const search::Params& params, int n, uint64_t seed)
-      : search(params, n, seed), rng(seed ^ 0x9E3779B97F4A7C15ULL) {}
+      : rng(seed ^ 0x9E3779B97F4A7C15ULL) {
+    searches[0] = std::make_unique<search::Search>(params, n, seed);
+    searches[1] = std::make_unique<search::Search>(params, n, seed ^ 0x5DEECE66DULL);
+  }
 
-  search::Search search;
+  // With two networks (Config weights B), each has its own search; searches[0] is network A's. With one network,
+  // only searches[0] plays. a_color: the color network A plays this game.
+  std::unique_ptr<search::Search> searches[2];
+  go::Color a_color = go::kBlack;
+  bool two = false;
+  int mover() const { return two && searches[0]->root_game().to_move() != a_color ? 1 : 0; }
+  search::Search& search() { return *searches[mover()]; }
+  int eval_net = 0;  // The network whose search waits for the current leaf's evaluation.
   std::mt19937_64 rng;
   std::vector<uint8_t> records;
   std::vector<go::Color> movers;
@@ -183,8 +193,9 @@ struct Slot {
 
 class Runner {
  public:
-  Runner(const nn::Weights& weights, const Config& cfg)
+  Runner(const nn::Weights& weights, const nn::Weights* weights_b, const Config& cfg)
       : weights_(weights),
+        weights_b_(weights_b),
         cfg_(cfg),
         n_(cfg.board_size),
         area_(cfg.board_size * cfg.board_size),
@@ -234,6 +245,10 @@ class Runner {
     s.branched = branched_;
     s.empty_started = empty_started_;
     s.branch_searches = branch_searches_;
+    s.a_games = a_games_;
+    s.a_margin_sum = a_margin_sum_;
+    s.a_margin_sq_sum = a_margin_sq_sum_;
+    s.a_black_games = a_black_games_;
     s.seconds = seconds();
     return s;
   }
@@ -249,7 +264,10 @@ class Runner {
 
   void worker(int index) {
     try {
-      nn::CudaNet net(weights_, n_, cfg_.batch);
+      nn::CudaNet net_a(weights_, n_, cfg_.batch);
+      std::unique_ptr<nn::CudaNet> net_b;
+      if (weights_b_ != nullptr) net_b = std::make_unique<nn::CudaNet>(*weights_b_, n_, cfg_.batch);
+      nn::CudaNet* nets[2] = {&net_a, net_b.get()};
       const nn::Symmetries symmetries(n_);
       std::vector<std::unique_ptr<Slot>> slots;
       for (int i = 0; i < cfg_.batch; ++i) {
@@ -257,26 +275,34 @@ class Runner {
         slots.push_back(std::make_unique<Slot>(cfg_.search, n_, seed));
       }
 
-      std::vector<Slot*> active;
+      std::vector<Slot*> active[2];
       while (!stop_.load(std::memory_order_relaxed)) {
-        active.clear();
+        active[0].clear();
+        active[1].clear();
         for (auto& slot : slots) {
           if (!prepare(*slot)) continue;
-          const int b = static_cast<int>(active.size());
+          const int k = slot->mover();
+          slot->eval_net = k;
+          nn::CudaNet& net = *nets[k];
+          const int b = static_cast<int>(active[k].size());
           slot->symmetry = static_cast<int>(slot->rng() % nn::kNumSymmetries);
-          nn::encode_raw(slot->search.leaf_game(), slot->search.leaf_superko(),
+          nn::encode_raw(slot->search().leaf_game(), slot->search().leaf_superko(),
                          symmetries.get(slot->symmetry), net.spatial(b), net.global(b),
                          net.ladder_inputs());
-          active.push_back(slot.get());
+          active[k].push_back(slot.get());
         }
-        if (active.empty()) break;
-        const int batch = static_cast<int>(active.size());
-        net.forward(batch);
-        for (int b = 0; b < batch; ++b) {
-          active[b]->search.apply_evaluation(net.policy(b), symmetries.get(active[b]->symmetry),
-                                             net.score(b));
+        if (active[0].empty() && active[1].empty()) break;
+        for (int k = 0; k < 2; ++k) {
+          const int batch = static_cast<int>(active[k].size());
+          if (batch == 0) continue;
+          nn::CudaNet& net = *nets[k];
+          net.forward(batch);
+          for (int b = 0; b < batch; ++b) {
+            active[k][b]->searches[k]->apply_evaluation(net.policy(b), symmetries.get(active[k][b]->symmetry),
+                                                       net.score(b));
+          }
+          evals_ += batch;
         }
-        evals_ += batch;
       }
     } catch (...) {
       std::lock_guard<std::mutex> lock(error_mutex_);
@@ -293,7 +319,7 @@ class Runner {
         s.retired = true;
         break;
       }
-      if (s.search.next_leaf()) return true;
+      if (s.search().next_leaf()) return true;
       finish_move(s);
     }
     return false;
@@ -340,7 +366,10 @@ class Runner {
     }
     s.branched = branched;
     s.branch_move = 0;
-    s.search.set_root(game);
+    s.two = weights_b_ != nullptr;
+    s.a_color = id % 2 == 0 ? go::kBlack : go::kWhite;  // Network A plays Black in even games.
+    s.searches[0]->set_root(game);
+    if (s.two) s.searches[1]->set_root(game);
     s.in_game = true;
     start_search(s);
     return true;
@@ -354,24 +383,24 @@ class Runner {
       if (k < tail) {
         s.full = true;
         ++branch_searches_;
-        s.search.begin(k < deep ? cfg_.branch_deep_visits : k < mid ? cfg_.branch_mid_visits : cfg_.full_visits,
+        s.search().begin(k < deep ? cfg_.branch_deep_visits : k < mid ? cfg_.branch_mid_visits : cfg_.full_visits,
                        true);
         return;
       }
     }
     s.full = std::uniform_real_distribution<double>(0, 1)(s.rng) < cfg_.full_prob;
-    s.search.begin(s.full ? cfg_.full_visits : cfg_.cheap_visits, s.full);
+    s.search().begin(s.full ? cfg_.full_visits : cfg_.cheap_visits, s.full);
   }
 
   void append_record(Slot& s) {
-    const go::Game& game = s.search.root_game();
+    const go::Game& game = s.search().root_game();
     const size_t offset = s.records.size();
     s.records.resize(offset + record_bytes_, 0);
     uint8_t* r = s.records.data() + offset;
 
     const uint16_t move_number = static_cast<uint16_t>(game.move_count());
-    const uint16_t root_visits = static_cast<uint16_t>(std::min(s.search.root_visits(), 65535));
-    const float value = static_cast<float>(s.search.root_value());
+    const uint16_t root_visits = static_cast<uint16_t>(std::min(s.search().root_visits(), 65535));
+    const float value = static_cast<float>(s.search().root_value());
     std::memcpy(r, &s.game_id, 4);
     std::memcpy(r + 4, &move_number, 2);
     std::memcpy(r + 6, &root_visits, 2);
@@ -386,7 +415,7 @@ class Runner {
     visits.resize(area_ + 1);
     float global[nn::kNumGlobal];
     nn::encode_data(game, raw.data(), global);
-    s.search.root_visit_counts(visits.data(), /*prune=*/true);  // Raw counts unless forcing.
+    s.search().root_visit_counts(visits.data(), /*prune=*/true);  // Raw counts unless forcing.
     std::memcpy(r + kHeaderBytes, raw.data(), raw.size() * sizeof(int16_t));
     std::memcpy(r + kHeaderBytes + raw.size() * sizeof(int16_t), visits.data(),
                 visits.size() * sizeof(uint16_t));
@@ -396,13 +425,15 @@ class Runner {
 
   void finish_move(Slot& s) {
     append_record(s);
-    const bool sampled = s.empty_start && s.search.root_game().move_count() < cfg_.temperature_moves;
-    const go::Point move = s.search.choose_move(sampled ? cfg_.opening_temperature : cfg_.temperature);
-    const go::Game& before = s.search.root_game();
+    search::Search& mover = s.search();
+    const bool sampled = s.empty_start && mover.root_game().move_count() < cfg_.temperature_moves;
+    const go::Point move = mover.choose_move(sampled ? cfg_.opening_temperature : cfg_.temperature);
+    const go::Game& before = mover.root_game();
     const bool eye_fill =
         move != go::kPass && is_true_eye(before.board(), move, before.to_move());
-    s.search.advance(move);
-    const go::Game& game = s.search.root_game();
+    s.searches[0]->advance(move);  // Both searches follow the game; the idle one keeps what it had searched.
+    if (s.two) s.searches[1]->advance(move);
+    const go::Game& game = s.searches[0]->root_game();
     if (eye_fill) {
       ++eye_fills_;
       if (game.board().liberties(move) == 1) ++atari_eye_fills_;
@@ -415,7 +446,7 @@ class Runner {
   }
 
   void finish_game(Slot& s) {
-    const go::Game& game = s.search.root_game();
+    const go::Game& game = s.searches[0]->root_game();
     std::array<int8_t, go::kNumPoints> owner;
     const int margin = game.board().area_score(&owner);
     const bool capped = !game.is_over();
@@ -453,6 +484,15 @@ class Runner {
     capped_ += capped;
     black_margin_sum_ += margin;
     abs_margin_sum_ += std::abs(margin);
+    if (s.two && !capped) {
+      // Network A's result: margin from A's side (no komi: the score objective's margin, as the gates use).
+      const long a = s.a_color == go::kBlack ? margin : -margin;
+      std::lock_guard<std::mutex> lock(a_mutex_);
+      ++a_games_;
+      a_margin_sum_ += a;
+      a_margin_sq_sum_ += a * a;
+      a_black_games_ += s.a_color == go::kBlack;
+    }
     ++games_;
     s.in_game = false;
   }
@@ -467,7 +507,10 @@ class Runner {
   }
 
   const nn::Weights& weights_;
+  const nn::Weights* weights_b_;  // Network B, or null for self-play of one network.
   const Config& cfg_;
+  std::mutex a_mutex_;
+  long a_games_ = 0, a_margin_sum_ = 0, a_margin_sq_sum_ = 0, a_black_games_ = 0;
   const int n_, area_;
   const size_t record_bytes_;
   const int max_moves_;
@@ -487,8 +530,8 @@ class Runner {
 
 }  // namespace
 
-Summary run(const nn::Weights& weights, const Config& cfg) {
-  Runner runner(weights, cfg);
+Summary run(const nn::Weights& weights, const Config& cfg, const nn::Weights* weights_b) {
+  Runner runner(weights, weights_b, cfg);
   return runner.run();
 }
 

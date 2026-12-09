@@ -57,12 +57,16 @@ struct Summary {
   long eye_fills = 0, atari_eye_fills = 0;  // Moves into own true eye; those leaving one liberty.
   long final_neutral = 0, final_atari_stones = 0, final_boards_with_atari = 0;  // Finished games.
   long branched = 0;  // Games started from a start position.
-  long empty_started = 0;  // Games started from the empty board (empty_fraction).
+  long empty_started = 0;
+  long a_games = 0, a_margin_sum = 0, a_margin_sq_sum = 0, a_black_games = 0;  // Network A's finished games.  // Games started from the empty board (empty_fraction).
   long branch_searches = 0;  // Their deep, middle and tail searches.
   double seconds = 0;
 };
 
 // Plays cfg.games games and writes training data to cfg.out_dir.
-Summary run(const nn::Weights& weights, const Config& cfg);
+// With weights_b, each game is network A against network B, colors alternating by game (A is Black in even
+// games), each with its own search; both sides' positions are recorded, and the Summary's a_* fields measure A
+// (the user's design, 2026-12-08: games between the last two networks measure progress, no separate gate).
+Summary run(const nn::Weights& weights, const Config& cfg, const nn::Weights* weights_b = nullptr);
 
 }  // namespace selfplay

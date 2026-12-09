@@ -1,4 +1,5 @@
 // Usage: selfplay --weights <file> --out <dir> [options]
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -13,6 +14,8 @@ namespace {
 
 const char* const kUsage =
     "usage: selfplay --weights FILE --out DIR [--size 9] [--games 1000] [--workers 8]\n"
+    "  [--weights-b FILE]  games between two networks: --weights (A) and this (B), colors alternating; both sides'\n"
+    "  positions are recorded and the stats give A's margin (a_games, a_margin_sum, a_margin_sq_sum)\n"
     "  [--batch 128] [--full-visits 400] [--cheap-visits 64] [--full-prob 0.25]\n"
     "  [--temperature 0] [--opening-moves 5] [--max-moves-per-point 3] [--seed 1]\n"
     "  [--game-id-offset 0]  added to every game id (remote workers get distinct ranges)\n"
@@ -70,6 +73,11 @@ int main(int argc, char** argv) {
 
   try {
     const std::string weights_path = args["weights"];
+    std::string weights_b_path;  // --weights-b: games between two networks (A = --weights).
+    if (args.count("weights-b")) {
+      weights_b_path = args["weights-b"];
+      args.erase("weights-b");
+    }
     cfg.out_dir = args["out"];
     const std::string stats_path = args.count("stats") ? args["stats"] : "";
     args.erase("weights");
@@ -155,7 +163,9 @@ int main(int argc, char** argv) {
     }
 
     const nn::Weights weights = nn::Weights::load(weights_path);
-    const selfplay::Summary s = selfplay::run(weights, cfg);
+    std::unique_ptr<nn::Weights> weights_b;
+    if (!weights_b_path.empty()) weights_b = std::make_unique<nn::Weights>(nn::Weights::load(weights_b_path));
+    const selfplay::Summary s = selfplay::run(weights, cfg, weights_b.get());
     const double games = s.games ? static_cast<double>(s.games) : 1.0;
     std::printf(
         "done: games=%ld in %.1fs (%.1f/s), evals/s=%.0f, mean moves=%.1f, capped=%.1f%%\n"
@@ -172,11 +182,13 @@ int main(int argc, char** argv) {
                    "\"seconds\": %.3f, \"black_margin_sum\": %ld, \"abs_margin_sum\": %ld, "
                    "\"eye_fills\": %ld, \"atari_eye_fills\": %ld, \"final_neutral\": %ld, "
                    "\"final_atari_stones\": %ld, \"final_boards_with_atari\": %ld, \"branched\": %ld, "
-                   "\"branch_searches\": %ld, \"empty_started\": %ld}\n",
+                   "\"branch_searches\": %ld, \"empty_started\": %ld, \"a_games\": %ld, \"a_margin_sum\": %ld, "
+                   "\"a_margin_sq_sum\": %ld, \"a_black_games\": %ld}\n",
                    s.games, s.moves, s.positions, s.policy_positions, s.capped, s.evals, s.seconds,
                    s.black_margin_sum, s.abs_margin_sum, s.eye_fills, s.atari_eye_fills,
                    s.final_neutral, s.final_atari_stones, s.final_boards_with_atari, s.branched,
-                   s.branch_searches, s.empty_started);
+                   s.branch_searches, s.empty_started, s.a_games, s.a_margin_sum, s.a_margin_sq_sum,
+                   s.a_black_games);
       if (std::fclose(f) != 0) throw std::runtime_error("cannot write " + stats_path);
     }
   } catch (const std::exception& e) {
