@@ -594,7 +594,7 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
   const auto started = std::chrono::steady_clock::now();
   try {
     if (options_.human_scoring) update_dead_stones();
-    double pass_bonus = 0;
+    double pass_bonus = 0, pass_prior = 0;
     if (options_.human_scoring && options_.settled_pass_bonus > 0) {
       int unsettled = 0;
       for (const float o : black_ownership()) {
@@ -606,9 +606,10 @@ Engine::Reply Engine::cmd_genmove(const std::vector<std::string>& args, bool com
       if (settled) {
         const search::Utility u = utility();
         pass_bonus = u.value(options_.settled_pass_bonus, 0.0) - u.value(0.0, 0.0);
+        pass_prior = options_.settled_pass_prior;
       }
     }
-    search_->set_root_pass_bonus(pass_bonus);
+    search_->set_root_pass_bonus(pass_bonus, pass_prior);
     const TimeBudget budget = time_budget(*color);
     int visits = options_.visits;
     if (visits == 0) {

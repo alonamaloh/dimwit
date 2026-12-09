@@ -66,7 +66,10 @@ struct Options {
   // worth more, as people do, instead of playing in its own area (the user's idea, 2026-12-08). 0: off. The search
   // values passing 0.3 to 1 point below a move in its own area in settled positions (self-play never passes early),
   // so 0.1 and 0.3 changed nothing in the user's game and 1 made it pass; a point is also what a dame is worth.
-  double settled_pass_bonus = 1.0;
+  double settled_pass_bonus = 0.3;
+  // With it, the root's pass is searched with at least this prior: the network gives passing almost none (0.0005 in
+  // the user's game), so under a time limit the search rarely reached it (the user's idea, 2026-12-08).
+  double settled_pass_prior = 0.1;
   // Resign after resign_moves of the engine's own moves in a row with its win probability (the search's win
   // prediction, so only when it values wins) below resign_below. 0: off. The CGOS games of all our bots: 10 moves
   // below 0.5% would have resigned 262 lost games and one draw.

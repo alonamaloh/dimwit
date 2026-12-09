@@ -448,8 +448,12 @@ struct ParallelSearch::Impl {
         if (v > 0) q = -child.q.load(std::memory_order_relaxed);
         weight = static_cast<double>(v) + child.pending.load(std::memory_order_relaxed);
       }
-      if (e.move == go::kPass && root_pass_bonus != 0 && &node == &nodes[0]) q += root_pass_bonus;
-      const double score = q + explore * e.prior / (1 + weight);
+      double prior = e.prior;
+      if (e.move == go::kPass && (root_pass_bonus != 0 || root_pass_prior > 0) && &node == &nodes[0]) {
+        q += root_pass_bonus;
+        prior = std::max(prior, root_pass_prior);
+      }
+      const double score = q + explore * prior / (1 + weight);
       if (score > best_score) {
         best_score = score;
         best = i;
@@ -1254,7 +1258,7 @@ struct ParallelSearch::Impl {
   Params params;
   ParallelConfig cfg;
   Utility utility;
-  double root_pass_bonus = 0;  // set_root_pass_bonus.
+  double root_pass_bonus = 0, root_pass_prior = 0;  // set_root_pass_bonus.
   int n, area;
   double root_sigma_prior;
   nn::Symmetries symmetries;
@@ -1329,7 +1333,10 @@ void ParallelSearch::advance(go::Point move) {
   }
 }
 
-void ParallelSearch::set_root_pass_bonus(double bonus) { impl_->root_pass_bonus = bonus; }
+void ParallelSearch::set_root_pass_bonus(double bonus, double prior_floor) {
+  impl_->root_pass_bonus = bonus;
+  impl_->root_pass_prior = prior_floor;
+}
 
 void ParallelSearch::set_utility(const Utility& utility) {
   utility.check();
