@@ -158,6 +158,9 @@ def main():
     parser.add_argument("--smoke", type=int, default=0, help="tests only: at most this many batches per step")
     parser.add_argument("--gpu-fraction", type=float, default=0.75,
                         help="cap on this process's share of GPU memory, leaving room for the play pages' engines")
+    parser.add_argument("--micro-points", type=int, default=256 * 13 * 13,
+                        help="board points per forward/backward part (train.MICRO_BATCH_POINTS); smaller parts need "
+                             "less GPU memory and give the same step")
     args = parser.parse_args()
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -165,6 +168,7 @@ def main():
     if args.gpu_fraction < 1:
         torch.cuda.set_per_process_memory_fraction(args.gpu_fraction)
     T.AMP_DTYPE = torch.bfloat16
+    T.MICRO_BATCH_POINTS = args.micro_points
     steps = json.loads((args.history / "steps.json").read_text())
     sizes = sorted({int(n) for s in steps for n in s["rows"]})
     schedule = Schedule(steps, args.window, args.samples_per_row, args.seed)
