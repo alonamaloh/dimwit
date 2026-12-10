@@ -2,11 +2,13 @@
 
 Computed by the engine's own C++ (the dimwit_race CMake target, a small shared library loaded with ctypes), so
 training and the engine see the same counts. Planes, per chain (written on its stones; empty points 0):
-  0-2 liberties at Manhattan distance 1, 2, 3+ from the nearest enemy stone;
+  0-2 liberties at distance 1, 2, 3+ from the nearest enemy stone (the shortest path through empty points);
   3-5 second-order liberties (empty points next to a liberty, not liberties themselves), same classes;
   6   protected liberties (an enemy stone there would capture nothing and have at most one liberty);
   7   the fewest liberties among the enemy chains touching the chain.
-The network sees each count one-hot for 1, 2, 3 and 4+, plus sqrt(count)/8: ENCODED planes in all.
+The network sees each count one-hot for 1, 2, 3 and 4+, plus log1p(count)/2: ENCODED planes in all.
+(Version 2, 2026-12-10: path distance and log1p; version 1, used by runs/race_replay/race, had Manhattan distance
+and sqrt(count)/8.)
 """
 import ctypes
 import os
@@ -56,5 +58,5 @@ def race_features(raw):
     planes = []
     for k in range(PLANES):
         c = counts[:, k]
-        planes += [c == 1, c == 2, c == 3, c >= 4, c.float().sqrt() / 8]
+        planes += [c == 1, c == 2, c == 3, c >= 4, torch.log1p(c.float()) / 2]
     return torch.stack([p.float() for p in planes], 1)

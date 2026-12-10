@@ -25,8 +25,9 @@ void race_planes(const Board& board, int16_t* out, const uint16_t* symmetry) {
   const int n = board.size(), area = n * n;
   for (int i = 0; i < kRacePlanes * area; ++i) out[i] = 0;
 
-  // Distance class (1, 2, 3 = far) of each point to the nearest stone of each colour, by Manhattan distance.
-  // dist[c][p] for c in {kBlack, kWhite}; only points on the board are used.
+  // Distance class (1, 2, 3 = far) of each empty point to the nearest stone of each colour: the length of the
+  // shortest path to it through empty points (the user's definition, 2026-12-10). 1: next to such a stone;
+  // 2: an empty neighbour is next to one. dist[c][p] for c in {kBlack, kWhite}; only empty points are used.
   std::array<std::array<uint8_t, kNumPoints>, 3> dist;
   for (int c = kBlack; c <= kWhite; ++c) {
     auto& d = dist[c];
@@ -35,17 +36,25 @@ void race_planes(const Board& board, int16_t* out, const uint16_t* symmetry) {
       for (int x = 0; x < n; ++x) {
         const Point p = make_point(x, y);
         if (board.color(p) != kEmpty) continue;
-        uint8_t best = kFar;
-        for (int dy = -2; dy <= 2 && best > 1; ++dy) {
-          for (int dx = -2; dx <= 2; ++dx) {
-            const int m = std::abs(dx) + std::abs(dy);
-            if (m == 0 || m > 2 || m >= best) continue;
-            const int xx = x + dx, yy = y + dy;
-            if (xx < 0 || yy < 0 || xx >= n || yy >= n) continue;
-            if (board.color(make_point(xx, yy)) == c) best = static_cast<uint8_t>(m);
+        for (int dir : kDirs) {
+          if (board.color(static_cast<Point>(p + dir)) == c) {
+            d[p] = 1;
+            break;
           }
         }
-        d[p] = best;
+      }
+    }
+    for (int y = 0; y < n; ++y) {
+      for (int x = 0; x < n; ++x) {
+        const Point p = make_point(x, y);
+        if (board.color(p) != kEmpty || d[p] == 1) continue;
+        for (int dir : kDirs) {
+          const Point q = static_cast<Point>(p + dir);
+          if (board.color(q) == kEmpty && d[q] == 1) {
+            d[p] = 2;
+            break;
+          }
+        }
       }
     }
   }
