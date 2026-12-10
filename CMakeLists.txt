@@ -32,6 +32,8 @@ target_include_directories(go_core PUBLIC src)
 # The ladder reader for Python (python/gonet/ladder.py), so training matches the engine.
 add_library(dimwit_ladder SHARED src/go/board.cpp src/go/ladder.cpp src/tools/ladder_lib.cpp)
 target_include_directories(dimwit_ladder PRIVATE src)
+add_library(dimwit_race SHARED src/go/board.cpp src/go/race.cpp src/tools/race_lib.cpp)
+target_include_directories(dimwit_race PRIVATE src)
 
 add_library(go_nn src/nn/weights.cpp src/nn/cuda_net.cu)
 target_link_libraries(go_nn PUBLIC go_core CUDA::cublas CUDA::cudart)

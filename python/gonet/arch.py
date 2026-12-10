@@ -14,6 +14,8 @@ import torch.nn.functional as F
 from gonet.chain import chain_graph, q_eyeish
 from gonet.ladder import CODES as LADDER_CODES
 from gonet.ladder import ladder_codes
+from gonet.race import ENCODED as RACE_FEATURES
+from gonet.race import race_features
 from gonet.model import NUM_FEATURES, NUM_GLOBAL, encode, pool
 
 RMS_EPS = 1e-6
@@ -34,6 +36,7 @@ class ArchConfig:
     chain_channels: int = 32
     eyeish: bool = False  # Adds the two q_eyeish input planes.
     ladder: bool = False  # Adds the one-hot ladder codes of gonet.ladder (src/go/ladder.h).
+    race: bool = False  # Adds the capturing-race counts of gonet.race (src/go/race.h), after the ladder codes.
     reply_head: bool = False  # Predicts the search distribution of the opponent's next move.
     soft_policy: bool = False  # Training-only head for the search distribution flattened to the power 1/4.
     score_head: bool = False  # Predicts the distribution of the final area margin.
@@ -44,7 +47,7 @@ class ArchConfig:
 
     @property
     def num_features(self):
-        return NUM_FEATURES + 2 * self.eyeish + LADDER_CODES * self.ladder
+        return NUM_FEATURES + 2 * self.eyeish + LADDER_CODES * self.ladder + RACE_FEATURES * self.race
 
     @property
     def activation(self):
@@ -237,6 +240,8 @@ class ArchNet(nn.Module):
             features = torch.cat([features, q_eyeish(stone).to(features.dtype)], 1)
         if self.cfg.ladder:
             features = torch.cat([features, ladder_features(raw).to(features.dtype)], 1)
+        if self.cfg.race:
+            features = torch.cat([features, race_features(raw).to(features.dtype)], 1)
         graph = chain_graph(stone) if self.chains else None
         x = self.stem(features) + self.stem_global(glob)[:, :, None, None]
         for i, block in enumerate(self.blocks):
@@ -455,3 +460,6 @@ for _name, _cfg in list(VARIANTS.items()):
         VARIANTS[_name + "_ladder_soft"] = replace(_cfg, ladder=True, soft_policy=True)
         # Margins up to 19x19, for runs on boards larger than 9x9. Only the score head differs.
         VARIANTS[_name + "_ladder_soft_m361"] = replace(_cfg, ladder=True, soft_policy=True, max_margin=361)
+        # The capturing-race counts on top (an experiment, 2026-12-10; the engine does not read them yet).
+        VARIANTS[_name + "_ladder_soft_m361_race"] = replace(_cfg, ladder=True, soft_policy=True, max_margin=361,
+                                                             race=True)
