@@ -156,10 +156,14 @@ def main():
     parser.add_argument("--eval-rows", type=int, default=4000, help="rows of the general test set logged per save")
     parser.add_argument("--sets", type=Path, default=ROOT / "runs" / "race_replay" / "sets")
     parser.add_argument("--smoke", type=int, default=0, help="tests only: at most this many batches per step")
+    parser.add_argument("--gpu-fraction", type=float, default=0.75,
+                        help="cap on this process's share of GPU memory, leaving room for the play pages' engines")
     args = parser.parse_args()
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     device = "cuda"
+    if args.gpu_fraction < 1:
+        torch.cuda.set_per_process_memory_fraction(args.gpu_fraction)
     T.AMP_DTYPE = torch.bfloat16
     steps = json.loads((args.history / "steps.json").read_text())
     sizes = sorted({int(n) for s in steps for n in s["rows"]})
