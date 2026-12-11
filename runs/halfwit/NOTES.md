@@ -119,3 +119,5 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (running sum since gen 1, measured gens only: +9.76 +/- 5.51)
 - (third start) gen 27 net 28: 19x19 1200 games, newest vs previous +0.74 +/- 0.99 (800 games); mean +0.74 +/- 0.99 accepted, 99.0 min
   (running sum since gen 1, measured gens only: +10.50 +/- 5.60) PLAN (the user, 2026-12-11): after gen 30, pause the ladder (STOP) and play a 200-game K=20 match, generation 30 (net19_00030) against generation 0 (deploy/cgos/net19_halfwit0_k20.bin, the CGOS bot), 30 s per side sudden death with a lenient referee (30 s grace; the user: measure the networks, not time management), CGOS engine settings (build-next/gtp, --win-weight 20, resignation as on CGOS, --clock-reserve 10), 100 random 5-move openings with colors swapped; firstpc keeps playing ladder games.
+- (third start) gen 28 net 29: 19x19 1400 games, newest vs previous -1.41 +/- 1.26 (600 games); mean -1.41 +/- 1.26 accepted, 76.3 min
+  (running sum since gen 1, measured gens only: +9.09 +/- 5.74)
