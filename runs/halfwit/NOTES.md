@@ -99,3 +99,5 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (running sum since gen 1: +6.97 +/- 3.97, unchanged: gens 14-16 have no measurement.) BACKLOG: the work server keeps workers busy past a task's target, so through the ~10 h pause firstpc kept playing gen-14 jobs (net19_00014) — about 4400 games. Gens 14, 15, 16 and most of 17 were trained on that backlog instead of the current net's games, with no local newest-vs-previous games. Kept (net 14 was the best net and its games are normal self-play); the gen-20 check vs gen 10 will show whether it cost anything. Next pause: also stop or retarget the remote self-play task.
 - (third start) gen 17 net 18: 19x19 1200 games, newest vs previous -1.16 +/- 1.41 (400 games); mean -1.16 +/- 1.41 accepted, 50.9 min
   (running sum since gen 1, measured gens only: +5.81 +/- 4.21) — the last of the gen-14 backlog (800 games); fresh self-play from gen 18.
+- (third start) gen 18 net 19: 19x19 1200 games, newest vs previous +0.07 +/- 1.02 (800 games); mean +0.07 +/- 1.02 accepted, 98.4 min
+  (running sum since gen 1, measured gens only: +5.88 +/- 4.33) — first generation back on fresh self-play.
