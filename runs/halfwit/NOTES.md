@@ -1,0 +1,99 @@
+# Halfwit: the dedicated 19x19 ladder
+
+Started 2026-12-09 03:20 (the user's design, 2026-12-08). Generation 0 = the combined ladder's (runs/mixed) network
+after its generation 123 (init_from_mixed_gen123.pt), exported as nets/net19_00000.bin with a win head (CGOS
+halfwit-19-0). Seeded with runs/mixed's 19x19 games (runs/halfwit_seed19: links to runs/mixed/data19 and swings19,
+row counts in metrics.jsonl, rows_total in latest.pt). Settings in run.sh: 1200 19x19 games per generation (remote
+first, local 200-game chunks for the rest), no gates (every candidate kept), each generation's games between the
+newest and the previous network (selfplay --weights-b; local only until the workers are rebuilt), checkpoints/ per
+generation. Work server and token shared with runs/mixed (work -> ../mixed/work).
+
+Context at the switch: the combined ladder's gen-122 checks: 13x13 +0.65 +/- 0.32 vs gen 112; 19x19 -0.04 +/- 2.15
+vs gen 112 (after +8.80 and +7.89 in the two checks before).
+
+- 03:20 Loaded 593,665 seed rows from 8 generations (window 523,738). net19_00000.bin exported; work task
+  posted for generation 0. Gen 0: 400 remote games ready (the combined ladder's last task), playing chunks here.
+- 03:30 deploy/cgos/net19_halfwit0_k20.bin = nets/net19_00000.bin (K=20 checked), committed and pushed for the user's halfwit-19-0 bot.
+- gen 0 net 1: , 19x19 1200 games, newest vs previous (no previous); mean +0.00 +/- 0.00 accepted, 49.1 min
+- 04:10 Gen 1 failed at its start: build/selfplay lacked --weights-b (only build-next had it). Installed build-next/selfplay into build/ (old: build/selfplay.orig-weightsb) and restarted runs/halfwit/run.sh. checkpoints/gen_00000.pt was written.
+- gen 1 net 2: , 19x19 1200 games, newest vs previous +1.06 +/- 1.53 (400 games); mean +1.06 +/- 1.53 accepted, 53.3 min
+  (first newest-vs-previous measurement: gen 1 vs gen 0, from this machine's 400 games; remote games single-network)
+- 06:17 USER: both play pages on halfwit-0: 19x19 runs/play/halfwit0/net19_halfwit0.bin (= runs/halfwit/nets/net19_00000.bin), 13x13 net13_halfwit0.bin (= runs/mixed/nets/net13_00124.bin, same weights); 9x9 unchanged (user's gen 108, John's gen 98). Games restored by the pages.
+- gen 2 net 3: , 19x19 1200 games, newest vs previous +0.32 +/- 1.45 (400 games); mean +0.32 +/- 1.45 accepted, 52.3 min
+- 06:28 9x9 for the pages: gen 108 (net9_00109) vs c0 (net9_c0_k20) +0.39 +/- 0.17 (801-799), 1600 games at check conditions: gen 108 stays.
+- 06:38 9x9: gen 108 vs net9_00000 (the combined ladder's gen-0 export) +0.20 +/- 0.18 (793-806-1). With c0 (+0.39 +/- 0.17): gen 108 is at least as good at 9x9 as the start; keep it.
+- 06:56 9x9 (user's question): halfwit-0 (runs/play/halfwit0/net9_halfwit0.bin) vs gen 108 (net9_00109): -0.32 +/- 0.20 (775-824-1), 1600 games. Halfwit-0 slightly weaker at 9x9 after 15 generations without 9x9 training; gen 108 stays for 9x9.
+- gen 3 net 4: , 19x19 1200 games, newest vs previous -2.91 +/- 1.48 (400 games); mean -2.91 +/- 1.48 accepted, 69.1 min
+  (69.1 min: the 9x9 matches shared the GPU; running sum of newest-vs-previous since gen 1: -1.5 +/- 2.6)
+- gen 4 net 5: , 19x19 1400 games, newest vs previous +0.20 +/- 1.11 (600 games); mean +0.20 +/- 1.11 accepted, 76.1 min
+  (76.1 min with one worker; running sum since gen 1: -1.3 +/- 2.8)
+- 08:35 Progress page: Halfwit section added (https://claude.ai/artifact/2GmwbZTkLxLZLxyhm8K3op; collection data/mixed/halfwit, docs hNNNNN from runs/halfwit/page_rows.py; calc halfwit_chain; charts c_hw_chain, c_hw_vs; table t_halfwit). Rows for gens 0-4 written. Update it each generation.
+- 08:37 USER wants a separate page: Halfwit Ladder, https://claude.ai/artifact/8uEcAi7ZAcJHbMYFEH9J8L (Data type; dataset 'halfwit' = saved rows data/halfwit/generations, docs hNNNNN from runs/halfwit/page_rows.py; calcs halfwit_chain, halfwit_games). Removed the short-lived Halfwit section from the combined page (back to its previous text).
+- 10:01 USER: 10-generation check as self-play games that train (--check-games 400; commit 976314a). STOP set; restart.sh restarts after gen 5.
+- gen 5 net 6: , 19x19 1200 games, newest vs previous +0.78 +/- 0.98 (800 games); mean +0.78 +/- 0.98 accepted, 100.5 min
+  (100.5 min: one worker, 800 local games; running sum since gen 1: -0.5 +/- 2.9)
+- gen 6 net 7: 19x19 1200 games, newest vs previous +0.73 +/- 1.01 (800 games); mean +0.73 +/- 1.01 accepted, 100.6 min
+  (running sum since gen 1: +0.3 +/- 3.1)
+- gen 7 net 8: 19x19 1200 games, newest vs previous -1.42 +/- 1.37 (400 games); mean -1.42 +/- 1.37 accepted, 53.9 min
+  (400 local + 800 from firstpc; running sum since gen 1: -1.2 +/- 3.4)
+- gen 8 net 9: 19x19 1200 games, newest vs previous +0.54 +/- 0.90 (800 games); mean +0.54 +/- 0.90 accepted, 101.8 min
+  (running sum since gen 1: -0.7 +/- 3.5)
+- gen 9 net 10: 19x19 1200 games, newest vs previous -0.14 +/- 1.00 (800 games); mean -0.14 +/- 1.00 accepted, 101.3 min
+  (running sum since gen 1: -0.8 +/- 3.7)
+- 16:53 gen 10 CHECK (self-play, 400 games, net19_00010 vs net19_00000): -6.54 +/- 1.89 — newest LOSES to generation 0 by 3.5 SE. Chain of newest-vs-previous through gen 9: -0.8 +/- 3.7 (consistent with a decline). Gen 10 had no newest-vs-previous games (firstpc's 800 covered the rest). Told the user; no rewind without their word.
+- gen 10 net 11: 19x19 check vs generation 0: -6.54 +/- 1.89 (400 games), 19x19 1200 games, newest vs previous (no previous); mean +0.00 +/- 0.00 accepted, 54.9 min
+
+## Rewind (2026-12-09 17:20, the user's word)
+- First attempt kept as runs/halfwit_try1 (gens 0-10; check gen 10 vs 0: -6.54 +/- 1.89, 400 games). Stopped mid gen 11.
+- Fresh runs/halfwit from the same generation 0 (init_from_mixed_gen123.pt, seed runs/halfwit_seed19) with one change:
+  opening temperature 0.8 -> 0.3 and empty-board games 0.5 -> 0.25 (--temperature-moves 20 unchanged).
+- Code (mixed_ladder): remote jobs from a later generation than the current one are dropped (old attempt's firstpc
+  job, generation 11); served files are re-copied when their content changes (net19_00001.bin etc. reuse names).
+- Cleared work/ready/selfplay19; renamed the old attempt's surprise-cache files to runs__halfwit_try1__*.
+- Next check at generation 10 (vs generation 0).
+- 17:50 USER suspects the training window (7-8 generations, ~530k rows). Evidence: the 0.5/0.8 openings ran in the
+  combined ladder from its gen 95 while 19x19 still improved. Stopped the near-greedy run after 200 games of gen 0
+  (kept as runs/halfwit_try2_aborted). USER chose "window only", "30 or 40 generations": restart from generation 0
+  with the first attempt's openings (0.5 / 0.8) and a 2.9M-row window (~40 generations; all 2.4M existing 19x19 rows
+  at the start). Check at generation 10 vs generation 0.
+- 18:26 USER: generation 0's games don't depend on the window — reuse them. Stopped, copied runs/halfwit_try1/data19/gen_00000 (1200 games, same network; only the win-scale calibration differs, 5.517 vs 5.541), restarting.
+- 18:30 USER: keep all of the first attempt's games. runs/halfwit_seed19b = links to runs/mixed/data19 gens 43-123 plus
+  runs/halfwit_try1/data19 gens 1-10 as seed gens 124-133 (740,514 rows); metrics.jsonl and latest.pt (rows_total
+  3,138,010) to match; run.sh --seed-run 19:runs/halfwit_seed19b:133. The 2.9M window now holds try1's games and
+  drops the oldest combined-ladder generations.
+- 18:55 firstpc's job taken 17:51 (during the near-greedy run: --empty-fraction 0.25 --opening-temperature 0.3, tagged generation 0) arrived 18:52; moved out of work/ready to runs/halfwit_try2_aborted/remote_jobs before the ladder used it. Current task: generation 1, first-attempt openings.
+- (third start) gen 1 net 2: 19x19 1200 games, newest vs previous -0.14 +/- 0.96 (800 games); mean -0.14 +/- 0.96 accepted, 99.1 min
+  (running sum since gen 1: -0.14 +/- 0.96)
+- (third start) gen 2 net 3: 19x19 1200 games, newest vs previous +1.02 +/- 0.93 (800 games); mean +1.02 +/- 0.93 accepted, 100.4 min
+  (running sum since gen 1: +0.88 +/- 1.33)
+- (third start) gen 3 net 4: 19x19 1400 games, newest vs previous +0.71 +/- 1.11 (600 games); mean +0.71 +/- 1.11 accepted, 81.1 min
+  (running sum since gen 1: +1.59 +/- 1.73)
+- (third start) gen 4 net 5: 19x19 1200 games, newest vs previous +1.52 +/- 0.94 (800 games); mean +1.52 +/- 0.94 accepted, 100.6 min
+  (running sum since gen 1: +3.11 +/- 1.97)
+- (third start) gen 5 net 6: 19x19 1200 games, newest vs previous +1.14 +/- 0.96 (800 games); mean +1.14 +/- 0.96 accepted, 100.0 min
+  (running sum since gen 1: +4.25 +/- 2.19)
+- (third start) gen 6 net 7: 19x19 1200 games, newest vs previous +2.19 +/- 1.35 (400 games); mean +2.19 +/- 1.35 accepted, 52.1 min
+  (running sum since gen 1: +6.45 +/- 2.57)
+- (third start) gen 7 net 8: 19x19 1200 games, newest vs previous -0.14 +/- 0.97 (800 games); mean -0.14 +/- 0.97 accepted, 100.3 min
+  (running sum since gen 1: +6.31 +/- 2.75)
+- (third start) gen 8 net 9: 19x19 1200 games, newest vs previous -1.06 +/- 0.94 (800 games); mean -1.06 +/- 0.94 accepted, 99.2 min
+  (running sum since gen 1: +5.25 +/- 2.91)
+- (third start) gen 9 net 10: 19x19 1200 games, newest vs previous -2.37 +/- 1.23 (400 games); mean -2.37 +/- 1.23 accepted, 51.4 min
+  (running sum since gen 1: +2.88 +/- 3.16)
+- (third start) gen 10 net 11: 19x19 check vs generation 0: +4.69 +/- 1.54 (400 games), 19x19 1200 games, newest vs previous +0.41 +/- 1.45 (400 games); mean +0.41 +/- 1.45 accepted, 98.1 min
+  (running sum since gen 1: +3.30 +/- 3.47) — 10-GENERATION CHECK vs generation 0: +4.69 +/- 1.54 (400 games), against the first attempt's -6.54 +/- 1.89 with the short window: the 40-generation window works (difference +11.2 +/- 2.4).
+- (third start) gen 11 net 12: 19x19 1200 games, newest vs previous +0.70 +/- 0.92 (800 games); mean +0.70 +/- 0.92 accepted, 96.4 min
+  (running sum since gen 1: +4.00 +/- 3.59)
+- 11:24 USER: run the capturing-race input experiment. STOP set; runs/race_replay/run_all.sh pauses Halfwit after gen 12, replays (sanity: 1 gen without planes; then generations 0-10 with the race planes, python/tools/race_replay.py), evaluates on fixed sets (python/tools/race_eval.py; runs/race_replay/sets), then restarts Halfwit.
+- (third start) gen 12 net 13: 19x19 1400 games, newest vs previous +0.52 +/- 1.06 (600 games); mean +0.52 +/- 1.06 accepted, 75.3 min
+  (running sum since gen 1: +4.52 +/- 3.74)
+- 13:48 Race-plane replay (grafted at zero, lr 0.002): no effect at gen 10 (race_own -0.0003 +/- 0.0002, cgos_own +0.019 +/- 0.014, general unchanged); the new stem weights reached only ~3% of the old ones' size. USER: train from scratch instead (Halfwit paused ~12-13 h), race counts only, 13x13 included, Manhattan -> path distance through empty points (race v2, also log1p/2 for the continuous plane). History: python/tools/build_history.py -> runs/history (combined ladder 13x13 gens 0-123 + 19x19 43-123, halfwit_try1 1-10, halfwit 0-13). Trainer python/tools/scratch_train.py (in order, window 2.9M per size, 4 samples/row, cosine 0.02->0.001, identical batches and shared initial weights for both networks). runs/scratch/run_all.sh: waits for Halfwit to stop after gen 13 (STOP set), trains race0 then race1, evaluates (race_eval sets), restarts Halfwit.
+- (third start) gen 13 net 14: 19x19 1200 games, newest vs previous +2.44 +/- 1.33 (400 games); mean +2.44 +/- 1.33 accepted, 52.2 min
+  (running sum since gen 1: +6.97 +/- 3.97) — then paused for the from-scratch race experiment.
+- 14:31 Training started 14:19; the GPU filled up completely (a page starting a new engine would have failed), so restarted at 14:30 from step 10 with a 75% GPU-memory cap (commit above). Driver note: unattended upgrades replaced the NVIDIA 595.99 userland with 595.112 at 06:04 today; the kernel module is still 595.99 until a reboot, so nvidia-smi fails (NVML mismatch), but CUDA works (PyTorch and new contexts OK). Tell the user; a reboot fixes it — only when nothing is training.
+- 14:53 MISTAKE: with the 75% cap both trainers ran out of GPU memory at once, and run_all.sh (no set -e) went on to restart Halfwit at 14:30 (gen 14 began). Stopped Halfwit at ~14:57 (gen 14's local games lost, STOP set again), halved the micro-batch (peak 5.6 GB), made run_all.sh stop on any failure, restarted it ~15:00; race0 resumes at step 10.
+- 2026-12-11 00:54 From-scratch race experiment finished (race planes failed the rule: race_own -0.0012 +/- 0.0020, cgos_own +0.008 +/- 0.024, general KL +0.0065 +/- 0.0026 worse; Halfwit gen 13 far ahead of both from-scratch nets, general KL 0.490 vs 0.634). run_all.sh removed STOP and restarted Halfwit at gen 14.
+- (third start) gen 14 net 15: 19x19 1200 games, all remote, no newest-vs-previous games; accepted, 5.5 min
+- (third start) gen 15 net 16: 19x19 1200 games, all remote, no newest-vs-previous games; accepted, 5.4 min
+- (third start) gen 16 net 17: 19x19 1200 games, all remote, no newest-vs-previous games; accepted, 5.4 min
+  (running sum since gen 1: +6.97 +/- 3.97, unchanged: gens 14-16 have no measurement.) BACKLOG: the work server keeps workers busy past a task's target, so through the ~10 h pause firstpc kept playing gen-14 jobs (net19_00014) — about 4400 games. Gens 14, 15, 16 and most of 17 were trained on that backlog instead of the current net's games, with no local newest-vs-previous games. Kept (net 14 was the best net and its games are normal self-play); the gen-20 check vs gen 10 will show whether it cost anything. Next pause: also stop or retarget the remote self-play task.
