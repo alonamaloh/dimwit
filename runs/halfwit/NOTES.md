@@ -113,3 +113,5 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (running sum since gen 1, measured gens only: +5.95 +/- 5.11) No further drop after gen 22's -3.15.
 - (third start) gen 24 net 25: 19x19 1200 games, newest vs previous +0.55 +/- 1.10 (800 games); mean +0.55 +/- 1.10 accepted, 96.7 min
   (running sum since gen 1, measured gens only: +6.50 +/- 5.23)
+- (third start) gen 25 net 26: 19x19 1200 games, newest vs previous +2.21 +/- 1.42 (400 games); mean +2.21 +/- 1.42 accepted, 51.6 min
+  (running sum since gen 1, measured gens only: +8.71 +/- 5.42)
