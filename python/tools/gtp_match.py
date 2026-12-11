@@ -3,7 +3,15 @@
 
 Only the engine to move is searching, so each gets the whole GPU on its turn.
 Each random opening is played twice with colors swapped. The result is the mean
-Tromp-Taylor margin per game for engine A, with its standard error over pairs.
+Tromp-Taylor margin per game for engine A, with its standard error over pairs, and A's
+win rate as Elo, with its standard error over pairs.
+
+With --main-time S each side has S seconds for the whole game (sudden death): the engines
+get time_settings and, before each genmove, time_left from this controller's own clock,
+and a side whose genmove takes it more than --time-grace seconds past zero loses on time. A
+lenient grace measures the networks rather than time management at tight controls (the user,
+2026-12-11): past zero an engine is told it has 0 seconds and plays at its fastest. Overtime
+used is reported.
 """
 import argparse
 import json
@@ -69,10 +77,17 @@ def make_opening(engine, size, moves, rng):
     return opening
 
 
-def play_game(black, white, opening, size, scorer=None):
-    """Returns (Black's margin, plies, finished by passes or resignation, resigned)."""
+def play_game(black, white, opening, size, scorer=None, main_time=0, outcome=None, grace=0.0):
+    """Returns (Black's margin, plies, finished by passes or resignation, resigned). With main_time, each side's
+    clock starts at main_time seconds; outcome (a dict) gets "time_loss" (the color that lost on time, or None) and
+    "disagreements" (1 when the engines' final scores differ; Black's engine's score is used)."""
+    outcome = {} if outcome is None else outcome
+    outcome.update(time_loss=None, disagreements=0, overtime={"B": 0.0, "W": 0.0})
+    left = {"B": float(main_time), "W": float(main_time)}
     for engine in (black, white):
         engine.ask("clear_board")
+        if main_time > 0:
+            engine.ask(f"time_settings {main_time:g} 0 0")
         for i, vertex in enumerate(opening):
             engine.ask(f"play {'B' if i % 2 == 0 else 'W'} {vertex}")
     passes = 0
@@ -81,7 +96,17 @@ def play_game(black, white, opening, size, scorer=None):
     while passes < 2 and ply < limit:
         color = "B" if ply % 2 == 0 else "W"
         mover, other = (black, white) if color == "B" else (white, black)
+        if main_time > 0:
+            mover.ask(f"time_left {color} {max(0, int(left[color]))} 0")
+        t0 = time.time()
         move = mover.ask(f"genmove {color}")
+        if main_time > 0:
+            left[color] -= time.time() - t0
+            outcome["overtime"][color] = max(0.0, -left[color])
+            if left[color] < -grace:
+                # Loses on time: a win by the smallest margin for the other side, as a resignation.
+                outcome["time_loss"] = color
+                return (-1.0 if color == "B" else 1.0), ply, True, False
         if move.lower() == "resign":
             # Counts as a win by the smallest margin, since no final board exists.
             return (-1.0 if color == "B" else 1.0), ply, True, True
@@ -92,8 +117,20 @@ def play_game(black, white, opening, size, scorer=None):
         return black_margin(scorer.ask("final_score")), ply, passes == 2, False
     score_black, score_white = black.ask("final_score"), white.ask("final_score")
     if score_black != score_white:
-        raise RuntimeError(f"engines disagree on the score: {score_black} and {score_white}")
+        if main_time <= 0:
+            raise RuntimeError(f"engines disagree on the score: {score_black} and {score_white}")
+        print(f"engines disagree on the score: {score_black} and {score_white}; using Black's", flush=True)
+        outcome["disagreements"] = 1
     return black_margin(score_black), ply, passes == 2, False
+
+
+def elo(rates):
+    """Elo of A's mean score over pairs (draws half), and its standard error over pairs (delta method)."""
+    n = len(rates)
+    p = sum(rates) / n
+    se = math.sqrt(sum((x - p) ** 2 for x in rates) / max(n - 1, 1) / n)
+    q = min(max(p, 0.5 / (2 * n)), 1 - 0.5 / (2 * n))  # Finite at 0% or 100%.
+    return 400 * math.log10(q / (1 - q)), 400 / math.log(10) / (q * (1 - q)) * se
 
 
 def main():
@@ -108,6 +145,10 @@ def main():
     parser.add_argument("--score-with-a", action="store_true",
                         help="use only engine A's final_score, for opponents that judge dead stones")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--main-time", type=float, default=0,
+                        help="seconds per side for the whole game (sudden death); 0: no clock")
+    parser.add_argument("--time-grace", type=float, default=0,
+                        help="with --main-time: seconds past zero a side may use before it loses on time")
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
 
@@ -117,6 +158,8 @@ def main():
     pair_rates = []  # A's win rate in each pair, with draws as half a win.
     pair_means, wins, losses, draws, plies, capped, resigned = [], 0, 0, 0, 0, 0, 0
     black_wins_a = white_wins_a = 0
+    time_losses_a = time_losses_b = disagreements = 0
+    overtime_a, overtime_b = [], []  # Seconds past zero, per game.
     try:
         for engine in (a, b):
             engine.ask(f"boardsize {args.size}")
@@ -126,8 +169,18 @@ def main():
             margins = []
             for a_is_black in (True, False):
                 black, white = (a, b) if a_is_black else (b, a)
+                outcome = {}
                 margin, ply, finished, resign = play_game(black, white, opening, args.size,
-                                                          a if args.score_with_a else None)
+                                                          a if args.score_with_a else None, args.main_time, outcome,
+                                                          args.time_grace)
+                a_color = "B" if a_is_black else "W"
+                overtime_a.append(outcome["overtime"][a_color])
+                overtime_b.append(outcome["overtime"]["W" if a_is_black else "B"])
+                if outcome["time_loss"]:
+                    a_lost = (outcome["time_loss"] == "B") == a_is_black
+                    time_losses_a += a_lost
+                    time_losses_b += not a_lost
+                disagreements += outcome["disagreements"]
                 margin = margin if a_is_black else -margin
                 resigned += resign
                 black_wins_a += a_is_black and margin > 0
@@ -144,8 +197,12 @@ def main():
                 count = len(pair_means)
                 mean = sum(pair_means) / count
                 se = math.sqrt(sum((x - mean) ** 2 for x in pair_means) / max(count - 1, 1) / count)
+                e, e_se = elo(pair_rates)
                 print(f"{args.label}: {count} pairs, {mean:+.2f} +/- {se:.2f} points per game, "
-                      f"W-L-D {wins}-{losses}-{draws}, {(time.time() - started) / 60:.1f} min",
+                      f"W-L-D {wins}-{losses}-{draws}, Elo {e:+.0f} +/- {e_se:.0f}, "
+                      f"lost on time A {time_losses_a} B {time_losses_b}, games in overtime A "
+                      f"{sum(x > 0 for x in overtime_a)} B {sum(x > 0 for x in overtime_b)}, "
+                      f"{(time.time() - started) / 60:.1f} min",
                       flush=True)
     finally:
         a.close()
@@ -158,6 +215,9 @@ def main():
               "wins_a": wins, "wins_b": losses, "draws": draws, "mean_plies": plies / (2 * count),
               "capped": capped, "resigned": resigned, "wins_a_as_black": black_wins_a,
               "wins_a_as_white": white_wins_a, "pair_margins": pair_means, "pair_win_rates": pair_rates,
+              "elo_a": elo(pair_rates)[0], "elo_se": elo(pair_rates)[1], "main_time": args.main_time,
+              "time_losses_a": time_losses_a, "time_losses_b": time_losses_b,
+              "time_grace": args.time_grace, "overtime_a": overtime_a, "overtime_b": overtime_b, "score_disagreements": disagreements,
               "minutes": (time.time() - started) / 60}
     if args.json:
         with open(args.json, "a") as f:
