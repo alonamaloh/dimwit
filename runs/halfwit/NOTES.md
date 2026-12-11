@@ -111,3 +111,5 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (running sum since gen 1, measured gens only: +4.87 +/- 5.01) -2.3 SE, the largest drop of the third start so far; no gates, so kept. Watch gen 23; one of ~20 measured gens past 2 SE is about what chance gives.
 - (third start) gen 23 net 24: 19x19 1200 games, newest vs previous +1.08 +/- 1.00 (800 games); mean +1.08 +/- 1.00 accepted, 97.8 min
   (running sum since gen 1, measured gens only: +5.95 +/- 5.11) No further drop after gen 22's -3.15.
+- (third start) gen 24 net 25: 19x19 1200 games, newest vs previous +0.55 +/- 1.10 (800 games); mean +0.55 +/- 1.10 accepted, 96.7 min
+  (running sum since gen 1, measured gens only: +6.50 +/- 5.23)
