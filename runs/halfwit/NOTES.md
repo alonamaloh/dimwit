@@ -115,3 +115,5 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (running sum since gen 1, measured gens only: +6.50 +/- 5.23)
 - (third start) gen 25 net 26: 19x19 1200 games, newest vs previous +2.21 +/- 1.42 (400 games); mean +2.21 +/- 1.42 accepted, 51.6 min
   (running sum since gen 1, measured gens only: +8.71 +/- 5.42)
+- (third start) gen 26 net 27: 19x19 1200 games, newest vs previous +1.05 +/- 1.00 (800 games); mean +1.05 +/- 1.00 accepted, 97.8 min
+  (running sum since gen 1, measured gens only: +9.76 +/- 5.51)
