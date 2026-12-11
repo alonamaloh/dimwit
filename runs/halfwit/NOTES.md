@@ -101,3 +101,5 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (running sum since gen 1, measured gens only: +5.81 +/- 4.21) — the last of the gen-14 backlog (800 games); fresh self-play from gen 18.
 - (third start) gen 18 net 19: 19x19 1200 games, newest vs previous +0.07 +/- 1.02 (800 games); mean +0.07 +/- 1.02 accepted, 98.4 min
   (running sum since gen 1, measured gens only: +5.88 +/- 4.33) — first generation back on fresh self-play.
+- (third start) gen 19 net 20: 19x19 1400 games, newest vs previous +1.67 +/- 1.23 (600 games); mean +1.67 +/- 1.23 accepted, 75.2 min
+  (running sum since gen 1, measured gens only: +7.55 +/- 4.50)
