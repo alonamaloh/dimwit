@@ -12,6 +12,11 @@ and a side whose genmove takes it more than --time-grace seconds past zero loses
 lenient grace measures the networks rather than time management at tight controls (the user,
 2026-12-11): past zero an engine is told it has 0 seconds and plays at its fastest. Overtime
 used is reported.
+
+With --human-scoring (engines started with --human-scoring 1), games end as on the play pages:
+the engines pass when people would, and after two passes the game is scored with the stones the
+network judges dead removed. If the two engines' scores differ, that is a dispute, handled as
+the page handles one: the two passes are taken back and play goes on under Tromp-Taylor rules.
 """
 import argparse
 import json
@@ -77,14 +82,17 @@ def make_opening(engine, size, moves, rng):
     return opening
 
 
-def play_game(black, white, opening, size, scorer=None, main_time=0, outcome=None, grace=0.0):
+def play_game(black, white, opening, size, scorer=None, main_time=0, outcome=None, grace=0.0, human_scoring=False):
     """Returns (Black's margin, plies, finished by passes or resignation, resigned). With main_time, each side's
     clock starts at main_time seconds; outcome (a dict) gets "time_loss" (the color that lost on time, or None) and
     "disagreements" (1 when the engines' final scores differ; Black's engine's score is used)."""
     outcome = {} if outcome is None else outcome
-    outcome.update(time_loss=None, disagreements=0, overtime={"B": 0.0, "W": 0.0})
+    outcome.update(time_loss=None, disagreements=0, overtime={"B": 0.0, "W": 0.0}, disputes=0)
+    strict = False
     left = {"B": float(main_time), "W": float(main_time)}
     for engine in (black, white):
+        if human_scoring:
+            engine.ask("dimwit-human_scoring on")
         engine.ask("clear_board")
         if main_time > 0:
             engine.ask(f"time_settings {main_time:g} 0 0")
@@ -93,7 +101,22 @@ def play_game(black, white, opening, size, scorer=None, main_time=0, outcome=Non
     passes = 0
     ply = len(opening)
     limit = 3 * size * size
-    while passes < 2 and ply < limit:
+    while ply < limit:
+        if passes >= 2:
+            if not human_scoring or strict or scorer is not None:
+                break
+            score_black, score_white = black.ask("final_score"), white.ask("final_score")
+            if score_black == score_white:
+                break
+            # A dispute: take the two passes back and play on under Tromp-Taylor rules.
+            outcome["disputes"] += 1
+            strict = True
+            for engine in (black, white):
+                engine.ask("dimwit-human_scoring off")
+                engine.ask("undo")
+                engine.ask("undo")
+            ply -= 2
+            passes = 0
         color = "B" if ply % 2 == 0 else "W"
         mover, other = (black, white) if color == "B" else (white, black)
         if main_time > 0:
@@ -149,6 +172,8 @@ def main():
                         help="seconds per side for the whole game (sudden death); 0: no clock")
     parser.add_argument("--time-grace", type=float, default=0,
                         help="with --main-time: seconds past zero a side may use before it loses on time")
+    parser.add_argument("--human-scoring", action="store_true",
+                        help="the play pages' game end (start the engines with --human-scoring 1); disputes as there")
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
 
@@ -158,7 +183,7 @@ def main():
     pair_rates = []  # A's win rate in each pair, with draws as half a win.
     pair_means, wins, losses, draws, plies, capped, resigned = [], 0, 0, 0, 0, 0, 0
     black_wins_a = white_wins_a = 0
-    time_losses_a = time_losses_b = disagreements = 0
+    time_losses_a = time_losses_b = disagreements = disputes = 0
     overtime_a, overtime_b = [], []  # Seconds past zero, per game.
     try:
         for engine in (a, b):
@@ -172,7 +197,8 @@ def main():
                 outcome = {}
                 margin, ply, finished, resign = play_game(black, white, opening, args.size,
                                                           a if args.score_with_a else None, args.main_time, outcome,
-                                                          args.time_grace)
+                                                          args.time_grace, args.human_scoring)
+                disputes += outcome["disputes"]
                 a_color = "B" if a_is_black else "W"
                 overtime_a.append(outcome["overtime"][a_color])
                 overtime_b.append(outcome["overtime"]["W" if a_is_black else "B"])
@@ -217,7 +243,7 @@ def main():
               "wins_a_as_white": white_wins_a, "pair_margins": pair_means, "pair_win_rates": pair_rates,
               "elo_a": elo(pair_rates)[0], "elo_se": elo(pair_rates)[1], "main_time": args.main_time,
               "time_losses_a": time_losses_a, "time_losses_b": time_losses_b,
-              "time_grace": args.time_grace, "overtime_a": overtime_a, "overtime_b": overtime_b, "score_disagreements": disagreements,
+              "time_grace": args.time_grace, "overtime_a": overtime_a, "overtime_b": overtime_b, "score_disagreements": disagreements, "disputes": disputes, "human_scoring": args.human_scoring,
               "minutes": (time.time() - started) / 60}
     if args.json:
         with open(args.json, "a") as f:
