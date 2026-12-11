@@ -103,3 +103,5 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (running sum since gen 1, measured gens only: +5.88 +/- 4.33) — first generation back on fresh self-play.
 - (third start) gen 19 net 20: 19x19 1400 games, newest vs previous +1.67 +/- 1.23 (600 games); mean +1.67 +/- 1.23 accepted, 75.2 min
   (running sum since gen 1, measured gens only: +7.55 +/- 4.50)
+- (third start) gen 20 net 21: 19x19 check vs generation 10: +3.33 +/- 1.59 (400 games), 19x19 1200 games, newest vs previous -0.10 +/- 1.43 (400 games); mean -0.10 +/- 1.43 accepted, 98.9 min
+  (running sum since gen 1, measured gens only: +7.45 +/- 4.72) — 10-GENERATION CHECK vs generation 10: +3.33 +/- 1.59 (400 games). The measured newest-vs-previous gens 11-20 (all but 14-16) sum to +4.14 +/- 3.21, so the unmeasured backlog gens 14-16 contributed about -0.8 +/- 3.6: no sign the backlog cost anything. Gain per 10 gens: +4.69 (gens 1-10), +3.33 (gens 11-20); difference within noise.
