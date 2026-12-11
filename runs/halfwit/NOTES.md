@@ -109,3 +109,5 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (running sum since gen 1, measured gens only: +8.02 +/- 4.82) Page: cumulative 10-generation-check charts added (points, and Elo from wins at komi 7.5 counting only games from the empty board or the 5 random moves, per the user: 320 of each check's 400 games). Check Elo: gen 10 vs 0 +72.7 +/- 19.8 (193/320), gen 20 vs 10 +28.3 +/- 19.5 (173/320); margins on the same games +5.14 +/- 1.58 and +4.22 +/- 1.44.
 - (third start) gen 22 net 23: 19x19 1200 games, newest vs previous -3.15 +/- 1.37 (400 games); mean -3.15 +/- 1.37 accepted, 51.3 min
   (running sum since gen 1, measured gens only: +4.87 +/- 5.01) -2.3 SE, the largest drop of the third start so far; no gates, so kept. Watch gen 23; one of ~20 measured gens past 2 SE is about what chance gives.
+- (third start) gen 23 net 24: 19x19 1200 games, newest vs previous +1.08 +/- 1.00 (800 games); mean +1.08 +/- 1.00 accepted, 97.8 min
+  (running sum since gen 1, measured gens only: +5.95 +/- 5.11) No further drop after gen 22's -3.15.
