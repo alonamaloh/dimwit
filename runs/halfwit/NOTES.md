@@ -140,3 +140,5 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
 - (third start) Workers: alvaro-MS-7D37 is back since ~23:20 on 12-11 (idle since Dec 9); with firstpc, ~800 remote games/hour, so gens now have 800 remote (single-network) and only 400 measured games.
 - (third start) gen 36 net 37: 19x19 1400 games, newest vs previous -1.43 +/- 1.07 (600 games); mean -1.43 +/- 1.07 accepted, 74.9 min
   (running sum since gen 1, measured gens only: +8.70 +/- 6.75)
+- (third start) gen 37 net 38: 19x19 1200 games, newest vs previous +2.55 +/- 1.33 (400 games); mean +2.55 +/- 1.33 accepted, 50.8 min
+  (running sum since gen 1, measured gens only: +11.25 +/- 6.88)
