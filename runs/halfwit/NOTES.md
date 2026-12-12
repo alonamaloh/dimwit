@@ -148,3 +148,5 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (running sum since gen 1, measured gens only: +11.46 +/- 7.12)
 - (third start) gen 40 net 41: 19x19 check vs generation 30: +3.25 +/- 1.52 (400 games), 19x19 1400 games, newest vs previous -0.30 +/- 2.23 (200 games); mean -0.30 +/- 2.23 accepted, 75.6 min
   (running sum since gen 1, measured gens only: +11.16 +/- 7.46; checks: 10 vs 0 +4.69 +/- 1.54, 20 vs 10 +3.33 +/- 1.59, 30 vs 20 +0.93 +/- 1.62, 40 vs 30 +3.25 +/- 1.52, sum +12.20 +/- 3.14)
+- (third start) gen 41 net 42: 19x19 1200 games, newest vs previous +1.82 +/- 1.44 (400 games); mean +1.82 +/- 1.44 accepted, 52.2 min
+  (running sum since gen 1, measured gens only: +12.98 +/- 7.60)
