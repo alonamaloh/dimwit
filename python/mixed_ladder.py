@@ -270,9 +270,12 @@ def import_remote(work, n, generation, out, stats, cap):
             continue
         for f in job_dir.glob("*.gosp"):
             os.replace(f, out / f"remote-{job['id']}-{f.name}")
+        stale = job["generation"] != generation  # Its a_* stats measure an older pair of networks: games only.
         for key, value in remote_stats.items():
-            if isinstance(value, (int, float)) and key != "seconds":
+            if isinstance(value, (int, float)) and key != "seconds" and not (stale and key.startswith("a_")):
                 stats[key] = stats.get(key, 0) + value
+        if stale and remote_stats.get("a_games"):
+            record["stale_measured_games"] = record.get("stale_measured_games", 0) + remote_stats["a_games"]
         record["jobs"] += 1
         record["games"] += remote_stats["games"]
         record["workers"][job["worker"]] = record["workers"].get(job["worker"], 0) + remote_stats["games"]
