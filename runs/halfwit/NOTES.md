@@ -164,3 +164,5 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (running sum since gen 1, measured gens only: +13.45 +/- 8.20)
 - (third start) gen 48 net 49: 19x19 1200 games, newest vs previous +0.55 +/- 1.58 (400 games); mean +0.55 +/- 1.58 accepted, 50.8 min
   (running sum since gen 1, measured gens only: +14.00 +/- 8.35)
+- (third start) gen 49 net 50: 19x19 1200 games, newest vs previous +2.12 +/- 1.42 (400 games); mean +2.12 +/- 1.42 accepted, 50.3 min
+  (running sum since gen 1, measured gens only: +16.12 +/- 8.47)
