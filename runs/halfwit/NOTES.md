@@ -131,3 +131,5 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (running sum since gen 1, measured gens only: +7.63 +/- 6.03)
 - (third start) gen 32 net 33: 19x19 1400 games, newest vs previous +1.82 +/- 1.31 (600 games); mean +1.82 +/- 1.31 accepted, 75.8 min
   (running sum since gen 1, measured gens only: +9.45 +/- 6.17)
+- (third start) gen 33 net 34: 19x19 1200 games, newest vs previous -0.39 +/- 1.46 (400 games); mean -0.39 +/- 1.46 accepted, 52.5 min
+  (running sum since gen 1, measured gens only: +9.06 +/- 6.34)
