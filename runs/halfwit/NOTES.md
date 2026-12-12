@@ -123,3 +123,6 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (running sum since gen 1, measured gens only: +9.09 +/- 5.74)
 - (third start) gen 29 net 30: 19x19 1200 games, newest vs previous -1.15 +/- 1.03 (800 games); mean -1.15 +/- 1.03 accepted, 98.0 min
   (running sum since gen 1, measured gens only: +7.94 +/- 5.83)
+- (third start) gen 30 net 31: 19x19 check vs generation 20: +0.93 +/- 1.62 (400 games), 19x19 1200 games, newest vs previous -0.31 +/- 1.56 (400 games); mean -0.31 +/- 1.56 accepted, 97.3 min
+  (running sum since gen 1, measured gens only: +7.63 +/- 6.03; checks: gen 10 vs 0 +4.69 +/- 1.54, gen 20 vs 10 +3.33 +/- 1.59, gen 30 vs 20 +0.93 +/- 1.62, sum +8.95 +/- 2.75)
+- (third start) Paused after gen 30 (STOP) for the 200-game K=20 timed match, gen 30 vs gen 0.
