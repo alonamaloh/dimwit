@@ -206,3 +206,6 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (running sum since gen 1, measured gens only: +17.98 +/- 10.18)
 - (third start) gen 69 net 70: 19x19 1200 games, newest vs previous -0.26 +/- 1.54 (400 games); mean -0.26 +/- 1.54 accepted, 50.1 min
   (running sum since gen 1, measured gens only: +17.72 +/- 10.30)
+- (third start) gen 70 net 71: 19x19 check vs generation 60: -1.13 +/- 1.50 (400 games), 19x19 1200 games, newest vs previous (no previous); mean +0.00 +/- 0.00 accepted, 52.4 min
+  (unmeasured: all 400 local games were the check, the 800 remote games are single-network. Running sum since gen 1, measured gens only: +17.72 +/- 10.30; checks: 10 vs 0 +4.69 +/- 1.54, 20 vs 10 +3.33 +/- 1.59, 30 vs 20 +0.93 +/- 1.62, 40 vs 30 +3.25 +/- 1.52, 50 vs 40 -1.58 +/- 1.64, 60 vs 50 -1.66 +/- 1.49, 70 vs 60 -1.13 +/- 1.50, sum +7.83 +/- 4.12)
+- 14:01 USER: pause the ladder after gen 70 and play a match against generation 0 (wants to work on Tumbleweed). Gen 70 had already finished at 13:48 and gen 71 started; STOP set at 14:01, so the ladder stops after gen 71.
