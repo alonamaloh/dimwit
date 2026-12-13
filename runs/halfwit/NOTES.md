@@ -170,3 +170,5 @@ vs gen 112 (after +8.80 and +7.89 in the two checks before).
   (unmeasured: all 400 local games were the check, the 800 remote games are single-network. Running sum since gen 1, measured gens only: +16.12 +/- 8.47; checks: 10 vs 0 +4.69 +/- 1.54, 20 vs 10 +3.33 +/- 1.59, 30 vs 20 +0.93 +/- 1.62, 40 vs 30 +3.25 +/- 1.52, 50 vs 40 -1.58 +/- 1.64, sum +10.62 +/- 3.54)
 - (third start) gen 51 net 52: 19x19 1200 games, newest vs previous -0.32 +/- 1.34 (400 games); mean -0.32 +/- 1.34 accepted, 51.3 min
   (running sum since gen 1, measured gens only: +15.80 +/- 8.58)
+- (third start) gen 52 net 53: 19x19 1400 games, newest vs previous +1.08 +/- 1.15 (600 games); mean +1.08 +/- 1.15 accepted, 74.9 min
+  (running sum since gen 1, measured gens only: +16.88 +/- 8.66)
